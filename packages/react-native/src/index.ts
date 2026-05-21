@@ -736,7 +736,7 @@ export const Rejourney: RejourneyAPI = {
           detectRageTaps: _storedConfig?.detectRageTaps !== false,
           rageTapThreshold: _storedConfig?.rageTapThreshold ?? 3,
           rageTapTimeWindow: _storedConfig?.rageTapTimeWindow ?? 500,
-          rageTapRadius: 50,
+          rageTapRadius: _storedConfig?.rageTapRadius ?? 50,
           trackJSErrors: true,
           trackPromiseRejections: true,
           trackReactNativeErrors: true,
@@ -783,12 +783,6 @@ export const Rejourney: RejourneyAPI = {
           // RN's own networking since it creates its NSURLSession/OkHttpClient at init time.
           const ignoreUrls: (string | RegExp)[] = [
             apiUrl,
-            '/api/sdk/config',
-            '/api/ingest/presign',
-            '/api/ingest/batch/complete',
-            '/api/ingest/session/end',
-            '/api/ingest/segment/presign',
-            '/api/ingest/segment/complete',
             ...(_storedConfig?.networkIgnoreUrls || []),
           ];
 
@@ -1459,9 +1453,10 @@ function _reinitAutoTrackingForNewSession(): void {
     // 2. Re-initialize auto-tracking with the same config
     getAutoTracking().initAutoTracking(
       {
+        detectRageTaps: _storedConfig?.detectRageTaps !== false,
         rageTapThreshold: _storedConfig?.rageTapThreshold ?? 3,
         rageTapTimeWindow: _storedConfig?.rageTapTimeWindow ?? 500,
-        rageTapRadius: 50,
+        rageTapRadius: _storedConfig?.rageTapRadius ?? 50,
         trackJSErrors: true,
         trackPromiseRejections: true,
         trackReactNativeErrors: true,
