@@ -68,7 +68,7 @@ class RejourneyNetworkInterceptor : Interceptor {
                 if (reqSize > 0) {
                     event["requestBodySize"] = reqSize
                 }
-                
+
                 request.body?.contentType()?.let {
                     event["requestContentType"] = it.toString()
                 }
@@ -76,7 +76,7 @@ class RejourneyNetworkInterceptor : Interceptor {
                 if (resSize > 0) {
                     event["responseBodySize"] = resSize
                 }
-                
+
                 response?.body?.contentType()?.let {
                     event["responseContentType"] = it.toString()
                 }

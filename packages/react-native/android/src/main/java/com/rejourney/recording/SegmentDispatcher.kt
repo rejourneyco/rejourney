@@ -35,17 +35,17 @@ import kotlin.concurrent.withLock
  * Android implementation aligned with iOS SegmentDispatcher.swift
  */
 class SegmentDispatcher private constructor() {
-    
+
     companion object {
         @Volatile
         private var instance: SegmentDispatcher? = null
-        
+
         val shared: SegmentDispatcher
             get() = instance ?: synchronized(this) {
                 instance ?: SegmentDispatcher().also { instance = it }
             }
     }
-    
+
     var endpoint: String = "https://api.rejourney.co"
     var currentReplayId: String? = null
     var apiToken: String? = null
@@ -56,7 +56,7 @@ class SegmentDispatcher private constructor() {
     var collectGeoLocation: Boolean = true
     /** When true, signals the backend that no visual artifacts will ever arrive for this session */
     var observeOnly: Boolean = false
-    
+
     private var batchSeqNumber = 0
     private var billingBlocked = false
     private var consecutiveFailures = 0
@@ -64,7 +64,7 @@ class SegmentDispatcher private constructor() {
     private var circuitOpenTime: Long = 0
     private val circuitBreakerThreshold = 5
     private val circuitResetTime: Long = 60_000 // 60 seconds
-    
+
     // Per-session SDK telemetry counters
     private val metricsLock = ReentrantLock()
     private var _uploadSuccessCount = 0
@@ -81,31 +81,31 @@ class SegmentDispatcher private constructor() {
     private var _uploadDurationSampleCount = 0
     private var _lastUploadTime: Long? = null
     private var _lastRetryTime: Long? = null
-    
+
     val uploadSuccessCount: Int
         get() = metricsLock.withLock { _uploadSuccessCount }
-    
+
     val uploadFailureCount: Int
         get() = metricsLock.withLock { _uploadFailureCount }
-    
+
     val retryAttemptCount: Int
         get() = metricsLock.withLock { _retryAttemptCount }
-    
+
     val circuitBreakerOpenCount: Int
         get() = metricsLock.withLock { _circuitBreakerOpenCount }
-    
+
     val memoryEvictionCount: Int
         get() = metricsLock.withLock { _memoryEvictionCount }
-    
+
     val offlinePersistCount: Int
         get() = metricsLock.withLock { _offlinePersistCount }
-    
+
     val sessionStartCount: Int
         get() = metricsLock.withLock { _sessionStartCount }
-    
+
     val crashCount: Int
         get() = metricsLock.withLock { _crashCount }
-    
+
     val avgUploadDurationMs: Double
         get() = metricsLock.withLock {
             if (_uploadDurationSampleCount > 0) {
@@ -114,22 +114,22 @@ class SegmentDispatcher private constructor() {
                 0.0
             }
         }
-    
+
     val lastUploadTime: Long?
         get() = metricsLock.withLock { _lastUploadTime }
-    
+
     val lastRetryTime: Long?
         get() = metricsLock.withLock { _lastRetryTime }
-    
+
     val totalBytesUploaded: Long
         get() = metricsLock.withLock { _totalBytesUploaded }
-    
+
     val totalBytesEvicted: Long
         get() = metricsLock.withLock { _totalBytesEvicted }
-    
+
     private val workerExecutor = Executors.newFixedThreadPool(2)
     private val scope = CoroutineScope(workerExecutor.asCoroutineDispatcher() + SupervisorJob())
-    
+
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
@@ -138,7 +138,7 @@ class SegmentDispatcher private constructor() {
         // own upload traffic creates redundant network events, wastes bandwidth,
         // and can cause circular upload→intercept→upload chains.
         .build()
-    
+
     private val retryQueue = mutableListOf<PendingUpload>()
     private val retryLock = ReentrantLock()
     private val maxRetryQueueSize = 20
@@ -147,7 +147,7 @@ class SegmentDispatcher private constructor() {
     // Tracks coroutines with in-flight uploads so awaitPendingUploads() can block
     // until all network calls complete before the shutdown drain finishes.
     private val pendingUploadsCount = AtomicInteger(0)
-    
+
     fun configure(replayId: String, apiToken: String?, credential: String?, projectId: String?, isSampledIn: Boolean = true) {
         currentReplayId = replayId
         this.apiToken = apiToken
@@ -170,17 +170,17 @@ class SegmentDispatcher private constructor() {
         }
         resetSessionTelemetry()
     }
-    
+
     fun activate() {
         active = true
         consecutiveFailures = 0
         circuitOpen = false
     }
-    
+
     fun halt() {
         active = false
     }
-    
+
     fun shipPending() {
         scope.launch {
             drainRetryQueue()
@@ -199,7 +199,7 @@ class SegmentDispatcher private constructor() {
         }
         return pendingUploadsCount.get() == 0
     }
-    
+
     fun transmitFrameBundle(
         payload: ByteArray,
         startMs: Long,
@@ -221,17 +221,17 @@ class SegmentDispatcher private constructor() {
         val sid = sessionId
         val canUpload = canUploadNow()
         DiagnosticLog.trace("[SegmentDispatcher] transmitFrameBundle: sid=${sid?.take(12) ?: "null"}, canUpload=$canUpload, frames=$frameCount, bytes=${payload.size}")
-        
+
         if (sid != null) {
             DiagnosticLog.debugPresignRequest(endpoint, sid, "screenshots", payload.size)
         }
-        
+
         if (sid == null || !canUpload) {
             DiagnosticLog.trace("[SegmentDispatcher] transmitFrameBundle: rejected - sid=${sid != null}, canUpload=$canUpload")
             completion?.invoke(false)
             return
         }
-        
+
         val upload = PendingUpload(
             sessionId = sid,
             contentType = "screenshots",
@@ -244,7 +244,7 @@ class SegmentDispatcher private constructor() {
         )
         scheduleUpload(upload, completion)
     }
-    
+
     fun transmitHierarchy(
         replayId: String,
         hierarchyPayload: ByteArray,
@@ -255,7 +255,7 @@ class SegmentDispatcher private constructor() {
             completion?.invoke(false)
             return
         }
-        
+
         val upload = PendingUpload(
             sessionId = replayId,
             contentType = "hierarchy",
@@ -268,7 +268,7 @@ class SegmentDispatcher private constructor() {
         )
         scheduleUpload(upload, completion)
     }
-    
+
     fun transmitEventBatch(
         payload: ByteArray,
         batchNumber: Int,
@@ -316,7 +316,7 @@ class SegmentDispatcher private constructor() {
             }
         }
     }
-    
+
     fun concludeReplay(
         replayId: String,
         concludedAt: Long,
@@ -330,7 +330,7 @@ class SegmentDispatcher private constructor() {
     ) {
         val url = "$endpoint/api/ingest/session/end"
         ingestFinalizeMetrics(metrics)
-        
+
         val body = JSONObject().apply {
             put("sessionId", replayId)
             put("endedAt", concludedAt)
@@ -343,19 +343,25 @@ class SegmentDispatcher private constructor() {
             if ((lifecycleVersion ?: 0) > 0) put("lifecycleVersion", lifecycleVersion)
             if ((closeAnchorAtMs ?: 0) > 0) put("closeAnchorAtMs", closeAnchorAtMs)
         }
-        
+
         val request = buildRequest(url, body, replayId)
-        
+
         scope.launch {
             try {
-                val response = httpClient.newCall(request).execute()
-                completion(response.code == 200)
+                // Every response here goes through use{}, which closes the body.
+                // Reading only response.code closes nothing, and an unclosed body
+                // holds its connection until the pool evicts it -- OkHttp reports
+                // those as leaked connections. use{} is inline over try/finally,
+                // so the non-local returns further down still close the response.
+                httpClient.newCall(request).execute().use { response ->
+                    completion(response.code == 200)
+                }
             } catch (e: Exception) {
                 completion(false)
             }
         }
     }
-    
+
     @Synchronized
     private fun canUploadNow(): Boolean {
         if (billingBlocked) return false
@@ -368,7 +374,7 @@ class SegmentDispatcher private constructor() {
         }
         return true
     }
-    
+
     @Synchronized
     private fun registerFailure() {
         consecutiveFailures++
@@ -385,7 +391,7 @@ class SegmentDispatcher private constructor() {
             circuitOpenTime = System.currentTimeMillis()
         }
     }
-    
+
     @Synchronized
     private fun registerSuccess() {
         consecutiveFailures = 0
@@ -394,7 +400,7 @@ class SegmentDispatcher private constructor() {
             _lastUploadTime = System.currentTimeMillis()
         }
     }
-    
+
     private fun scheduleUpload(upload: PendingUpload, completion: ((Boolean) -> Unit)?) {
         DiagnosticLog.trace("[SegmentDispatcher] scheduleUpload: active=$active, type=${upload.contentType}, items=${upload.itemCount}")
         if (!active) {
@@ -411,7 +417,7 @@ class SegmentDispatcher private constructor() {
             }
         }
     }
-    
+
     private suspend fun executeSegmentUpload(upload: PendingUpload, completion: ((Boolean) -> Unit)?) {
         if (!active) {
             completion?.invoke(false)
@@ -422,7 +428,7 @@ class SegmentDispatcher private constructor() {
             completion?.invoke(false)
             return
         }
-        
+
         val presignResponse = requestPresignedUrl(upload)
         if (presignResponse == null) {
             DiagnosticLog.caution("[SegmentDispatcher] requestPresignedUrl FAILED for ${upload.contentType}")
@@ -436,7 +442,7 @@ class SegmentDispatcher private constructor() {
             completion?.invoke(true)
             return
         }
-        
+
         val s3ok = uploadToS3(presignResponse.presignedUrl, upload.payload)
         if (!s3ok) {
             DiagnosticLog.caution("[SegmentDispatcher] uploadToS3 FAILED for ${upload.contentType}")
@@ -444,7 +450,7 @@ class SegmentDispatcher private constructor() {
             scheduleRetryIfNeeded(upload, completion)
             return
         }
-        
+
         val confirmOk = confirmBatchComplete(presignResponse.batchId, upload)
         if (confirmOk) {
             registerSuccess()
@@ -454,7 +460,7 @@ class SegmentDispatcher private constructor() {
         }
         completion?.invoke(confirmOk)
     }
-    
+
     private fun scheduleRetryIfNeeded(upload: PendingUpload, completion: ((Boolean) -> Unit)?) {
         if (isUploadForClosedSession(upload.sessionId)) {
             DiagnosticLog.trace("[SegmentDispatcher] Discarding retry for closed session ${upload.sessionId.take(20)}")
@@ -476,7 +482,7 @@ class SegmentDispatcher private constructor() {
         }
         completion?.invoke(false)
     }
-    
+
     private fun drainRetryQueue() {
         val items = retryLock.withLock {
             val copy = retryQueue.toList()
@@ -494,17 +500,17 @@ class SegmentDispatcher private constructor() {
             }
         }
     }
-    
+
     private suspend fun requestPresignedUrl(upload: PendingUpload): PresignResponse? {
         val urlPath = if (upload.contentType == "events") "/api/ingest/presign" else "/api/ingest/segment/presign"
         val url = "$endpoint$urlPath"
-        
+
         val body = JSONObject().apply {
             put("sessionId", upload.sessionId)
             put("sizeBytes", upload.payload.size)
             put("sdkVersion", RejourneySdkInfo.sdkVersion)
             put("isSampledIn", upload.isSampledIn)
-            
+
             if (upload.contentType == "events") {
                 put("contentType", "events")
                 put("batchNumber", upload.batchNumber)
@@ -516,41 +522,44 @@ class SegmentDispatcher private constructor() {
                 put("compression", "gzip")
             }
         }
-        
+
         val request = buildRequest(url, body, upload.sessionId)
         val startTime = System.currentTimeMillis()
-        
-        return try {
-            val response = httpClient.newCall(request).execute()
-            val durationMs = (System.currentTimeMillis() - startTime).toDouble()
-            val responseBody = response.body?.string()
-            
-            DiagnosticLog.debugPresignResponse(response.code, null, null, durationMs)
-            
-            if (response.code == 402) {
-                DiagnosticLog.caution("[SegmentDispatcher] presign: 402 Payment Required - billing blocked")
-                billingBlocked = true
-                return null
-            }
-            
-            if (response.code != 200 || responseBody == null) {
-                val bodyPreview = responseBody?.take(300) ?: "null"
-                DiagnosticLog.caution("[SegmentDispatcher] presign failed: status=${response.code} body=$bodyPreview")
-                return null
-            }
-            
-            val json = JSONObject(responseBody)
-            
-            if (json.optBoolean("skipUpload", false)) {
-                return PresignResponse(skipUpload = true)
-            }
-            
-            val presignedUrl = json.optString("presignedUrl", "").takeIf { it.isNotBlank() } ?: return null
-            val batchId = json.optString("batchId", "").takeIf { it.isNotBlank() }
-                ?: json.optString("segmentId", "")
 
-            DiagnosticLog.debugPresignResponse(response.code, batchId, presignedUrl, durationMs)
-            PresignResponse(presignedUrl, batchId)
+        return try {
+            httpClient.newCall(request).execute().use { response ->
+                val durationMs = (System.currentTimeMillis() - startTime).toDouble()
+                val responseBody = response.body?.string()
+
+                DiagnosticLog.debugPresignResponse(response.code, null, null, durationMs)
+
+                if (response.code == 402) {
+                    DiagnosticLog.caution("[SegmentDispatcher] presign: 402 Payment Required - billing blocked")
+                    billingBlocked = true
+                    return null
+                }
+
+                if (response.code != 200 || responseBody == null) {
+                    val bodyPreview = responseBody?.take(300) ?: "null"
+                    DiagnosticLog.caution("[SegmentDispatcher] presign failed: status=${response.code} body=$bodyPreview")
+                    return null
+                }
+
+                val json = JSONObject(responseBody)
+
+                if (json.optBoolean("skipUpload", false)) {
+                    return PresignResponse(skipUpload = true)
+                }
+
+                val presignedUrl =
+                    json.optString("presignedUrl", "").takeIf { it.isNotBlank() }
+                        ?: return null
+                val batchId = json.optString("batchId", "").takeIf { it.isNotBlank() }
+                    ?: json.optString("segmentId", "")
+
+                DiagnosticLog.debugPresignResponse(response.code, batchId, presignedUrl, durationMs)
+                PresignResponse(presignedUrl, batchId)
+            }
         } catch (e: Exception) {
             val durationMs = (System.currentTimeMillis() - startTime).toDouble()
             DiagnosticLog.trace("[SegmentDispatcher] presign exception (${durationMs.toLong()}ms): ${e.javaClass.simpleName}: ${e.message}")
@@ -558,29 +567,30 @@ class SegmentDispatcher private constructor() {
             null
         }
     }
-    
+
     private suspend fun uploadToS3(url: String, payload: ByteArray): Boolean {
         RejourneyNetworkEventFilter.registerInternalUrl(url)
         val mediaType = "application/gzip".toMediaType()
-        
+
         val request = Request.Builder()
             .url(url)
             .put(payload.toRequestBody(mediaType))
             .header("Content-Type", mediaType.toString())
             .build()
-        
+
         val startTime = System.currentTimeMillis()
         return try {
-            val response = httpClient.newCall(request).execute()
-            val durationMs = (System.currentTimeMillis() - startTime).toDouble()
-            DiagnosticLog.debugUploadComplete("", response.code, durationMs, 0.0)
-            
-            if (response.code in 200..299) {
-                recordUploadStats(durationMs, true, payload.size.toLong())
-                true
-            } else {
-                recordUploadStats(durationMs, false, payload.size.toLong())
-                false
+            httpClient.newCall(request).execute().use { response ->
+                val durationMs = (System.currentTimeMillis() - startTime).toDouble()
+                DiagnosticLog.debugUploadComplete("", response.code, durationMs, 0.0)
+
+                if (response.code in 200..299) {
+                    recordUploadStats(durationMs, true, payload.size.toLong())
+                    true
+                } else {
+                    recordUploadStats(durationMs, false, payload.size.toLong())
+                    false
+                }
             }
         } catch (e: Exception) {
             DiagnosticLog.trace("[SegmentDispatcher] S3 upload exception: ${e.message}")
@@ -589,16 +599,16 @@ class SegmentDispatcher private constructor() {
             false
         }
     }
-    
+
     private suspend fun confirmBatchComplete(batchId: String, upload: PendingUpload): Boolean {
         val urlPath = if (upload.contentType == "events") "/api/ingest/batch/complete" else "/api/ingest/segment/complete"
         val url = "$endpoint$urlPath"
-        
+
         val body = JSONObject().apply {
             put("actualSizeBytes", upload.payload.size)
             put("timestamp", System.currentTimeMillis())
             put("sdkTelemetry", buildSdkTelemetry(0))
-            
+
             if (upload.contentType == "events") {
                 put("batchId", batchId)
                 put("eventCount", upload.itemCount)
@@ -607,17 +617,18 @@ class SegmentDispatcher private constructor() {
                 put("frameCount", upload.itemCount)
             }
         }
-        
+
         val request = buildRequest(url, body, upload.sessionId)
-        
+
         return try {
-            val response = httpClient.newCall(request).execute()
-            response.code == 200
+            httpClient.newCall(request).execute().use { response ->
+                response.code == 200
+            }
         } catch (e: Exception) {
             false
         }
     }
-    
+
     private suspend fun executeEventBatchUpload(
         sessionId: String,
         payload: ByteArray,
@@ -642,7 +653,7 @@ class SegmentDispatcher private constructor() {
             completion?.invoke(false)
             return
         }
-        
+
         val presignResponse = requestPresignedUrl(upload)
         if (presignResponse == null) {
             DiagnosticLog.caution("[SegmentDispatcher] requestPresignedUrl FAILED for ${upload.contentType}")
@@ -650,7 +661,7 @@ class SegmentDispatcher private constructor() {
             scheduleRetryIfNeeded(upload, completion)
             return
         }
-        
+
         val s3ok = uploadToS3(presignResponse.presignedUrl, upload.payload)
         if (!s3ok) {
             DiagnosticLog.caution("[SegmentDispatcher] uploadToS3 FAILED for ${upload.contentType}")
@@ -658,7 +669,7 @@ class SegmentDispatcher private constructor() {
             scheduleRetryIfNeeded(upload, completion)
             return
         }
-        
+
         val confirmOk = confirmBatchComplete(presignResponse.batchId, upload)
         if (confirmOk) {
             registerSuccess()
@@ -668,14 +679,14 @@ class SegmentDispatcher private constructor() {
         }
         completion?.invoke(confirmOk)
     }
-    
+
     private fun buildRequest(url: String, body: JSONObject, sessionId: String? = null): Request {
         val requestSessionId = sessionId?.takeIf { it.isNotBlank() } ?: currentReplayId
         // Log auth state before building request
         DiagnosticLog.trace("[SegmentDispatcher] buildRequest: apiToken=${apiToken?.take(15) ?: "NULL"}, credential=${credential?.take(15) ?: "NULL"}, replayId=${requestSessionId?.take(20) ?: "NULL"}")
-        
+
         val requestBody = body.toString().toRequestBody("application/json".toMediaType())
-        
+
         val request = Request.Builder()
             .url(url)
             .post(requestBody)
@@ -690,7 +701,7 @@ class SegmentDispatcher private constructor() {
                 if (observeOnly) { header("x-rj-observe-only", "1") }
             }
             .build()
-            
+
         DiagnosticLog.debugNetworkRequest("POST", url, request.headers.toMultimap().mapValues { it.value.first() })
         return request
     }
@@ -699,14 +710,14 @@ class SegmentDispatcher private constructor() {
         val activeSessionId = currentReplayId
         return !activeSessionId.isNullOrBlank() && sessionId != activeSessionId
     }
-    
+
     private fun ingestFinalizeMetrics(metrics: Map<String, Any>?) {
         val crashes = (metrics?.get("crashCount") as? Number)?.toInt() ?: return
         metricsLock.withLock {
             _crashCount = maxOf(_crashCount, crashes)
         }
     }
-    
+
     private fun resetSessionTelemetry() {
         metricsLock.withLock {
             _uploadSuccessCount = 0
@@ -725,7 +736,7 @@ class SegmentDispatcher private constructor() {
             _lastRetryTime = null
         }
     }
-    
+
     private fun recordUploadStats(durationMs: Double, success: Boolean, bytes: Long) {
         metricsLock.withLock {
             _uploadDurationSampleCount++
@@ -735,10 +746,10 @@ class SegmentDispatcher private constructor() {
             }
         }
     }
-    
+
     private fun buildSdkTelemetry(currentQueueDepth: Int): JSONObject {
         val retryDepth = retryLock.withLock { retryQueue.size }
-        
+
         val (
             successCount,
             failureCount,
@@ -775,10 +786,10 @@ class SegmentDispatcher private constructor() {
                 totalBytesEvicted = _totalBytesEvicted,
             )
         }
-        
+
         val totalUploads = successCount + failureCount
         val successRate = if (totalUploads > 0) successCount.toDouble() / totalUploads.toDouble() else 1.0
-        
+
         return JSONObject().apply {
             put("uploadSuccessCount", successCount)
             put("uploadFailureCount", failureCount)
@@ -797,7 +808,7 @@ class SegmentDispatcher private constructor() {
             put("totalBytesEvicted", evictedBytes)
         }
     }
-    
+
     fun sdkTelemetrySnapshot(currentQueueDepth: Int = 0): Map<String, Any?> {
         val payload = buildSdkTelemetry(currentQueueDepth)
         return mapOf(

@@ -41,24 +41,24 @@ import kotlin.math.sqrt
  * Android implementation aligned with iOS InteractionRecorder.swift
  */
 class InteractionRecorder private constructor(private val context: Context) {
-    
+
     companion object {
         @Volatile
         private var instance: InteractionRecorder? = null
-        
+
         fun getInstance(context: Context): InteractionRecorder {
             return instance ?: synchronized(this) {
                 instance ?: InteractionRecorder(context.applicationContext).also { instance = it }
             }
         }
-        
+
         val shared: InteractionRecorder?
             get() = instance
     }
-    
+
     var isTracking = false
         private set
-    
+
     private var gestureAggregator: GestureAggregator? = null
     private val inputObservers = CopyOnWriteArrayList<WeakReference<EditText>>()
     private val navigationStack = mutableListOf<String>()
@@ -66,7 +66,7 @@ class InteractionRecorder private constructor(private val context: Context) {
     private val lastInteractionTimestampMs = AtomicLong(0L)
     internal var rageTapSettings = RageTapSettings()
         private set
-    
+
     internal var currentActivity: WeakReference<Activity>? = null
 
     private fun coordinateDensity(): Float {
@@ -90,7 +90,7 @@ class InteractionRecorder private constructor(private val context: Context) {
         decorView.getLocationOnScreen(loc)
         return PointF(point.x * density + loc[0], point.y * density + loc[1])
     }
-    
+
     fun setCurrentActivity(activity: Activity?) {
         val oldActivity = currentActivity?.get()
         currentActivity = if (activity != null) WeakReference(activity) else null
@@ -100,14 +100,14 @@ class InteractionRecorder private constructor(private val context: Context) {
             installGlobalTouchListener()
         }
     }
-    
+
     fun activate() {
         if (isTracking) return
         isTracking = true
         gestureAggregator = GestureAggregator(this, context)
         installGlobalTouchListener()
     }
-    
+
     fun deactivate() {
         if (!isTracking) return
         isTracking = false
@@ -117,7 +117,7 @@ class InteractionRecorder private constructor(private val context: Context) {
         navigationStack.clear()
         lastInteractionTimestampMs.set(0L)
     }
-    
+
     fun latestInteractionTimestampMs(): Long = lastInteractionTimestampMs.get()
 
     internal fun configureRageTapDetection(
@@ -148,38 +148,38 @@ class InteractionRecorder private constructor(private val context: Context) {
         val obscuredHeight = decorView.rootView.height - visibleFrame.bottom
         return obscuredHeight > decorView.rootView.height * 0.15f
     }
-    
+
     fun observeTextField(field: EditText) {
         if (inputObservers.any { it.get() === field }) return
         inputObservers.add(WeakReference(field))
     }
-    
+
     fun pushScreen(identifier: String) {
         navigationStack.add(identifier)
         TelemetryPipeline.shared?.recordViewTransition(identifier, identifier, true)
         ReplayOrchestrator.shared?.logScreenView(identifier)
     }
-    
+
     fun popScreen() {
         val last = navigationStack.removeLastOrNull() ?: return
         TelemetryPipeline.shared?.recordViewTransition(last, last, false)
     }
-    
+
     private var originalWindowCallback: Window.Callback? = null
     private var installedWindow: WeakReference<Window>? = null
-    
+
     private fun installGlobalTouchListener() {
         val activity = currentActivity?.get() ?: return
         val window = activity.window ?: return
         val original = window.callback ?: return
-        
+
         // Don't double-install on the same window
         if (installedWindow?.get() === window && originalWindowCallback != null) return
-        
+
         originalWindowCallback = original
         installedWindow = WeakReference(window)
         val agg = gestureAggregator ?: return
-        
+
         window.callback = object : Window.Callback by original {
             override fun dispatchTouchEvent(event: MotionEvent?): Boolean {
                 if (event != null) {
@@ -201,11 +201,11 @@ class InteractionRecorder private constructor(private val context: Context) {
             }
         }
     }
-    
+
     private fun markInteractionNow() {
         lastInteractionTimestampMs.set(System.currentTimeMillis())
     }
-    
+
     private fun removeGlobalTouchListener() {
         val window = installedWindow?.get()
         if (window != null) {
@@ -214,14 +214,14 @@ class InteractionRecorder private constructor(private val context: Context) {
         originalWindowCallback = null
         installedWindow = null
     }
-    
+
     // Report methods (called by GestureAggregator)
-    
+
     internal fun reportTap(location: PointF, target: String, isInteractive: Boolean = false) {
         TelemetryPipeline.shared?.recordTapEvent(target, location.x.toLong().coerceAtLeast(0), location.y.toLong().coerceAtLeast(0), isInteractive)
         ReplayOrchestrator.shared?.incrementTapTally()
     }
-    
+
     internal fun reportSwipe(location: PointF, direction: SwipeDirection, target: String) {
         TelemetryPipeline.shared?.recordSwipeEvent(
             target,
@@ -231,7 +231,7 @@ class InteractionRecorder private constructor(private val context: Context) {
         )
         ReplayOrchestrator.shared?.incrementGestureTally()
     }
-    
+
     internal fun reportScroll(location: PointF, target: String) {
         TelemetryPipeline.shared?.recordScrollEvent(
             target,
@@ -241,7 +241,7 @@ class InteractionRecorder private constructor(private val context: Context) {
         )
         ReplayOrchestrator.shared?.incrementGestureTally()
     }
-    
+
     internal fun reportPan(location: PointF, target: String) {
         TelemetryPipeline.shared?.recordPanEvent(
             target,
@@ -249,7 +249,7 @@ class InteractionRecorder private constructor(private val context: Context) {
             location.y.toLong().coerceAtLeast(0)
         )
     }
-    
+
     internal fun reportPinch(location: PointF, scale: Double, target: String) {
         TelemetryPipeline.shared?.recordPinchEvent(
             target,
@@ -259,7 +259,7 @@ class InteractionRecorder private constructor(private val context: Context) {
         )
         ReplayOrchestrator.shared?.incrementGestureTally()
     }
-    
+
     internal fun reportRotation(location: PointF, angle: Double, target: String) {
         TelemetryPipeline.shared?.recordRotationEvent(
             target,
@@ -269,7 +269,7 @@ class InteractionRecorder private constructor(private val context: Context) {
         )
         ReplayOrchestrator.shared?.incrementGestureTally()
     }
-    
+
     internal fun reportLongPress(location: PointF, target: String) {
         TelemetryPipeline.shared?.recordLongPressEvent(
             target,
@@ -278,7 +278,7 @@ class InteractionRecorder private constructor(private val context: Context) {
         )
         ReplayOrchestrator.shared?.incrementGestureTally()
     }
-    
+
     internal fun reportRageTap(location: PointF, count: Int, target: String) {
         TelemetryPipeline.shared?.recordRageTapEvent(
             target,
@@ -288,7 +288,7 @@ class InteractionRecorder private constructor(private val context: Context) {
         )
         ReplayOrchestrator.shared?.incrementRageTapTally()
     }
-    
+
     internal fun reportDeadTap(location: PointF, target: String) {
         TelemetryPipeline.shared?.recordDeadTapEvent(
             target,
@@ -297,7 +297,7 @@ class InteractionRecorder private constructor(private val context: Context) {
         )
         ReplayOrchestrator.shared?.incrementDeadTapTally()
     }
-    
+
     internal fun reportInput(value: String, masked: Boolean, hint: String) {
         TelemetryPipeline.shared?.recordInputEvent(value, masked, hint)
     }
@@ -331,25 +331,25 @@ private class GestureAggregator(
 ) {
     private val gestureDetector: GestureDetector
     private val scaleDetector: ScaleGestureDetector
-    
+
     private val recentTaps = mutableListOf<Pair<PointF, Long>>()
     private var rageTapSettings = recorder.rageTapSettings
-    
+
     // Throttle pan/pinch/rotation events
     private var lastThrottleTime: Long = 0
     private val throttleInterval: Long = 100
-    
+
     // Track scroll → swipe classification on ACTION_UP
     private var isScrolling = false
     private var lastScrollLocation: PointF? = null
     private var flingDetected = false
-    
+
     // Track multi-touch for rotation
     private var previousAngle: Double? = null
     private var isMultiTouch = false
     private var windowToRawOffsetX: Float = 0f
     private var windowToRawOffsetY: Float = 0f
-    
+
     init {
         gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean {
@@ -358,20 +358,20 @@ private class GestureAggregator(
                 flingDetected = false
                 return true
             }
-            
+
             override fun onSingleTapUp(e: MotionEvent): Boolean {
                 val loc = capturePointFromEvent(e)
                 val target = resolveTarget(loc)
                 handleTap(loc, target)
                 return true
             }
-            
+
             override fun onLongPress(e: MotionEvent) {
                 val loc = capturePointFromEvent(e)
                 val target = resolveTarget(loc)
                 recorder.reportLongPress(loc, target)
             }
-            
+
             override fun onScroll(
                 e1: MotionEvent?,
                 e2: MotionEvent,
@@ -389,7 +389,7 @@ private class GestureAggregator(
                 }
                 return true
             }
-            
+
             override fun onFling(
                 e1: MotionEvent?,
                 e2: MotionEvent,
@@ -405,7 +405,7 @@ private class GestureAggregator(
             }
         })
         gestureDetector.setIsLongpressEnabled(true)
-        
+
         scaleDetector = ScaleGestureDetector(context,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
@@ -418,7 +418,7 @@ private class GestureAggregator(
                     }
                     return true
                 }
-                
+
                 override fun onScaleEnd(detector: ScaleGestureDetector) {
                     val loc = capturePointFromWindow(detector.focusX, detector.focusY)
                     val target = resolveTarget(loc)
@@ -427,14 +427,14 @@ private class GestureAggregator(
             }
         )
     }
-    
+
     fun processTouchEvent(event: MotionEvent) {
         windowToRawOffsetX = event.rawX - event.x
         windowToRawOffsetY = event.rawY - event.y
         scaleDetector.onTouchEvent(event)
         gestureDetector.onTouchEvent(event)
         processRotation(event)
-        
+
         when (event.actionMasked) {
             MotionEvent.ACTION_UP -> {
                 // If we were scrolling but no fling (swipe) was detected, emit scroll
@@ -458,7 +458,7 @@ private class GestureAggregator(
     private fun capturePointFromWindow(x: Float, y: Float): PointF {
         return recorder.screenToCapturePoint(x + windowToRawOffsetX, y + windowToRawOffsetY)
     }
-    
+
     private fun resetState() {
         isScrolling = false
         flingDetected = false
@@ -466,9 +466,9 @@ private class GestureAggregator(
         previousAngle = null
         isMultiTouch = false
     }
-    
+
     // --- Multi-touch rotation (no built-in Android detector) ---
-    
+
     private fun processRotation(event: MotionEvent) {
         when (event.actionMasked) {
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -506,15 +506,15 @@ private class GestureAggregator(
             }
         }
     }
-    
+
     private fun computeAngle(event: MotionEvent): Double {
         val dx = event.getX(1) - event.getX(0)
         val dy = event.getY(1) - event.getY(0)
         return Math.atan2(dy.toDouble(), dx.toDouble())
     }
-    
+
     // --- Tap / rage-tap ---
-    
+
     private fun handleTap(location: PointF, target: String) {
         if (recorder.isKeyboardVisible()) {
             recentTaps.clear()
@@ -533,7 +533,7 @@ private class GestureAggregator(
         val now = System.currentTimeMillis()
         recentTaps.add(Pair(location, now))
         pruneOldTaps(settings.timeWindowMs)
-        
+
         val nearby = recentTaps.filter { it.first.distance(location) < settings.radius }
         if (nearby.size >= settings.threshold) {
             recorder.reportRageTap(location, nearby.size, target)
@@ -543,7 +543,7 @@ private class GestureAggregator(
             recorder.reportTap(location, target, isInteractive)
         }
     }
-    
+
     fun updateRageTapSettings(settings: RageTapSettings) {
         rageTapSettings = settings
         if (!settings.enabled) {
@@ -555,9 +555,9 @@ private class GestureAggregator(
         val cutoff = System.currentTimeMillis() - windowMs
         recentTaps.removeIf { it.second < cutoff }
     }
-    
+
     // --- Helpers ---
-    
+
     private fun classifyDirection(velocityX: Float, velocityY: Float): SwipeDirection {
         return if (abs(velocityX) > abs(velocityY)) {
             if (velocityX > 0) SwipeDirection.RIGHT else SwipeDirection.LEFT
@@ -565,7 +565,7 @@ private class GestureAggregator(
             if (velocityY > 0) SwipeDirection.DOWN else SwipeDirection.UP
         }
     }
-    
+
     private fun resolveTarget(location: PointF): String {
         // When a map view is visible, skip the expensive hit-test walk
         // through the deep SurfaceView/TextureView hierarchy.
@@ -574,10 +574,10 @@ private class GestureAggregator(
         }
         return "view_${location.x.toInt()}_${location.y.toInt()}"
     }
-    
+
     /**
      * Check if the view at a given screen location is interactive.
-     * 
+     *
      * In React Native, Pressable/TouchableOpacity set view.isClickable = true
      * on the native Android ReactViewGroup. Plain View defaults to isClickable = false.
      * We walk up to 8 ancestors because the deepest hit view may be a child
@@ -587,15 +587,15 @@ private class GestureAggregator(
         // Skip the expensive hierarchy walk when a map is visible to
         // prevent micro-stutter during pan/zoom gestures.
         if (SpecialCases.shared.mapVisible) return false
-        
+
         val activity = recorder.currentActivity?.get() ?: return false
         val decorView = activity.window?.decorView ?: return false
         val screenLocation = recorder.captureToScreenPoint(location)
         val hit = findViewAt(decorView, screenLocation.x.toInt(), screenLocation.y.toInt()) ?: return false
-        
+
         // Check the hit view itself
         if (isSingleViewInteractive(hit)) return true
-        
+
         // Walk ancestor chain — the hit view may be a child (e.g. TextView)
         // inside a Pressable/TouchableOpacity.
         var ancestor = hit.parent
@@ -605,29 +605,29 @@ private class GestureAggregator(
             ancestor = (ancestor as View).parent
             depth++
         }
-        
+
         return false
     }
-    
+
     private fun isSingleViewInteractive(view: View): Boolean {
         // React Native's Pressable/TouchableOpacity set accessible={true} by default,
         // which maps to importantForAccessibility = YES on Android.
         // Plain View defaults to accessible={false} → importantForAccessibility = AUTO.
         if (view.importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_YES) return true
-        
+
         // Also check contentDescription — RN sets this from accessibilityLabel,
         // which Pressable often has (e.g. accessibilityLabel="Go to Details")
         if (!view.contentDescription.isNullOrEmpty()) return true
-        
+
         // Native isClickable (set by native Android buttons, switches, etc.)
         if (view.isClickable || view.isLongClickable) return true
-        
+
         // Native input
         if (view is EditText) return true
-        
+
         return false
     }
-    
+
     private fun findViewAt(root: View, x: Int, y: Int): View? {
         if (root !is ViewGroup) return root
         // Traverse children in reverse order (topmost first)

@@ -24,6 +24,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -31,7 +32,7 @@ import kotlin.concurrent.thread
  * Incident record for crash reporting
  */
 data class IncidentRecord(
-    val incidentId: String = java.util.UUID.randomUUID().toString(),
+    val incidentId: String = UUID.randomUUID().toString(),
     val sessionId: String,
     val timestampMs: Long,
     val category: String,
@@ -48,11 +49,14 @@ data class IncidentRecord(
             put("category", category)
             put("identifier", identifier)
             put("detail", detail)
+            // Store a real JSON array. Passing a Kotlin List directly can be
+            // serialized as a platform object that optJSONArray cannot recover
+            // on the next launch, silently dropping every crash frame.
             put("frames", JSONArray(frames))
             put("context", JSONObject(context))
         }
     }
-    
+
     companion object {
         fun fromJson(json: JSONObject): IncidentRecord {
             val framesArray = json.optJSONArray("frames")
@@ -62,7 +66,7 @@ data class IncidentRecord(
                     frames.add(framesArray.getString(i))
                 }
             }
-            
+
             val contextObj = json.optJSONObject("context")
             val context = mutableMapOf<String, String>()
             if (contextObj != null) {
@@ -70,16 +74,24 @@ data class IncidentRecord(
                     context[key] = contextObj.optString(key, "")
                 }
             }
-            
+
             val sessionId = json.optString("sessionId", "unknown")
             val timestampMs = json.optLong("timestampMs", 0)
             val category = json.optString("category", "")
             val identifier = json.optString("identifier", "")
-            val fallbackIncidentId =
-                "legacy-$sessionId-$timestampMs-$category-$identifier".take(128)
+            // Records written before incidents carried an id get a synthetic one.
+            // ifBlank rather than an optString default, because a record can carry
+            // the key with an empty value and a default only covers a missing key --
+            // that path used to yield an incident with no identity at all.
+            // Each component is bounded separately so all of them survive: capping
+            // the joined string instead would truncate the tail away and collide
+            // incidents that share a session, timestamp and category.
+            val incidentId = json.optString("incidentId", "").ifBlank {
+                "legacy-${sessionId.take(32)}-$timestampMs-${category.take(16)}-${identifier.hashCode()}"
+            }
 
             return IncidentRecord(
-                incidentId = json.optString("incidentId", fallbackIncidentId),
+                incidentId = incidentId,
                 sessionId = sessionId,
                 timestampMs = timestampMs,
                 category = category,
@@ -142,78 +154,78 @@ data class IncidentRecord(
  * Android implementation aligned with iOS StabilityMonitor.swift
  */
 class StabilityMonitor private constructor(private val context: Context) {
-    
+
     companion object {
         @Volatile
         private var instance: StabilityMonitor? = null
-        
+
         fun getInstance(context: Context): StabilityMonitor {
             return instance ?: synchronized(this) {
                 instance ?: StabilityMonitor(context.applicationContext).also { instance = it }
             }
         }
-        
+
         val shared: StabilityMonitor?
             get() = instance
     }
-    
+
     var isMonitoring = false
         private set
     var currentSessionId: String? = null
-    
+
     private val incidentStore: File by lazy {
         File(context.cacheDir, "rj_incidents.json")
     }
     private val incidentStoreLock = Any()
-    
+
     private val workerExecutor = Executors.newSingleThreadExecutor()
-    
+
     private var chainedExceptionHandler: Thread.UncaughtExceptionHandler? = null
-    
+
     fun activate() {
         if (isMonitoring) return
         isMonitoring = true
-        
+
         // Chain existing handler
         chainedExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
-        
+
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             captureException(thread, throwable)
-            
+
             // Call chained handler
             chainedExceptionHandler?.uncaughtException(thread, throwable)
         }
-        
+
         // Upload any stored incidents
         workerExecutor.execute {
             uploadStoredIncidents()
         }
     }
-    
+
     fun deactivate() {
         if (!isMonitoring) return
         isMonitoring = false
-        
+
         // Restore original handler
         Thread.setDefaultUncaughtExceptionHandler(chainedExceptionHandler)
         chainedExceptionHandler = null
     }
-    
+
     fun transmitStoredReport() {
         workerExecutor.execute {
             uploadStoredIncidents()
         }
     }
-    
+
     private fun captureException(thread: Thread, throwable: Throwable) {
         val sw = StringWriter()
         throwable.printStackTrace(PrintWriter(sw))
         val stackTrace = sw.toString()
-        
+
         val frames = stackTrace.lines()
             .filter { it.trim().startsWith("at ") }
             .map { it.trim() }
-        
+
         val incident = IncidentRecord(
             sessionId = currentSessionId ?: "unknown",
             timestampMs = System.currentTimeMillis(),
@@ -227,17 +239,17 @@ class StabilityMonitor private constructor(private val context: Context) {
                 "priority" to thread.priority.toString()
             )
         )
-        
+
         ReplayOrchestrator.shared?.incrementFaultTally()
         persistIncident(incident)
-        
+
         // Flush visual frames to disk for crash safety
         try { VisualCapture.shared?.flushToDisk() } catch (_: Exception) { }
-        
+
         // Give time to write
         Thread.sleep(150)
     }
-    
+
     fun persistIncidentSync(incident: IncidentRecord) {
         try {
             synchronized(incidentStoreLock) {
@@ -251,7 +263,7 @@ class StabilityMonitor private constructor(private val context: Context) {
             DiagnosticLog.fault("Incident persist failed: ${e.message}")
         }
     }
-    
+
     private fun persistIncident(incident: IncidentRecord) {
         persistIncidentSync(incident)
     }
@@ -303,26 +315,26 @@ class StabilityMonitor private constructor(private val context: Context) {
             DiagnosticLog.fault("Failed to read stored incident: ${e.message}")
         }
     }
-    
+
     private fun transmitIncident(incident: IncidentRecord, completion: (Boolean) -> Unit) {
         val base = SegmentDispatcher.shared.endpoint
         val url = "$base/api/ingest/fault"
-        
+
         try {
             val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
             connection.requestMethod = "POST"
             connection.setRequestProperty("Content-Type", "application/json")
-            
+
             SegmentDispatcher.shared.apiToken?.let {
                 connection.setRequestProperty("x-rejourney-key", it)
             }
-            
+
             connection.doOutput = true
             connection.outputStream.write(incident.toJson().toString().toByteArray())
-            
+
             val responseCode = connection.responseCode
             completion(responseCode in 200..299)
-            
+
             connection.disconnect()
         } catch (e: Exception) {
             DiagnosticLog.fault("Failed to transmit incident: ${e.message}")

@@ -36,7 +36,7 @@ object DataCompression {
             def.setLevel(Deflater.BEST_COMPRESSION)
         }
     }
-    
+
     /**
      * Compress data using gzip (level 9)
      */
@@ -51,7 +51,7 @@ object DataCompression {
             null
         }
     }
-    
+
     /**
      * Compress string using gzip
      */

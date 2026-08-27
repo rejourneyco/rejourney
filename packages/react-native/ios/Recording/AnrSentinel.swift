@@ -16,10 +16,10 @@
 
 import Foundation
 
-@objc(AnrSentinel)
-public final class AnrSentinel: NSObject {
+@objc(RJNativeAnrSentinel)
+final class AnrSentinel: NSObject {
 
-    @objc public static let shared = AnrSentinel()
+    @objc static let shared = AnrSentinel()
 
     private let _freezeThreshold: TimeInterval = 5.0
     private let _pollFrequency: TimeInterval = 2.0
@@ -37,7 +37,7 @@ public final class AnrSentinel: NSObject {
         _stateLock.deallocate()
     }
 
-    @objc public func activate() {
+    @objc func activate() {
         if #available(iOS 14.0, *) {
             RejourneyMetricKitDiagnostics.shared.activate()
         }
@@ -59,7 +59,7 @@ public final class AnrSentinel: NSObject {
         t.start()
     }
 
-    @objc public func halt() {
+    @objc func halt() {
         if #available(iOS 14.0, *) {
             RejourneyMetricKitDiagnostics.shared.deactivate()
         }
@@ -148,8 +148,9 @@ public final class AnrSentinel: NSObject {
             )
         }
 
-        // A watchdog thread cannot safely unwind another Swift thread.
-        // MetricKit supplies the blocked main-thread tree on a later launch.
+        // A watchdog thread cannot safely or accurately unwind another Swift
+        // thread. MetricKit supplies the blocked main-thread tree later; do not
+        // publish this watchdog's own call stack as application evidence.
         TelemetryPipeline.shared.recordAnrEvent(durationMs: ms, stack: nil, incidentId: incidentId)
 
         // Persist ANR incident and send through /api/ingest/fault so ANRs survive
@@ -181,17 +182,17 @@ private struct VolatileState {
     var lastAnrReport: TimeInterval = 0
 }
 
-@objc(ResponsivenessWatcher)
-public final class ResponsivenessWatcher: NSObject {
-    @objc public static let shared = ResponsivenessWatcher()
+@objc(RJNativeResponsivenessWatcher)
+final class ResponsivenessWatcher: NSObject {
+    @objc static let shared = ResponsivenessWatcher()
 
     private override init() { super.init() }
 
-    @objc public func activate() {
+    @objc func activate() {
         AnrSentinel.shared.activate()
     }
 
-    @objc public func halt() {
+    @objc func halt() {
         AnrSentinel.shared.halt()
     }
 }

@@ -18,17 +18,17 @@ import UIKit
 import Network
 import QuartzCore
 
-@objc(ReplayOrchestrator)
-public final class ReplayOrchestrator: NSObject {
+@objc(RJNativeReplayOrchestrator)
+final class ReplayOrchestrator: NSObject {
 
-    @objc public static let shared = ReplayOrchestrator()
+    @objc static let shared = ReplayOrchestrator()
 
-    @objc public var apiToken: String?
-    @objc public var replayId: String?
-    @objc public var replayStartMs: UInt64 = 0
-    @objc public var frameBundleSize: Int = 3
+    @objc var apiToken: String?
+    @objc var replayId: String?
+    @objc var replayStartMs: UInt64 = 0
+    @objc var frameBundleSize: Int = 3
 
-    public var serverEndpoint: String {
+    var serverEndpoint: String {
         get { TelemetryPipeline.shared.endpoint }
         set {
             TelemetryPipeline.shared.endpoint = newValue
@@ -37,36 +37,36 @@ public final class ReplayOrchestrator: NSObject {
         }
     }
 
-    @objc public var snapshotInterval: Double = 1.0
-    @objc public var compressionLevel: Double = 0.5
-    @objc public var visualCaptureEnabled: Bool = true
-    @objc public var interactionCaptureEnabled: Bool = true
-    @objc public var faultTrackingEnabled: Bool = true
-    @objc public var responsivenessCaptureEnabled: Bool = true
-    @objc public var consoleCaptureEnabled: Bool = true
-    @objc public var maskTextInputsByDefault: Bool = true
-    @objc public var maskImagesAndVideosByDefault: Bool = false
-    @objc public var captureNativeSheets: Bool = true
-    @objc public var wifiRequired: Bool = false
-    @objc public var hierarchyCaptureEnabled: Bool = true
-    @objc public var hierarchyCaptureInterval: Double = 2.0
-    @objc public private(set) var currentScreenName: String?
+    @objc var snapshotInterval: Double = 1.0
+    @objc var compressionLevel: Double = 0.5
+    @objc var visualCaptureEnabled: Bool = true
+    @objc var interactionCaptureEnabled: Bool = true
+    @objc var faultTrackingEnabled: Bool = true
+    @objc var responsivenessCaptureEnabled: Bool = true
+    @objc var consoleCaptureEnabled: Bool = true
+    @objc var maskTextInputsByDefault: Bool = true
+    @objc var maskImagesAndVideosByDefault: Bool = false
+    @objc var captureNativeSheets: Bool = true
+    @objc var wifiRequired: Bool = false
+    @objc var hierarchyCaptureEnabled: Bool = true
+    @objc var hierarchyCaptureInterval: Double = 2.0
+    @objc private(set) var currentScreenName: String?
 
     // Remote config from backend (set via setRemoteConfig before session start)
-    @objc public private(set) var remoteRejourneyEnabled: Bool = true
-    @objc public private(set) var remoteRecordingEnabled: Bool = true
-    @objc public private(set) var remoteSampleRate: Int = 100
-    @objc public private(set) var remoteMaxRecordingMinutes: Int = 10
+    @objc private(set) var remoteRejourneyEnabled: Bool = true
+    @objc private(set) var remoteRecordingEnabled: Bool = true
+    @objc private(set) var remoteSampleRate: Int = 100
+    @objc private(set) var remoteMaxRecordingMinutes: Int = 10
 
     private var _netMonitor: NWPathMonitor?
     private var _netReady = false
     private var _live = false
 
     // Network state tracking
-    @objc public private(set) var currentNetworkType: String = "unknown"
-    @objc public private(set) var currentCellularGeneration: String = "unknown"
-    @objc public private(set) var networkIsConstrained: Bool = false
-    @objc public private(set) var networkIsExpensive: Bool = false
+    @objc private(set) var currentNetworkType: String = "unknown"
+    @objc private(set) var currentCellularGeneration: String = "unknown"
+    @objc private(set) var networkIsConstrained: Bool = false
+    @objc private(set) var networkIsExpensive: Bool = false
 
     // App startup tracking - use actual process start time from kernel
     private static var processStartTime: TimeInterval = {
@@ -110,7 +110,7 @@ public final class ReplayOrchestrator: NSObject {
     }
 
     /// Fast session start using existing credentials - skips credential fetch for faster restart
-    @objc public func beginReplayFast(apiToken: String, serverEndpoint: String, credential: String, captureSettings: [String: Any]? = nil) {
+    @objc func beginReplayFast(apiToken: String, serverEndpoint: String, credential: String, captureSettings: [String: Any]? = nil) {
         let perf = PerformanceSnapshot.capture()
         DiagnosticLog.debugSessionCreate(phase: "ORCHESTRATOR_FAST_INIT", details: "beginReplayFast with existing credential", perf: perf)
 
@@ -132,7 +132,7 @@ public final class ReplayOrchestrator: NSObject {
         }
     }
 
-    @objc public func beginReplay(apiToken: String, serverEndpoint: String, captureSettings: [String: Any]? = nil) {
+    @objc func beginReplay(apiToken: String, serverEndpoint: String, captureSettings: [String: Any]? = nil) {
         let perf = PerformanceSnapshot.capture()
         DiagnosticLog.debugSessionCreate(phase: "ORCHESTRATOR_INIT", details: "beginReplay", perf: perf)
 
@@ -157,15 +157,15 @@ public final class ReplayOrchestrator: NSObject {
         }
     }
 
-    @objc public func endReplay() {
+    @objc func endReplay() {
         endReplay(completion: nil)
     }
 
-    @objc public func endReplay(completion: ((Bool, Bool) -> Void)?) {
+    @objc func endReplay(completion: ((Bool, Bool) -> Void)?) {
         endReplayInternal(reason: "unspecified", completion: completion)
     }
 
-    @objc public func endReplayWithReason(_ endReason: String, completion: ((Bool, Bool) -> Void)? = nil) {
+    @objc func endReplayWithReason(_ endReason: String, completion: ((Bool, Bool) -> Void)? = nil) {
         endReplayInternal(reason: endReason, completion: completion)
     }
 
@@ -199,7 +199,14 @@ public final class ReplayOrchestrator: NSObject {
             "rageTapCount": _rageCount,
             "deadTapCount": _deadTapCount,
             "screensVisited": _visitedScreens,
-            "screenCount": Set(_visitedScreens).count
+            "screenCount": Set(_visitedScreens).count,
+            // Frames the SDK declined to capture. Without these a heavily
+            // degraded replay is indistinguishable from a complete one.
+            "framesSkippedThrottle": VisualCapture.shared.skippedFramesThrottle,
+            "framesSkippedBacklog": VisualCapture.shared.skippedFramesBacklog,
+            "framesSkippedMapMoving": VisualCapture.shared.skippedFramesMapMoving,
+            "framesCaptured": VisualCapture.shared.framesCaptured,
+            "framesSkippedDuplicate": VisualCapture.shared.skippedFramesDuplicate
         ]
         let queueDepthAtFinalize = TelemetryPipeline.shared.getQueueDepth()
 
@@ -248,21 +255,21 @@ public final class ReplayOrchestrator: NSObject {
         }
     }
 
-    @objc public func redactView(_ view: UIView) {
+    @objc func redactView(_ view: UIView) {
         VisualCapture.shared.registerRedaction(view)
     }
 
-    @objc public func unredactView(_ view: UIView) {
+    @objc func unredactView(_ view: UIView) {
         VisualCapture.shared.unregisterRedaction(view)
     }
 
     /// Set remote configuration from backend
     /// Called by JS side before startSession to apply server-side settings
-    @objc public func setRemoteConfig(
+    @objc func setRemoteConfig(
         rejourneyEnabled: Bool,
         recordingEnabled: Bool,
         sampleRate: Int,
-        isSampledIn: Bool,
+        isSampledIn: Bool = true,
         maxRecordingMinutes: Int
     ) {
         self.remoteRejourneyEnabled = rejourneyEnabled
@@ -289,26 +296,26 @@ public final class ReplayOrchestrator: NSObject {
         DiagnosticLog.trace("[ReplayOrchestrator] Remote config applied: rejourneyEnabled=\(rejourneyEnabled), recordingEnabled=\(recordingEnabled), sampleRate=\(sampleRate)%, maxRecording=\(maxRecordingMinutes)min, isSampledIn=\(isSampledIn)")
     }
 
-    @objc public func attachAttribute(key: String, value: String) {
+    @objc func attachAttribute(key: String, value: String) {
         TelemetryPipeline.shared.recordAttribute(key: key, value: value)
     }
 
-    @objc public func recordCustomEvent(name: String, payload: String?) {
+    @objc func recordCustomEvent(name: String, payload: String?) {
         TelemetryPipeline.shared.recordCustomEvent(name: name, payload: payload ?? "")
     }
 
-    @objc public func associateUser(_ userId: String) {
+    @objc func associateUser(_ userId: String) {
         TelemetryPipeline.shared.recordUserAssociation(userId)
     }
 
-    @objc public func currentReplayId() -> String {
+    @objc func currentReplayId() -> String {
         replayId ?? ""
     }
 
-    @objc public func activateGestureRecording() {
+    @objc func activateGestureRecording() {
     }
 
-    @objc public func recoverInterruptedReplay(completion: @escaping (String?) -> Void) {
+    @objc func recoverInterruptedReplay(completion: @escaping (String?) -> Void) {
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             completion(nil)
             return
@@ -399,16 +406,16 @@ public final class ReplayOrchestrator: NSObject {
         }
     }
 
-    @objc public func incrementFaultTally() { _crashCount += 1 }
-    @objc public func incrementStalledTally() { _freezeCount += 1 }
-    @objc public func incrementExceptionTally() { _errorCount += 1 }
-    @objc public func incrementTapTally() { _tapCount += 1 }
-    @objc public func logScrollAction() { _scrollCount += 1 }
-    @objc public func incrementGestureTally() { _gestureCount += 1 }
-    @objc public func incrementRageTapTally() { _rageCount += 1 }
-    @objc public func incrementDeadTapTally() { _deadTapCount += 1 }
+    @objc func incrementFaultTally() { _crashCount += 1 }
+    @objc func incrementStalledTally() { _freezeCount += 1 }
+    @objc func incrementExceptionTally() { _errorCount += 1 }
+    @objc func incrementTapTally() { _tapCount += 1 }
+    @objc func logScrollAction() { _scrollCount += 1 }
+    @objc func incrementGestureTally() { _gestureCount += 1 }
+    @objc func incrementRageTapTally() { _rageCount += 1 }
+    @objc func incrementDeadTapTally() { _deadTapCount += 1 }
 
-    @objc public func logScreenView(_ screenId: String) {
+    @objc func logScreenView(_ screenId: String) {
         guard !screenId.isEmpty else { return }
         if _visitedScreens.count >= 500 {
             _visitedScreens.removeFirst(_visitedScreens.count - 250)
@@ -472,14 +479,15 @@ public final class ReplayOrchestrator: NSObject {
         captureNativeSheets = cfg["captureNativeSheets"] as? Bool ?? true
         wifiRequired = cfg["wifiOnly"] as? Bool ?? false
         frameBundleSize = cfg["screenshotBatchSize"] as? Int ?? 3
+        SegmentDispatcher.shared.collectGeoLocation = cfg["collectGeoLocation"] as? Bool ?? true
+        SegmentDispatcher.shared.observeOnly = cfg["observeOnly"] as? Bool ?? false
         InteractionRecorder.shared.configureRageTapDetection(
             enabled: cfg["detectRageTaps"] as? Bool ?? true,
             threshold: cfg["rageTapThreshold"] as? Int ?? 3,
             timeWindowMs: cfg["rageTapTimeWindow"] as? Int ?? 500,
             radius: CGFloat(cfg["rageTapRadius"] as? Double ?? 50)
         )
-        SegmentDispatcher.shared.collectGeoLocation = cfg["collectGeoLocation"] as? Bool ?? true
-        SegmentDispatcher.shared.observeOnly = cfg["observeOnly"] as? Bool ?? false
+        TelemetryPipeline.shared.collectDeviceInfo = cfg["collectDeviceInfo"] as? Bool ?? true
     }
 
     private func _monitorNetwork(token: String) {
@@ -555,7 +563,7 @@ public final class ReplayOrchestrator: NSObject {
 
         // Record after prepareForNewSession clears stale buffered events. When
         // this lived in _initSession, the new session ring was wiped immediately
-        // afterward and iOS sessions silently lost their app_startup event.
+        // afterward and Swift sessions silently lost their app_startup event.
         _recordAppStartup()
 
         // Reactivate the dispatcher in case it was halted from a previous session

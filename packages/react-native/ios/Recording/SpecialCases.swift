@@ -33,20 +33,20 @@ enum MapSDKType {
 /// is guarded by responds(to:), null checks, and do/catch.  If any
 /// hook fails we fall back to mapIdle = true so capture is never
 /// permanently blocked.  We never crash the host app.
-@objc(SpecialCases)
-public final class SpecialCases: NSObject {
+@objc(RJNativeSpecialCases)
+final class SpecialCases: NSObject {
 
-    @objc public static let shared = SpecialCases()
+    @objc static let shared = SpecialCases()
 
     // MARK: - Public state
 
     /// True when the current key window contains a supported map view.
-    @objc public private(set) var mapVisible: Bool = false
+    @objc private(set) var mapVisible: Bool = false
 
     /// True when the map's camera has settled (no user gesture, no animation).
     /// When mapVisible is false this value is meaningless.
     /// Defaults to true so that if we fail to hook idle we still capture.
-    @objc public private(set) var mapIdle: Bool = true {
+    @objc private(set) var mapIdle: Bool = true {
         didSet {
             if mapIdle && !oldValue && mapVisible {
                 // Map just settled — capture a frame immediately instead of
@@ -95,11 +95,13 @@ public final class SpecialCases: NSObject {
 
     /// One-time diagnostic scan counter for debug logging.
     private var _diagScanCount = 0
+    private var _lastMapScanTime: CFAbsoluteTime = 0
+    private let _mapScanIntervalSec: CFAbsoluteTime = 1
 
     /// Scan the key window for a known map view.
     /// Call this from the capture timer (main thread, ~1 Hz).
     /// Returns quickly on the first match; limited to depth 40.
-    @objc public func refreshMapState() {
+    @objc func refreshMapState() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in self?.refreshMapState() }
             return
@@ -113,6 +115,11 @@ public final class SpecialCases: NSObject {
             return
         }
 
+        let now = CFAbsoluteTimeGetCurrent()
+        if _diagScanCount >= 3 && now - _lastMapScanTime < _mapScanIntervalSec {
+            return
+        }
+        _lastMapScanTime = now
         _diagScanCount += 1
 
         if _diagScanCount == 1 {
@@ -214,6 +221,15 @@ public final class SpecialCases: NSObject {
     /// Walk the superclass chain and return the map SDK type if any
     /// ancestor is a known map base class.
     ///
+    /// True when this view is a map from any SDK we recognise.
+    ///
+    /// Capture uses this to leave map internals alone: a map lays its
+    /// annotations out in its own coordinate space, so rects converted out of
+    /// that hierarchy do not line up with what they meant to cover.
+    @objc func isMapView(_ view: UIView) -> Bool {
+        return _classifyByInheritance(view) != nil
+    }
+
     /// NSStringFromClass for Swift classes includes the module prefix, e.g.:
     ///   "MapboxMaps.MapView", "rnmapbox_maps.RNMBXMapView"
     /// The module prefix varies by build config (static lib, framework, etc.)
@@ -263,6 +279,13 @@ public final class SpecialCases: NSObject {
             _hookGoogleMaps(mapView)
         case .mapbox:
             _hookMapbox(mapView)
+        }
+
+        _observeContinuousGestures(in: mapView)
+        if _observedGestureRecognizers.isEmpty {
+            // If delegate hooks are unavailable and the SDK exposes no
+            // recognizers we can observe, fall back to raw touch idle gating.
+            _usesGestureBasedIdle = true
         }
     }
 
@@ -347,18 +370,7 @@ public final class SpecialCases: NSObject {
             return
         }
 
-        // Only observe continuous gestures that produce map motion
-        // (pan, pinch, rotate, pitch — typically UIPanGestureRecognizer,
-        // UIPinchGestureRecognizer, UIRotationGestureRecognizer, and
-        // Mapbox's custom pitch handler which is also a pan recognizer).
-        for gr in recognizers {
-            if gr is UIPanGestureRecognizer ||
-               gr is UIPinchGestureRecognizer ||
-               gr is UIRotationGestureRecognizer {
-                gr.addTarget(self, action: #selector(_handleMapGesture(_:)))
-                _observedGestureRecognizers.append(gr)
-            }
-        }
+        _observeContinuousGestures(on: target)
 
         if _observedGestureRecognizers.isEmpty {
             DiagnosticLog.trace("[SpecialCases] Mapbox v10+: no continuous gesture recognizers found, falling back to touch-based")
@@ -402,8 +414,10 @@ public final class SpecialCases: NSObject {
     /// Target-action handler for map gesture recognizers.
     @objc private func _handleMapGesture(_ gr: UIGestureRecognizer) {
         switch gr.state {
-        case .began:
-            _activeGestureCount += 1
+        case .began, .changed:
+            if gr.state == .began {
+                _activeGestureCount += 1
+            }
             _gestureDebounceTimer?.invalidate()
             _gestureDebounceTimer = nil
             if mapIdle {
@@ -432,11 +446,38 @@ public final class SpecialCases: NSObject {
         }
     }
 
+    private func _observeContinuousGestures(in view: UIView, depth: Int = 0) {
+        guard depth < 8 else { return }
+        _observeContinuousGestures(on: view)
+        for subview in view.subviews {
+            _observeContinuousGestures(in: subview, depth: depth + 1)
+        }
+    }
+
+    private func _observeContinuousGestures(on view: UIView) {
+        guard let recognizers = view.gestureRecognizers else { return }
+        for recognizer in recognizers where _isMapMotionGesture(recognizer) {
+            guard !_observedGestureRecognizers.contains(where: { $0 === recognizer }) else { continue }
+            recognizer.addTarget(self, action: #selector(_handleMapGesture(_:)))
+            _observedGestureRecognizers.append(recognizer)
+        }
+
+        if !_observedGestureRecognizers.isEmpty {
+            _usesGestureBasedIdle = true
+        }
+    }
+
+    private func _isMapMotionGesture(_ recognizer: UIGestureRecognizer) -> Bool {
+        recognizer is UIPanGestureRecognizer ||
+            recognizer is UIPinchGestureRecognizer ||
+            recognizer is UIRotationGestureRecognizer
+    }
+
     // MARK: - Touch-based idle detection (fallback for when gesture observation fails)
 
     /// Called by InteractionRecorder when a touch begins while a map is visible.
-    @objc public func notifyTouchBegan() {
-        guard _usesGestureBasedIdle, _observedGestureRecognizers.isEmpty, mapVisible else { return }
+    @objc func notifyTouchBegan() {
+        guard mapVisible else { return }
         _gestureDebounceTimer?.invalidate()
         _gestureDebounceTimer = nil
         if mapIdle {
@@ -445,8 +486,8 @@ public final class SpecialCases: NSObject {
     }
 
     /// Called by InteractionRecorder when a touch ends/cancels while a map is visible.
-    @objc public func notifyTouchEnded() {
-        guard _usesGestureBasedIdle, _observedGestureRecognizers.isEmpty, mapVisible else { return }
+    @objc func notifyTouchEnded() {
+        guard mapVisible else { return }
         _gestureDebounceTimer?.invalidate()
         _gestureDebounceTimer = Timer.scheduledTimer(
             withTimeInterval: SpecialCases._gestureDebounceDelay,

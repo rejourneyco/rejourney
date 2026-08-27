@@ -97,12 +97,12 @@ private func _rjSignalHandler(_ signum: Int32) {
     raise(signum)
 }
 
-@objc(StabilityMonitor)
-public final class StabilityMonitor: NSObject {
+@objc(RJNativeStabilityMonitor)
+final class StabilityMonitor: NSObject {
 
-    @objc public static let shared = StabilityMonitor()
-    @objc public var isMonitoring = false
-    @objc public var currentSessionId: String?
+    @objc static let shared = StabilityMonitor()
+    @objc var isMonitoring = false
+    @objc var currentSessionId: String?
 
     private let _incidentStore: URL
     private let _incidentStoreLock = NSLock()
@@ -119,7 +119,7 @@ public final class StabilityMonitor: NSObject {
         super.init()
     }
 
-    @objc public func activate() {
+    @objc func activate() {
         guard !isMonitoring else { return }
         isMonitoring = true
 
@@ -138,7 +138,7 @@ public final class StabilityMonitor: NSObject {
         }
     }
 
-    @objc public func deactivate() {
+    @objc func deactivate() {
         guard isMonitoring else { return }
         isMonitoring = false
 
@@ -155,7 +155,7 @@ public final class StabilityMonitor: NSObject {
         StabilityMonitor._chainedSignalHandlers.removeAll()
     }
 
-    @objc public func transmitStoredReport() {
+    @objc func transmitStoredReport() {
         _workerQueue.async { [weak self] in
             self?._uploadStoredIncidents()
         }
@@ -238,6 +238,8 @@ public final class StabilityMonitor: NSObject {
             && existing.category.lowercased() == "exception"
             && !existing.frames.isEmpty
 
+        // An uncaught NSException later terminates through SIGABRT. Keep the
+        // exception's original call stack instead of the signal-handler stack.
         if existingHasUsefulException && incoming.category.lowercased() == "signal" {
             return false
         }
@@ -328,17 +330,17 @@ public final class StabilityMonitor: NSObject {
     }
 }
 
-@objc(FaultTracker)
-public final class FaultTracker: NSObject {
-    @objc public static let shared = FaultTracker()
+@objc(RJNativeFaultTracker)
+final class FaultTracker: NSObject {
+    @objc static let shared = FaultTracker()
 
     private override init() { super.init() }
 
-    @objc public func activate() {
+    @objc func activate() {
         StabilityMonitor.shared.activate()
     }
 
-    @objc public func deactivate() {
+    @objc func deactivate() {
         StabilityMonitor.shared.deactivate()
     }
 }

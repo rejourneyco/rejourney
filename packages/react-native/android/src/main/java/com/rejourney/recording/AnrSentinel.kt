@@ -29,32 +29,32 @@ import kotlin.concurrent.thread
 /**
  * ANR (Application Not Responding) detection sentinel
  * Android implementation aligned with iOS AnrSentinel.swift
- * 
+ *
  * Uses a watchdog thread to detect main thread hangs > threshold
  */
 class AnrSentinel private constructor() {
-    
+
     companion object {
         @Volatile
         private var instance: AnrSentinel? = null
-        
+
         val shared: AnrSentinel
             get() = instance ?: synchronized(this) {
                 instance ?: AnrSentinel().also { instance = it }
             }
     }
-    
+
     var currentSessionId: String? = null
     var anrThresholdMs: Long = 5000L
-    
+
     private var watchdogThread: Thread? = null
     private val isActive = AtomicBoolean(false)
     private val lastResponseTime = AtomicLong(SystemClock.uptimeMillis())
     private val pingSequence = AtomicInteger(0)
     private val pongSequence = AtomicInteger(0)
-    
+
     private val mainHandler = Handler(Looper.getMainLooper())
-    
+
     fun activate() {
         if (isActive.getAndSet(true)) return
 
@@ -62,41 +62,41 @@ class AnrSentinel private constructor() {
         // previous app background periods.
         lastResponseTime.set(SystemClock.uptimeMillis())
         pongSequence.set(pingSequence.get())
-        
+
         startWatchdog()
     }
-    
+
     fun deactivate() {
         if (!isActive.getAndSet(false)) return
-        
+
         watchdogThread?.interrupt()
         watchdogThread = null
     }
-    
+
     private fun startWatchdog() {
         watchdogThread = thread(name = "RJ-ANR-Watchdog", isDaemon = true) {
             val checkInterval = 1000L // 1 second
-            
+
             while (isActive.get() && !Thread.currentThread().isInterrupted) {
                 try {
                     // Send ping to main thread
                     val currentPing = pingSequence.incrementAndGet()
-                    
+
                     mainHandler.post {
                         // Main thread is responsive, update pong
                         pongSequence.set(currentPing)
                         lastResponseTime.set(SystemClock.uptimeMillis())
                     }
-                    
+
                     Thread.sleep(checkInterval)
-                    
+
                     // Check if main thread responded
                     val elapsed = SystemClock.uptimeMillis() - lastResponseTime.get()
                     val missedPongs = pingSequence.get() - pongSequence.get()
-                    
+
                     if (elapsed >= anrThresholdMs && missedPongs > 0) {
                         captureAnr(elapsed)
-                        
+
                         // Reset to avoid duplicate reports
                         lastResponseTime.set(SystemClock.uptimeMillis())
                         pongSequence.set(pingSequence.get())
@@ -110,18 +110,18 @@ class AnrSentinel private constructor() {
             }
         }
     }
-    
+
     private fun captureAnr(durationMs: Long) {
         try {
             val mainThread = Looper.getMainLooper().thread
             val stackTrace = mainThread.stackTrace
-            
+
             val frames = stackTrace.map { element ->
                 "${element.className}.${element.methodName}(${element.fileName}:${element.lineNumber})"
             }
-            
+
             ReplayOrchestrator.shared?.incrementStalledTally()
-            
+
             // Route ANR through TelemetryPipeline so it arrives in the events
             // batch and the backend ingest worker can insert it into the anrs table
             val stackStr = frames.joinToString("\n")
@@ -148,9 +148,9 @@ class AnrSentinel private constructor() {
             )
             StabilityMonitor.shared?.persistIncidentSync(incident)
             StabilityMonitor.shared?.transmitStoredReport()
-            
+
             DiagnosticLog.fault("ANR detected: ${durationMs}ms hang")
-            
+
         } catch (e: Exception) {
             DiagnosticLog.fault("Failed to capture ANR: ${e.message}")
         }

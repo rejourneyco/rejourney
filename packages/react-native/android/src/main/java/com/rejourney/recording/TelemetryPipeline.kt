@@ -38,58 +38,60 @@ import kotlin.math.roundToInt
  * Android implementation aligned with iOS TelemetryPipeline.swift
  */
 class TelemetryPipeline private constructor(private val context: Context) {
-    
+
     companion object {
         @Volatile
         private var instance: TelemetryPipeline? = null
-        
+
         fun getInstance(context: Context): TelemetryPipeline {
             return instance ?: synchronized(this) {
                 instance ?: TelemetryPipeline(context.applicationContext).also { instance = it }
             }
         }
-        
+
         val shared: TelemetryPipeline?
             get() = instance
     }
-    
+
     var endpoint: String = "https://api.rejourney.co"
         set(value) {
             field = value
             SegmentDispatcher.shared.endpoint = value
         }
-    
+
     var currentReplayId: String? = null
         set(value) {
             field = value
             SegmentDispatcher.shared.currentReplayId = value
         }
-    
+
     var credential: String? = null
         set(value) {
             field = value
             SegmentDispatcher.shared.credential = value
         }
-    
+
     var apiToken: String? = null
         set(value) {
             field = value
             SegmentDispatcher.shared.apiToken = value
         }
-    
+
     var projectId: String? = null
         set(value) {
             field = value
             SegmentDispatcher.shared.projectId = value
         }
-    
+
     /// SDK's sampling decision for server-side enforcement
     var isSampledIn: Boolean = true
         set(value) {
             field = value
             SegmentDispatcher.shared.isSampledIn = value
         }
-    
+
+    var collectDeviceInfo: Boolean = true
+
     // Event ring buffer
     private val eventRing = EventRingBuffer(5000)
     private val frameQueue = FrameBundleQueue(200)
@@ -97,13 +99,13 @@ class TelemetryPipeline private constructor(private val context: Context) {
     private var draining = false
     private val drainLock = ReentrantLock()
     private val shutdownCompletions = mutableListOf<() -> Unit>()
-    
+
     private val serialWorker = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var heartbeatRunnable: Runnable? = null
-    
+
     private val batchSizeLimit = 500_000
-    
+
     // Dead tap detection — timestamp comparison.
     // After a tap, a 400ms timer fires and checks whether any "response" event
     // (navigation or input) occurred since the tap.  If not → dead tap.
@@ -116,13 +118,18 @@ class TelemetryPipeline private constructor(private val context: Context) {
     private val deadTapTimeoutMs: Long = 400
     private var lastTapTs: Long = 0
     private var lastResponseTs: Long = 0
-    
+
     fun activate() {
         // Upload any pending data from previous sessions first
         uploadPendingSessions()
-        
+
         // Start heartbeat timer on main thread
         mainHandler.post {
+            // A Runnable that re-posts itself stays queued on the Handler after
+            // its reference is overwritten. Re-activating for a new session
+            // without removing the previous one would leave it calling
+            // dispatchNow() every 5s for the rest of the process.
+            heartbeatRunnable?.let { mainHandler.removeCallbacks(it) }
             heartbeatRunnable = object : Runnable {
                 override fun run() {
                     dispatchNow()
@@ -132,7 +139,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             mainHandler.postDelayed(heartbeatRunnable!!, 5000)
         }
     }
-    
+
     /**
      * Pause the heartbeat timer when the app goes to background.
      * This prevents the pipeline from uploading empty event batches
@@ -142,7 +149,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
         heartbeatRunnable?.let { mainHandler.removeCallbacks(it) }
         heartbeatRunnable = null
     }
-    
+
     /**
      * Resume the heartbeat timer when the app returns to foreground.
      */
@@ -158,18 +165,18 @@ class TelemetryPipeline private constructor(private val context: Context) {
             mainHandler.postDelayed(heartbeatRunnable!!, 5000)
         }
     }
-    
+
     fun shutdown(completion: (() -> Unit)? = null, skipVisualFlush: Boolean = false) {
         heartbeatRunnable?.let { mainHandler.removeCallbacks(it) }
         heartbeatRunnable = null
 
         drainPendingDataForShutdown(completion, skipVisualFlush)
     }
-    
+
     fun finalizeAndShip() {
         shutdown()
     }
-    
+
     fun submitFrameBundle(
         payload: ByteArray,
         filename: String,
@@ -197,14 +204,14 @@ class TelemetryPipeline private constructor(private val context: Context) {
             DiagnosticLog.trace("[TelemetryPipeline] Dropped stale pending telemetry for new session ${replayId.take(20)} (events=$droppedEvents, frames=$droppedFrames)")
         }
     }
-    
+
     fun dispatchNow() {
         serialWorker.execute {
             shipPendingEvents()
             shipPendingFrames()
         }
     }
-    
+
     fun getQueueDepth(): Int {
         return eventRing.size() + frameQueue.size()
     }
@@ -308,13 +315,13 @@ class TelemetryPipeline private constructor(private val context: Context) {
             completions.forEach { it() }
         }
     }
-    
+
     private fun uploadPendingSessions() {
         // Intentionally deferred: crash/interruption recovery currently restores
         // pending visual frames via ReplayOrchestrator + VisualCapture only.
         // Telemetry events remain best-effort and are not replayed from EventBuffer yet.
     }
-    
+
     private fun shipPendingFrames() {
         val next = frameQueue.dequeue()
         if (next == null) {
@@ -341,9 +348,9 @@ class TelemetryPipeline private constructor(private val context: Context) {
         if (next.sessionId != null && next.sessionId != currentReplayId) {
             DiagnosticLog.trace("[TelemetryPipeline] shipPendingFrames: routing ${next.count} frames to captured session ${next.sessionId} (current=${currentReplayId})")
         }
-        
+
         DiagnosticLog.trace("[TelemetryPipeline] shipPendingFrames: transmitting ${next.count} frames to SegmentDispatcher")
-        
+
         SegmentDispatcher.shared.transmitFrameBundleForSession(
             sessionId = targetSession,
             payload = next.payload,
@@ -364,27 +371,27 @@ class TelemetryPipeline private constructor(private val context: Context) {
             }
         }
     }
-    
+
     private fun shipPendingEvents() {
         val batch = eventRing.drain(batchSizeLimit)
         if (batch.isEmpty()) return
-        
+
         val payload = serializeBatch(batch)
         val compressed = payload.gzipCompress()
         if (compressed == null) {
             batch.forEach { eventRing.push(it) }
             return
         }
-        
+
         val seq = batchSeq++
-        
+
         SegmentDispatcher.shared.transmitEventBatch(compressed, seq, batch.size) { ok ->
             if (!ok) {
                 batch.forEach { eventRing.push(it) }
             }
         }
     }
-    
+
     private fun serializeBatch(events: List<EventEntry>): ByteArray {
         val jsonEvents = JSONArray()
         for (e in events) {
@@ -397,42 +404,44 @@ class TelemetryPipeline private constructor(private val context: Context) {
                 jsonEvents.put(obj)
             } catch (_: Exception) { }
         }
-        
+
         val displayMetrics = context.resources.displayMetrics
         val density = displayMetrics.density.takeIf { it > 0f } ?: 1f
         val orchestrator = ReplayOrchestrator.shared
-        
+
         val meta = JSONObject().apply {
             put("platform", "android")
-            put("model", Build.MODEL)
-            put("osVersion", Build.VERSION.RELEASE)
-            put("vendorId", DeviceRegistrar.shared?.deviceFingerprint ?: "")
             put("time", System.currentTimeMillis() / 1000.0)
-            put("networkType", orchestrator?.currentNetworkType ?: "unknown")
-            put("isConstrained", orchestrator?.networkIsConstrained ?: false)
-            put("isExpensive", orchestrator?.networkIsExpensive ?: false)
-            put("appVersion", getAppVersion())
             put("sdkVersion", RejourneySdkInfo.sdkVersion)
-            put("appId", context.packageName)
-            put("screenWidth", (displayMetrics.widthPixels / density).roundToInt())
-            put("screenHeight", (displayMetrics.heightPixels / density).roundToInt())
-            put("screenWidthPixels", displayMetrics.widthPixels)
-            put("screenHeightPixels", displayMetrics.heightPixels)
-            put("screenScale", density.toDouble())
-            put("pixelRatio", density.toDouble())
-            put("coordinateSpace", "dp")
-            put("systemName", "Android")
-            put("name", Build.DEVICE)
+            if (collectDeviceInfo) {
+                put("model", Build.MODEL)
+                put("osVersion", Build.VERSION.RELEASE)
+                put("vendorId", DeviceRegistrar.shared?.deviceFingerprint ?: "")
+                put("networkType", orchestrator?.currentNetworkType ?: "unknown")
+                put("isConstrained", orchestrator?.networkIsConstrained ?: false)
+                put("isExpensive", orchestrator?.networkIsExpensive ?: false)
+                put("appVersion", getAppVersion())
+                put("appId", context.packageName)
+                put("screenWidth", (displayMetrics.widthPixels / density).roundToInt())
+                put("screenHeight", (displayMetrics.heightPixels / density).roundToInt())
+                put("screenWidthPixels", displayMetrics.widthPixels)
+                put("screenHeightPixels", displayMetrics.heightPixels)
+                put("screenScale", density.toDouble())
+                put("pixelRatio", density.toDouble())
+                put("coordinateSpace", "dp")
+                put("systemName", "Android")
+                put("name", Build.DEVICE)
+            }
         }
-        
+
         val wrapper = JSONObject().apply {
             put("events", jsonEvents)
             put("deviceInfo", meta)
         }
-        
+
         return wrapper.toString().toByteArray(Charsets.UTF_8)
     }
-    
+
     private fun getAppVersion(): String {
         return try {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
@@ -440,9 +449,9 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "unknown"
         }
     }
-    
+
     // Event Recording Methods
-    
+
     fun recordAttribute(key: String, value: String) {
         enqueue(mapOf(
             "type" to "custom",
@@ -451,7 +460,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "payload" to "{\"key\":\"$key\",\"value\":\"$value\"}"
         ))
     }
-    
+
     fun recordCustomEvent(name: String, payload: String) {
         enqueue(mapOf(
             "type" to "custom",
@@ -460,7 +469,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "payload" to payload
         ))
     }
-    
+
     fun recordConsoleLogEvent(level: String, message: String) {
         enqueue(mapOf(
             "type" to "log",
@@ -469,7 +478,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "message" to message
         ))
     }
-    
+
     fun recordJSErrorEvent(
         name: String,
         message: String,
@@ -504,7 +513,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
         // Prioritize JS error delivery to reduce loss on fatal terminations.
         serialWorker.execute { shipPendingEvents() }
     }
-    
+
     fun recordAnrEvent(durationMs: Long, stack: String?, incidentId: String? = null) {
         val event = mutableMapOf<String, Any>(
             "type" to "anr",
@@ -522,7 +531,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
         // Prioritize ANR delivery while the process is still alive.
         serialWorker.execute { shipPendingEvents() }
     }
-    
+
     fun recordUserAssociation(userId: String) {
         enqueue(mapOf(
             "type" to "user_identity_changed",
@@ -530,11 +539,11 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "userId" to userId
         ))
     }
-    
+
     fun recordTapEvent(label: String, x: Long, y: Long, isInteractive: Boolean = false) {
         // Cancel any existing dead tap timer (new tap supersedes previous)
         cancelDeadTapTimer()
-        
+
         val tapTs = ts()
         enqueue(mapOf(
             "type" to "touch",
@@ -545,11 +554,11 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "y" to y,
             "touches" to listOf(mapOf("x" to x, "y" to y, "timestamp" to tapTs))
         ))
-        
+
         // Skip dead tap detection for interactive elements (buttons, touchables, etc.)
         // These are expected to respond, so we don't need to track "no response" as dead.
         if (isInteractive || isKeyboardVisible()) return
-        
+
         // Start dead tap timer — when it fires, check if any response event
         // occurred after this tap.  If not → dead tap.
         lastTapLabel = label
@@ -567,7 +576,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
         deadTapRunnable = runnable
         mainHandler.postDelayed(runnable, deadTapTimeoutMs)
     }
-    
+
     fun recordRageTapEvent(label: String, x: Long, y: Long, count: Int) {
         cancelDeadTapTimer()
         if (isKeyboardVisible()) return
@@ -583,7 +592,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "touches" to listOf(mapOf("x" to x, "y" to y, "timestamp" to ts()))
         ))
     }
-    
+
     fun recordDeadTapEvent(label: String, x: Long, y: Long) {
         if (isKeyboardVisible()) return
         enqueue(mapOf(
@@ -597,7 +606,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "touches" to listOf(mapOf("x" to x, "y" to y, "timestamp" to ts()))
         ))
     }
-    
+
     fun recordSwipeEvent(label: String, x: Long, y: Long, direction: String) {
         enqueue(mapOf(
             "type" to "gesture",
@@ -610,7 +619,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "touches" to listOf(mapOf("x" to x, "y" to y, "timestamp" to ts()))
         ))
     }
-    
+
     fun recordScrollEvent(label: String, x: Long, y: Long, direction: String) {
         // NOTE: Do NOT mark scroll as a "response" for dead tap detection.
         // Gesture recognisers classify micro-movement during a tap as a scroll,
@@ -627,7 +636,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "touches" to listOf(mapOf("x" to x, "y" to y, "timestamp" to ts()))
         ))
     }
-    
+
     fun recordPanEvent(label: String, x: Long, y: Long) {
         enqueue(mapOf(
             "type" to "gesture",
@@ -639,7 +648,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "touches" to listOf(mapOf("x" to x, "y" to y, "timestamp" to ts()))
         ))
     }
-    
+
     fun recordLongPressEvent(label: String, x: Long, y: Long) {
         enqueue(mapOf(
             "type" to "gesture",
@@ -651,7 +660,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "touches" to listOf(mapOf("x" to x, "y" to y, "timestamp" to ts()))
         ))
     }
-    
+
     fun recordPinchEvent(label: String, x: Long, y: Long, scale: Double) {
         enqueue(mapOf(
             "type" to "gesture",
@@ -664,7 +673,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "touches" to listOf(mapOf("x" to x, "y" to y, "timestamp" to ts()))
         ))
     }
-    
+
     fun recordRotationEvent(label: String, x: Long, y: Long, angle: Double) {
         enqueue(mapOf(
             "type" to "gesture",
@@ -677,7 +686,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "touches" to listOf(mapOf("x" to x, "y" to y, "timestamp" to ts()))
         ))
     }
-    
+
     fun recordInputEvent(value: String, redacted: Boolean, label: String) {
         lastResponseTs = ts()   // keyboard input = definitive response
         enqueue(mapOf(
@@ -688,7 +697,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "label" to label
         ))
     }
-    
+
     fun recordViewTransition(viewId: String, viewLabel: String, entering: Boolean) {
         lastResponseTs = ts()   // navigation = definitive response
         enqueue(mapOf(
@@ -700,7 +709,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "entering" to entering
         ))
     }
-    
+
     fun recordNetworkEvent(details: Map<String, Any>) {
         if (RejourneyNetworkEventFilter.shouldIgnore(details)) return
         val event = details.toMutableMap()
@@ -708,7 +717,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
         event["timestamp"] = ts()
         enqueue(event)
     }
-    
+
     fun recordAppStartup(durationMs: Long) {
         enqueue(mapOf(
             "type" to "app_startup",
@@ -717,7 +726,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "platform" to "android"
         ))
     }
-    
+
     fun recordAppForeground(totalBackgroundTimeMs: Long) {
         enqueue(mapOf(
             "type" to "app_foreground",
@@ -732,7 +741,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             "timestamp" to ts(),
         ))
     }
-    
+
     private fun cancelDeadTapTimer() {
         deadTapRunnable?.let { mainHandler.removeCallbacks(it) }
         deadTapRunnable = null
@@ -741,7 +750,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
     private fun isKeyboardVisible(): Boolean {
         return InteractionRecorder.shared?.isKeyboardVisible() ?: false
     }
-    
+
     private fun enqueue(dict: Map<String, Any>) {
         try {
             val json = JSONObject(dict)
@@ -749,7 +758,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
             eventRing.push(EventEntry(data, data.size))
         } catch (_: Exception) { }
     }
-    
+
     private fun ts(): Long = System.currentTimeMillis()
 }
 
@@ -761,7 +770,7 @@ private data class EventEntry(
 private class EventRingBuffer(private val capacity: Int) {
     private val storage = CopyOnWriteArrayList<EventEntry>()
     private val lock = ReentrantLock()
-    
+
     fun push(entry: EventEntry) {
         lock.withLock {
             if (storage.size >= capacity) {
@@ -770,7 +779,7 @@ private class EventRingBuffer(private val capacity: Int) {
             storage.add(entry)
         }
     }
-    
+
     fun drain(maxBytes: Int): List<EventEntry> {
         lock.withLock {
             val result = mutableListOf<EventEntry>()
@@ -785,7 +794,7 @@ private class EventRingBuffer(private val capacity: Int) {
             return result
         }
     }
-    
+
     fun size(): Int = storage.size
 
     fun clear(): Int {
@@ -809,7 +818,7 @@ private data class PendingFrameBundle(
 private class FrameBundleQueue(private val maxPending: Int) {
     private val queue = mutableListOf<PendingFrameBundle>()
     private val lock = ReentrantLock()
-    
+
     fun enqueue(bundle: PendingFrameBundle) {
         lock.withLock {
             if (queue.size >= maxPending) {
@@ -818,20 +827,20 @@ private class FrameBundleQueue(private val maxPending: Int) {
             queue.add(bundle)
         }
     }
-    
+
     fun dequeue(): PendingFrameBundle? {
         lock.withLock {
             if (queue.isEmpty()) return null
             return queue.removeAt(0)
         }
     }
-    
+
     fun requeue(bundle: PendingFrameBundle) {
         lock.withLock {
             queue.add(0, bundle)
         }
     }
-    
+
     fun size(): Int = queue.size
 
     fun clear(): Int {
