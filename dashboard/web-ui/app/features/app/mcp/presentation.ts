@@ -1,5 +1,6 @@
 import type { DashboardChipTone } from '~/shared/ui/core/dashboardStyles';
-import type { McpCallOutcome, McpClientKind, McpScope, McpToolUsage } from './types';
+import type { McpSetupClientId } from './content';
+import type { McpCallOutcome, McpScope, McpToolUsage } from './types';
 
 /** Typical credit cost of reviewing one session end to end. */
 export const SESSION_REVIEW_CREDITS = 5;
@@ -156,12 +157,18 @@ export function matchesSearch(search: string, fields: Array<string | null | unde
     return fields.some((field) => String(field ?? '').toLowerCase().includes(needle));
 }
 
-/** The text a user pastes to connect each client. */
-export function buildConnectSnippet(kind: McpClientKind, serverUrl: string): string {
-    if (kind === 'claude-code') {
-        return `claude mcp add --transport http --scope user rejourney ${serverUrl}`;
+/** The text a user pastes to connect each AI client. */
+export function buildConnectSnippet(client: McpSetupClientId, serverUrl: string): string {
+    switch (client) {
+        case 'claude-code':
+            return `claude mcp add --transport http --scope user rejourney ${serverUrl}`;
+        case 'cursor':
+            return JSON.stringify({ mcpServers: { rejourney: { url: serverUrl } } }, null, 2);
+        case 'vscode':
+            return `code --add-mcp '${JSON.stringify({ name: 'rejourney', type: 'http', url: serverUrl })}'`;
+        default:
+            return serverUrl;
     }
-    return serverUrl;
 }
 
 /** Chip for the team's identifier-masking switch. `null` while the setting is unknown. */

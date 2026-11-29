@@ -9,11 +9,14 @@
  *   MCP_OAUTH_JWKS                   {"keys":[...private JWK...]}; required in production
  *   MCP_ALLOWED_CLIENT_IDS           client metadata document URLs allowed to sign in;
  *                                    default: Claude Code's
- *   MCP_DYNAMIC_REGISTRATION         "true" to also allow RFC 7591 registration (off by default)
+ *   MCP_DYNAMIC_REGISTRATION         "false" to turn off RFC 7591 registration (on by default)
  *
- * Only Claude Code is supported, so by default the only client that can sign
- * in is the one whose metadata document Claude Code publishes, and nothing
- * else is ever fetched.
+ * Any MCP client can connect. Clients that publish a metadata document on the
+ * allow-list (Claude Code) sign in with it, and only those documents are ever
+ * fetched. Every other client (Cursor, VS Code, Claude Desktop, ChatGPT, ...)
+ * registers itself with RFC 7591; the consent screen marks those as
+ * unverified and shows where they send the user back to. Registrations that
+ * never lead to a connection are removed by MCP housekeeping.
  */
 
 import type { JWKS } from 'oidc-provider';
@@ -65,7 +68,7 @@ export function readMcpApiConfig(env: NodeJS.ProcessEnv = process.env): McpApiCo
         cookieKeys,
         jwks,
         allowedClientIds: allowed,
-        dynamicRegistration: env.MCP_DYNAMIC_REGISTRATION === 'true',
+        dynamicRegistration: env.MCP_DYNAMIC_REGISTRATION !== 'false',
     };
 }
 

@@ -1,55 +1,26 @@
 import { COHORT_REPORT_CREDITS, SESSION_REVIEW_CREDITS } from './presentation';
-import type { McpClientKind } from './types';
 
-/** Static copy for the MCP page: setup steps, example prompts and the tool cost reference. */
+/** Static copy for the MCP page: client setup, example prompts and the tool cost reference. */
 
-export interface McpConnectGuide {
-    id: string;
-    kind: McpClientKind;
-    title: string;
-    summary: string;
-    steps: string[];
-    snippetLabel: string;
-    /** What the Copy button says. */
-    copyLabel: string;
-    note?: string;
+/** An AI client the MCP page shows setup for. */
+export type McpSetupClientId = 'claude-code' | 'cursor' | 'vscode' | 'claude-desktop' | 'other';
+
+export interface McpSetupClient {
+    id: McpSetupClientId;
+    label: string;
+    /** What goes in the copy box: a command, a config file or the bare URL. */
+    snippet: 'command' | 'json' | 'url';
+    /** One line on what to do with the snippet. */
+    hint: string;
 }
 
-export const MCP_CONNECT_GUIDES: McpConnectGuide[] = [
-    {
-        id: 'connect-claude-code-terminal',
-        kind: 'claude-code',
-        title: 'Claude Code in the terminal',
-        summary: 'One command, then sign in.',
-        steps: [
-            'Run the command below in your terminal. It adds Rejourney for every project on this computer.',
-            'Start Claude Code, run /mcp and choose rejourney to sign in.',
-            'A browser tab opens on Rejourney. Sign in, pick the team and projects to share, and click Allow.',
-        ],
-        snippetLabel: 'Command',
-        copyLabel: 'Copy command',
-    },
-    {
-        id: 'connect-claude-code-desktop',
-        kind: 'claude-code',
-        title: 'Claude Code in the desktop app',
-        summary: 'Same setup as the terminal.',
-        steps: [
-            'Run the command below once in a terminal on the same computer. Claude Code in the Claude desktop app reads the same settings.',
-            'Open a new session in the Code tab of the Claude desktop app and run /mcp, then choose rejourney to sign in.',
-            'A browser tab opens on Rejourney. Sign in, pick the team and projects to share, and click Allow.',
-        ],
-        snippetLabel: 'Command',
-        copyLabel: 'Copy command',
-        note: 'If rejourney does not appear in the desktop app, start a new session after running the command.',
-    },
-];
-
-/** Stated on every Connect detail. */
-export const MCP_CONNECT_FACTS: string[] = [
-    'Access is read-only. No tool can change your data.',
-    'You choose which projects to share on the consent screen.',
-    'You can revoke access at any time from this page.',
+/** Setup for each AI client. Any MCP client with remote-server and OAuth support works through "Other". */
+export const MCP_CLIENTS: McpSetupClient[] = [
+    { id: 'claude-code', label: 'Claude Code', snippet: 'command', hint: 'Then run /mcp in Claude Code and sign in.' },
+    { id: 'cursor', label: 'Cursor', snippet: 'json', hint: 'Add to ~/.cursor/mcp.json, then sign in from Cursor\'s MCP settings.' },
+    { id: 'vscode', label: 'VS Code', snippet: 'command', hint: 'Then start rejourney in the MCP servers list and sign in.' },
+    { id: 'claude-desktop', label: 'Claude app', snippet: 'url', hint: 'In Claude, open Customize → Connectors, add a custom connector and paste this URL.' },
+    { id: 'other', label: 'Other', snippet: 'url', hint: 'Paste this URL into any MCP client that supports remote servers. It signs in with OAuth.' },
 ];
 
 export interface McpPromptGuide {

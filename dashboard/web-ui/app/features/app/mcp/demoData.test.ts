@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { demoProjects } from '~/shared/data/demoData';
-import { MCP_COHORT_TOOL_COSTS, MCP_CONNECT_GUIDES, MCP_PROMPT_GUIDES, MCP_REVIEW_TOOL_COSTS } from './content';
+import { MCP_CLIENTS, MCP_COHORT_TOOL_COSTS, MCP_PROMPT_GUIDES, MCP_REVIEW_TOOL_COSTS } from './content';
 import {
   DEMO_MCP_CREDITS_USED,
   DEMO_MCP_CREDIT_LIMIT,
@@ -48,7 +48,7 @@ describe('MCP demo data', () => {
 
   it('has three connections from three different members and clients', () => {
     expect(demoMcpConnections).toHaveLength(3);
-    expect(demoMcpConnections.map((connection) => connection.clientName)).toEqual(['Claude Code', 'Claude Code', 'Claude Code']);
+    expect(demoMcpConnections.map((connection) => connection.clientName)).toEqual(['Claude Code', 'Visual Studio Code', 'Cursor']);
     expect(new Set(demoMcpConnections.map((connection) => connection.connectedBy.userId)).size).toBe(3);
     expect(new Set(demoMcpConnections.map((connection) => connection.id)).size).toBe(3);
     expect(new Set(demoMcpConnections.map((connection) => connection.lastUsedAt)).size).toBe(3);
@@ -104,7 +104,7 @@ describe('MCP demo data', () => {
   });
 
   it('attributes every activity row to a connected app, its member, and a known tool', () => {
-    // Every connection is Claude Code, one per member, so the member identifies the connection.
+    // One connection per member, so the member identifies the connection.
     const connectionByMember = new Map(demoMcpConnections.map((connection) => [connection.connectedBy.name, connection]));
     const tools = new Set(MCP_REVIEW_TOOL_COSTS.map((row) => row.tool));
     for (const item of demoMcpActivity.items) {
@@ -119,14 +119,10 @@ describe('MCP demo data', () => {
 });
 
 describe('MCP page content', () => {
-  it('offers Claude Code only: the terminal and the desktop app', () => {
-    expect(MCP_CONNECT_GUIDES.map((guide) => guide.title)).toEqual([
-      'Claude Code in the terminal',
-      'Claude Code in the desktop app',
-    ]);
-    expect(MCP_CONNECT_GUIDES.every((guide) => guide.kind === 'claude-code')).toBe(true);
-    expect(new Set(MCP_CONNECT_GUIDES.map((guide) => guide.id)).size).toBe(2);
-    expect(JSON.stringify(MCP_CONNECT_GUIDES)).not.toMatch(/cursor|claude\.ai|custom connector/i);
+  it('offers setup for several AI clients, ending with a generic one', () => {
+    expect(MCP_CLIENTS.map((client) => client.label)).toEqual(['Claude Code', 'Cursor', 'VS Code', 'Claude app', 'Other']);
+    expect(new Set(MCP_CLIENTS.map((client) => client.id)).size).toBe(MCP_CLIENTS.length);
+    expect(MCP_CLIENTS.at(-1)?.snippet).toBe('url');
   });
 
   it('marks only the cohort guide and the cohort tools as coming soon', () => {

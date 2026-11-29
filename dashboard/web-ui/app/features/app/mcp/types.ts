@@ -1,6 +1,6 @@
 /** Shapes shared by the MCP page, its demo data and the `/api/mcp` client. */
 
-/** Only Claude Code is supported; anything else that connects is shown as 'other'. */
+/** Claude Code is recognised by its verified client ID; every other AI app is 'other' and shows its own name. */
 export type McpClientKind = 'claude-code' | 'other';
 
 export type McpScope = 'sessions:read' | 'replay:read' | 'issues:read' | 'analytics:read';

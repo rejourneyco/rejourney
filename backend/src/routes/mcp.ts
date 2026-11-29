@@ -22,7 +22,7 @@ import { z } from 'zod';
 import { db } from '../db/client.js';
 import { mcpCallLog, mcpGrants, mcpUsagePeriods, projects, teamMembers, teams, users } from '../db/schema.js';
 import { logger } from '../logger.js';
-import { requireTeamAccess, sessionAuth, writeApiRateLimiter } from '../middleware/index.js';
+import { mcpClientRegistrationRateLimiter, requireTeamAccess, sessionAuth, writeApiRateLimiter } from '../middleware/index.js';
 import { resolveAllowance } from '../mcp/allowance.js';
 import type { McpTeamBilling } from '../mcp/allowance.js';
 import { CONSENT_DECISION_MODEL, createOAuthMetadataHandler, createOAuthRouter, oauthMetadataPath } from '../mcp/oauth/router.js';
@@ -106,9 +106,12 @@ async function liveTeamProjects(teamId: string, projectIds: readonly string[]): 
     return rows.map((row) => row.id);
 }
 
-function clientKind(clientId: string, clientName: string | null): 'claude-code' | 'other' {
-    if (clientId === CLAUDE_CODE_CLIENT_ID) return 'claude-code';
-    return /claude code/i.test(clientName ?? '') ? 'claude-code' : 'other';
+/**
+ * Only Claude Code is identified by its verified client ID. A self-registered
+ * client chooses its own name, so it is always 'other' and shows that name.
+ */
+function clientKind(clientId: string): 'claude-code' | 'other' {
+    return clientId === CLAUDE_CODE_CLIENT_ID ? 'claude-code' : 'other';
 }
 
 function displayPlanName(planName: string): string {
@@ -204,6 +207,9 @@ export function mountMcpOAuth(app: Express): void {
     const oauth = getMcpOAuth();
     if (!oauth) return;
     const mountPath = new URL(oauth.config.issuer).pathname.replace(/\/$/, '') || '/oauth';
+    if (oauth.config.dynamicRegistration) {
+        app.post(`${mountPath}/register`, mcpClientRegistrationRateLimiter);
+    }
     app.use(mountPath, noStore, createOAuthRouter({
         provider: oauth.provider,
         resource: oauth.config.resource,
@@ -320,7 +326,7 @@ router.post('/consent/:uid', sessionAuth, writeApiRateLimiter, async (req: Reque
         }
         const interaction = uid.length <= 128 ? await oauth.provider.Interaction.find(uid) : undefined;
         if (!interaction) {
-            res.status(404).json({ error: 'interaction_not_found', message: 'This sign-in request has expired or was already used. Start again from Claude Code.' });
+            res.status(404).json({ error: 'interaction_not_found', message: 'This sign-in request has expired or was already used. Start again from your AI app.' });
             return;
         }
         const userId = req.user!.id;
@@ -436,7 +442,7 @@ router.get('/teams/:teamId/overview', sessionAuth, requireTeamAccess, async (req
             connections: grantRows.map((grant) => ({
                 id: grant.grantId,
                 clientName: grant.clientName ?? 'Unnamed app',
-                clientKind: clientKind(grant.clientId, grant.clientName),
+                clientKind: clientKind(grant.clientId),
                 connectedBy: { userId: grant.userId, name: grant.userName || grant.userEmail, ...(isAdmin || grant.userId === userId ? { email: grant.userEmail } : {}) },
                 connectedAt: grant.createdAt.toISOString(),
                 lastUsedAt: grant.lastUsedAt ? grant.lastUsedAt.toISOString() : null,

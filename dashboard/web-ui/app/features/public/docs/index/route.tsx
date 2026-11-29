@@ -293,7 +293,7 @@ export default function DocsIndex() {
                     to={getLocalizedPublicPath(locale, "/docs/mcp/getting-started")}
                     className="inline-flex items-center gap-1 font-medium text-[#1a73e8] underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1a73e8]/40"
                 >
-                    Connect Claude Code to Rejourney
+                    Connect your AI client to Rejourney
                     <ArrowRight size={14} aria-hidden="true" />
                 </Link>
             </p>

@@ -131,6 +131,31 @@ export class PostgresOAuthStore implements OAuthStore {
         `);
         return Number((result as { rowCount?: number }).rowCount ?? 0);
     }
+
+    /**
+     * Removes self-registered (RFC 7591) clients older than `olderThanHours`
+     * that no unrevoked connection uses: abandoned sign-ins and apps whose
+     * every connection was revoked. Clients known by a metadata document URL
+     * are never touched. At most `limit` per call. Returns how many went.
+     */
+    async deleteUnusedRegisteredClients(olderThanHours = 24, limit = 5_000): Promise<number> {
+        const result = await this.db.execute(sql`
+            with doomed as (
+                select r.model, r.key from mcp_oauth_records r
+                where r.model = 'Client'
+                  and r.key not like 'https://%'
+                  and r.created_at < now() - make_interval(hours => ${Math.max(1, Math.floor(olderThanHours))})
+                  and not exists (
+                      select 1 from mcp_grants g
+                      where g.client_id = r.key and g.revoked_at is null
+                  )
+                limit ${limit}
+            )
+            delete from mcp_oauth_records r using doomed
+            where r.model = doomed.model and r.key = doomed.key
+        `);
+        return Number((result as { rowCount?: number }).rowCount ?? 0);
+    }
 }
 
 export class PostgresGrantRecordStore implements McpGrantRecordStore {

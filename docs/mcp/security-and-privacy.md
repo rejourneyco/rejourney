@@ -1,4 +1,4 @@
-This page describes what Claude Code connected to the Rejourney MCP server can read, what it can never read, and how you cut it off.
+This page describes what an AI client connected to the Rejourney MCP server can read, what it can never read, and how you cut it off.
 
 ## Read-only
 
@@ -6,9 +6,9 @@ Every tool reads data. No tool creates, changes or deletes anything in Rejourney
 
 ## No AI on the server
 
-The server makes no AI or LLM calls. It selects data by fixed rules and returns it. All reasoning happens in Claude Code and the model it uses.
+The server makes no AI or LLM calls. It selects data by fixed rules and returns it. All reasoning happens in your AI client and the model it uses.
 
-Data returned by a tool goes to Claude Code, and from there to the model provider Claude Code is configured with. Rejourney does not control what happens to it after that, so connect only Claude Code accounts your team is allowed to use with this data.
+Data returned by a tool goes to your AI client, and from there to the model provider it is configured with. Rejourney does not control what happens to it after that, so connect only AI accounts your team is allowed to use with this data.
 
 ## What a connection can read
 
@@ -35,9 +35,9 @@ Every query the server runs is filtered to the projects of the connection. Anyth
 
 ## Sign-in and tokens
 
-Claude Code signs in with OAuth 2.1 and PKCE on the Rejourney website. You never give it your Rejourney credentials, and there is no long-lived API key.
+Every client signs in with OAuth 2.1 and PKCE on the Rejourney website. You never give it your Rejourney credentials, and there is no long-lived API key.
 
-- **Only Claude Code can sign in.** Rejourney accepts the client identity Claude Code publishes and no other, so an unknown app cannot even reach the consent screen.
+- **Any MCP client can ask to connect, and you decide.** Claude Code is recognised by the client identity it publishes. Other clients register themselves, so the consent screen marks them as unverified and shows the host they will return you to. Nothing is shared until you click Allow. Registrations that never lead to a connection are deleted after a day.
 - **Only the browser that started a sign-in can finish it,** and only while you are signed in to Rejourney as the person who clicked Allow.
 
 - **Access tokens last 1 hour.**
@@ -116,7 +116,7 @@ The server reduces this risk in several ways:
 - The server's instructions, and the description of every tool that returns recorded content, tell the client to treat that content as data.
 - Because access is read-only, a successful injection cannot change your Rejourney data.
 
-The remaining risk is in Claude Code. If the same client also has tools that can write, send or deploy, review what it does after reading Rejourney data, and keep its confirmation prompts on.
+The remaining risk is in your AI client. If the same client also has tools that can write, send or deploy, review what it does after reading Rejourney data, and keep its confirmation prompts on.
 
 ## Visibility
 

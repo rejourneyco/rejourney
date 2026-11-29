@@ -295,6 +295,15 @@ export const queryBuilderIpRateLimiter = rateLimit({
     message: 'Too many AI query requests from this network. Please try again later.',
 });
 
+// MCP client self-registration (POST /oauth/register), per IP. Unauthenticated,
+// so it keeps a local bucket when Redis is down rather than opening up.
+export const mcpClientRegistrationRateLimiter = rateLimit({
+    ...rateLimits.mcpClientRegistration,
+    keyGenerator: (req) => `rate:mcp-register:${rateLimitClientIp(req)}`,
+    redisUnavailableFallback: true,
+    message: 'Too many app registrations from this network. Try again later.',
+});
+
 // Keep ingest project buckets split by route family so hot replay traffic does
 // not cannibalize other ingest paths.
 export const ingestAuthProjectRateLimiter = rateLimit({

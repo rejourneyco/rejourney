@@ -2,6 +2,7 @@
  * Hourly MCP upkeep, run by the API (which has SMTP and the main database
  * role), never by the MCP server:
  *  - delete sign-in records past their expiry;
+ *  - delete self-registered AI apps that never connected (or were all revoked);
  *  - delete call-log rows older than 90 days;
  *  - email team admins when an allowance passes 80% and 100%, once each per period.
  *
@@ -121,9 +122,10 @@ export async function runMcpHousekeeping(): Promise<void> {
     if (!oauth) return;
     try {
         const expired = await oauth.store.deleteExpired();
+        const unusedClients = oauth.config.dynamicRegistration ? await oauth.store.deleteUnusedRegisteredClients() : 0;
         const oldCalls = await deleteOldCallLog();
         const alerts = await sendMcpUsageAlerts();
-        if (expired || oldCalls || alerts) logger.info({ expired, oldCalls, alerts }, 'MCP housekeeping');
+        if (expired || unusedClients || oldCalls || alerts) logger.info({ expired, unusedClients, oldCalls, alerts }, 'MCP housekeeping');
     } catch (err) {
         logger.error({ err }, 'MCP housekeeping failed');
     }

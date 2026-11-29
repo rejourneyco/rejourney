@@ -22,7 +22,7 @@ Some typical jobs, added up from the tool costs:
 
 No response is larger than 40 KB, whatever the call costs.
 
-The 40 KB ceiling exists because the result is read by Claude Code. Clients set aside or refuse tool results beyond roughly 25,000 tokens, and a result that large would also fill its context. The tools that explain a session or an issue shrink their own output to about 32 KB: they shorten the plain timeline first and keep the moments where something went wrong. `get_session_timeline` has every event, a page at a time.
+The 40 KB ceiling exists because the result is read by an AI client. Clients set aside or refuse tool results beyond roughly 25,000 tokens, and a result that large would also fill its context. The tools that explain a session or an issue shrink their own output to about 32 KB: they shorten the plain timeline first and keep the moments where something went wrong. `get_session_timeline` has every event, a page at a time.
 
 When a result with a list would be larger than its cap, the server shortens the list to the items that fit, sets `meta.truncated` to `true` and returns a `nextCursor` for the rest. It never cuts an item in half. If a result cannot be shortened to fit, the call fails with the error code `result_too_large` and you are asked to narrow the request.
 
@@ -47,7 +47,7 @@ The allowance follows the same rules as your replay allowance:
 
 ## Check your usage
 
-Ask Claude Code how many credits are left. It calls `get_usage`, which is free and returns the credits used, the limit, the credits remaining and the time the allowance resets.
+Ask your AI client how many credits are left. It calls `get_usage`, which is free and returns the credits used, the limit, the credits remaining and the time the allowance resets.
 
 The **MCP** page in the dashboard shows the same figures with a breakdown by tool, and its **Activity** view lists recent calls with the tool, the user, the credits, the time and the outcome.
 
@@ -58,7 +58,7 @@ Rejourney sends an email when a team reaches 80% of its allowance and another at
 When the allowance is used up:
 
 - Tools that cost credits return an error result that states the credits used, the limit, the date the allowance resets and a link to upgrade.
-- `list_projects` and `get_usage` keep working, so Claude Code can still explain what happened.
+- `list_projects` and `get_usage` keep working, so your AI client can still explain what happened.
 - Nothing is charged beyond the allowance. There are no overage charges.
 
 Calls work again when the allowance resets or when the team moves to a plan with a larger allowance.
@@ -74,13 +74,13 @@ These limits protect recording and the dashboard, which share the same systems a
 - **Server capacity.** The server runs a fixed number of tool calls at once. A call that finds every slot taken waits up to 1.5 seconds for one, then answers `busy`.
 - **Per IP address.** Requests are rate limited per IP address before sign-in is checked.
 - **Request size.** A request body can be at most 256 KB.
-- **Call deadline.** A call that has not finished after 20 seconds is stopped and returns the error code `deadline_exceeded`. Narrow the time range or the filters and try again. Cancelling a call from Claude Code stops its work on the server.
+- **Call deadline.** A call that has not finished after 20 seconds is stopped and returns the error code `deadline_exceeded`. Narrow the time range or the filters and try again. Cancelling a call from your AI client stops its work on the server.
 
 When Rejourney's databases are under pressure, MCP calls are refused first so that recording and the dashboard are not slowed down.
 
 ## The busy answer
 
-When the server has no free capacity, a call waits up to 1.5 seconds for a free slot. If none frees up, it answers with an error result that tells Claude Code when to try again:
+When the server has no free capacity, a call waits up to 1.5 seconds for a free slot. If none frees up, it answers with an error result that tells the client when to try again:
 
 ```json
 {
@@ -124,4 +124,4 @@ The median across all tools was about 180 ms and the 95th percentile about 3.4 s
 }
 ```
 
-The time in `tookMs` is measured on the server, from receiving the arguments to the finished result. It does not include the network or the time Claude Code spends reasoning.
+The time in `tookMs` is measured on the server, from receiving the arguments to the finished result. It does not include the network or the time the AI client spends reasoning.

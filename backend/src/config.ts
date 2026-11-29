@@ -303,6 +303,8 @@ export const rateLimits = {
     network: { windowMs: 60_000, max: 300 },
     // Admin/billing
     admin: { windowMs: 60_000, max: 120 },
+    // MCP client self-registration (RFC 7591), per IP. A client registers once per install.
+    mcpClientRegistration: { windowMs: 60 * 60_000, max: 20 },
 };
 
 // Retention tiers

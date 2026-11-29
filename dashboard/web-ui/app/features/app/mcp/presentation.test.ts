@@ -176,7 +176,13 @@ describe('MCP connect snippets', () => {
   });
 
 
+  it('builds the Cursor config and the VS Code command', () => {
+    expect(JSON.parse(buildConnectSnippet('cursor', url))).toEqual({ mcpServers: { rejourney: { url } } });
+    expect(buildConnectSnippet('vscode', url)).toBe(`code --add-mcp '{"name":"rejourney","type":"http","url":"${url}"}'`);
+  });
+
   it('gives the bare URL to clients that take a connector address', () => {
+    expect(buildConnectSnippet('claude-desktop', url)).toBe(url);
     expect(buildConnectSnippet('other', url)).toBe(url);
   });
 });

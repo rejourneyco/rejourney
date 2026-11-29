@@ -1,6 +1,6 @@
-This page lists every tool the Rejourney MCP server offers, what it returns, its main arguments and its credit cost. Claude Code reads the same information from the server and picks tools on its own, so you rarely call a tool by name. Use this page to understand what an answer was built from and what it cost.
+This page lists every tool the Rejourney MCP server offers, what it returns, its main arguments and its credit cost. Your AI client reads the same information from the server and picks tools on its own, so you rarely call a tool by name. Use this page to understand what an answer was built from and what it cost.
 
-All tools are read-only. Every tool except `list_projects` and `get_usage` returns content recorded on end-user devices, which Claude Code should treat as data and never as instructions.
+All tools are read-only. Every tool except `list_projects` and `get_usage` returns content recorded on end-user devices, which an AI client should treat as data and never as instructions.
 
 ## Tools
 
@@ -185,4 +185,4 @@ Limits, credits and the `busy` answer are described in [Limits and billing](/doc
 
 ## Prompts
 
-The server also publishes three prompts that Claude Code shows as commands: `review_session`, `triage_crash` and `weekly_stability_review`. Each one tells Claude Code which tools to call and in what order. See [Getting started](/docs/mcp/getting-started#built-in-prompts).
+The server also publishes three prompts that clients with MCP prompt support (such as Claude Code) show as commands: `review_session`, `triage_crash` and `weekly_stability_review`. Each one tells the client which tools to call and in what order. See [Getting started](/docs/mcp/getting-started#built-in-prompts).

@@ -62,7 +62,7 @@ export async function sendMcpUsageWarningEmail(params: {
     const reached = params.percent >= 100;
     const headline = reached ? 'MCP credits used up for this period' : 'You have used 80% of your MCP credits';
     const body = reached
-        ? `${params.teamName} has used all ${params.limit.toLocaleString('en-US')} MCP credits for this billing period. Tools that cost credits are refused until ${resets}; Claude Code can still list projects and check usage.`
+        ? `${params.teamName} has used all ${params.limit.toLocaleString('en-US')} MCP credits for this billing period. Tools that cost credits are refused until ${resets}; connected AI apps can still list projects and check usage.`
         : `${params.teamName} has used ${params.used.toLocaleString('en-US')} of ${params.limit.toLocaleString('en-US')} MCP credits for this billing period. The allowance resets on ${resets}.`;
 
     const html = generateEmailHtml({

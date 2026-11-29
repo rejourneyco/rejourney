@@ -1,12 +1,12 @@
-This page lists questions that work well with the Rejourney MCP server, grouped by the job you are doing. Each one names the tools Claude Code will typically call and what the calls cost. Claude Code chooses the tools itself, so the exact sequence can differ.
+This page lists questions that work well with the Rejourney MCP server, grouped by the job you are doing. Each one names the tools your AI client will typically call and what the calls cost. Your AI client chooses the tools itself, so the exact sequence can differ.
 
 ## How answers are produced
 
-The server and Claude Code do different parts of the work.
+The server and your AI client do different parts of the work.
 
 - **The server finds things by fixed rules.** It counts sessions, groups crashes, picks example sessions and marks the moments in a session where something went wrong. The rules are the same on every call and no AI model is involved.
 - **The server returns evidence.** Results carry counts with their denominators, timelines, stack traces and links that open the session, the issue or the exact moment in the replay on rejourney.co.
-- **Claude Code draws the conclusions.** Causes, priorities and recommendations come from Claude Code and the model it uses, not from Rejourney. Ask it to cite the links so you can check its reading against the replay.
+- **Your AI client draws the conclusions.** Causes, priorities and recommendations come from the client and the model it uses, not from Rejourney. Ask it to cite the links so you can check its reading against the replay.
 
 The larger results also include a list of open questions: plain statements of what the data cannot show, such as a timeline that is incomplete or a common pattern that rests on three sessions. A careful client repeats those limits in its answer.
 
@@ -153,7 +153,7 @@ Example sessions are picked by a stable hash of the session id, not by severity.
 
 ## What the data cannot show
 
-- **No screen images.** The server does not return replay frames. Claude Code reads the timeline, and you watch the replay through the links.
+- **No screen images.** The server does not return replay frames. The AI client reads the timeline, and you watch the replay through the links.
 - **Stack traces are as stored.** They are not symbolicated, so minified or obfuscated frames stay that way.
 - **Some friction cannot be tied to a screen.** Rage taps, dead taps, failed API calls, slow starts, slow API responses and short sessions after an error are counted per session, so the data says that a session had the problem and not where in the app. Crashes, ANRs and error bursts are backed by individual events and can point to an issue or a screen.
 - **Typed text, tap coordinates and successful requests are not included** in timelines. Requests appear when they fail or take 3,000 ms or longer.
