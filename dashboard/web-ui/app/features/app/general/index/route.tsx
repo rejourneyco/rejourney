@@ -3828,11 +3828,6 @@ export const GeneralOverview: React.FC = () => {
                                         <div className="dashboard-value-md">{formatCompact(activitySummary.latestSessions)}</div>
                                     </div>
                                 </div>
-                                {trends?.daily?.some(day => day.identityCountsComplete === false) && (
-                                    <p className="mb-3 text-xs text-[#5f6368]">
-                                        Some user counts are incomplete because identities expired before the full counting window could be saved.
-                                    </p>
-                                )}
                                 <div className="h-[130px]">
                                     <ResponsiveContainer width="100%" height="100%">
                                         <LineChart data={trendChartData} margin={{ top: 28, right: 8, left: -20, bottom: 0 }}>
