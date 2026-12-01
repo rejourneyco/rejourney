@@ -18,6 +18,27 @@ const jpeg = require('jpeg-js') as {
 };
 
 describe('research lake anonymized payload shape', () => {
+    it('matches nearest interaction times in original order for ties and missing timestamps', () => {
+        const rows = [null, 30, 10, 30, 40, '50'].map((time) => ({ elapsed_ms_bucket: time }));
+        const lookup = __researchLakeTestInternals.indexInteractionTimes(rows as any);
+        for (const [target, index] of [[null, 0], [-1, 2], [20, 1], [30, 1], [35, 1], [39, 4], [80, 5]] as const) {
+            expect(lookup(target)).toBe(rows[index]);
+        }
+        expect(__researchLakeTestInternals.indexInteractionTimes([])(3)).toBeNull();
+        expect(__researchLakeTestInternals.indexInteractionTimes(rows.slice(0, 1) as any)(3)).toBe(rows[0]);
+    });
+
+    it('preserves JSONL bytes across UTF-8 batch boundaries and empty exports', () => {
+        for (const rows of [[], [undefined], Array.from({ length: 3000 }, (_, i) => ({ i, value: '🎮\n'.repeat(7) }))]) {
+            expect(__researchLakeTestInternals.jsonlBuffer(rows)).toEqual(Buffer.from(rows.map(row => JSON.stringify(row)).join('\n') + '\n'));
+        }
+    });
+
+    it('calculates the replay span above the JavaScript argument limit', () => {
+        const rows = Array.from({ length: 150_000 }, (_, i) => ({ source_kind: 'rrweb', elapsed_ms_bucket: i }));
+        expect(__researchLakeTestInternals.buildRrwebCaptureProfile(rows as any, []).event_span_ms).toBe(149_999);
+    });
+
     it('exports additive device context with coarse battery buckets', () => {
         const metrics = __researchLakeTestInternals.buildSessionMetrics({
             battery_level_percent: 57,

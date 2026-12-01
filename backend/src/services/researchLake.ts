@@ -400,7 +400,24 @@ function jsonBuffer(value: unknown): Buffer {
 }
 
 function jsonlBuffer(rows: unknown[]): Buffer {
-    return Buffer.from(rows.map((row) => JSON.stringify(row)).join('\n') + '\n', 'utf8');
+    if (!rows.length) return Buffer.from('\n');
+    // Both the gzip and ZIP writers need the same bytes. Encode in bounded
+    // batches so a large export never needs a session-sized JavaScript string.
+    const chunks: Buffer[] = [];
+    let lines: string[] = [];
+    let chars = 0;
+    for (const row of rows) {
+        const line = (JSON.stringify(row) ?? '') + '\n';
+        lines.push(line);
+        chars += line.length;
+        if (chars >= 64 * 1024) {
+            chunks.push(Buffer.from(lines.join('')));
+            lines = [];
+            chars = 0;
+        }
+    }
+    if (lines.length) chunks.push(Buffer.from(lines.join('')));
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
 function gzipBuffer(buffer: Buffer): Promise<Buffer> {
@@ -1815,25 +1832,37 @@ function buildInteractionSkeleton(interactions: ResearchInteractionRow[]): Resea
     return Array.from(elements.values());
 }
 
-function nearestInteractionForElapsed(
-    interactions: ResearchInteractionRow[],
-    elapsedMsBucket: number | null,
-): ResearchInteractionRow | null {
-    if (interactions.length === 0) return null;
-    if (elapsedMsBucket === null) return interactions[0];
-
-    let best = interactions[0];
-    let bestDistance = Number.POSITIVE_INFINITY;
-    for (const interaction of interactions) {
-        const candidateElapsed = numberValue(interaction.elapsed_ms_bucket);
-        if (candidateElapsed === null) continue;
-        const distance = Math.abs(candidateElapsed - elapsedMsBucket);
-        if (distance < bestDistance) {
-            best = interaction;
-            bestDistance = distance;
-        }
+function lowerBound(sorted: number[], target: number): number {
+    let low = 0;
+    let high = sorted.length;
+    while (low < high) {
+        const mid = low + Math.floor((high - low) / 2);
+        if (sorted[mid] < target) low = mid + 1;
+        else high = mid;
     }
-    return best;
+    return low;
+}
+
+function indexInteractionTimes(interactions: ResearchInteractionRow[]) {
+    // Keep the original first match for duplicate timestamps and equidistant frames.
+    const firstIndex = new Map<number, number>();
+    for (const [index, interaction] of interactions.entries()) {
+        const elapsed = numberValue(interaction.elapsed_ms_bucket);
+        if (elapsed !== null && !firstIndex.has(elapsed)) firstIndex.set(elapsed, index);
+    }
+    const times = [...firstIndex.keys()].sort((a, b) => a - b);
+    return (target: number | null): ResearchInteractionRow | null => {
+        if (target === null || !times.length) return interactions[0] ?? null;
+        const right = lowerBound(times, target);
+        if (right === 0) return interactions[firstIndex.get(times[0])!];
+        if (right === times.length) return interactions[firstIndex.get(times[right - 1])!];
+        const before = firstIndex.get(times[right - 1])!;
+        const after = firstIndex.get(times[right])!;
+        const leftDistance = target - times[right - 1];
+        const rightDistance = times[right] - target;
+        if (leftDistance === rightDistance) return interactions[Math.min(before, after)];
+        return interactions[leftDistance < rightDistance ? before : after];
+    };
 }
 
 function fallbackScreenKey(projectKey: string): string {
@@ -2372,7 +2401,7 @@ function collectMobileHierarchySkeleton(
 async function buildHierarchyVisualRows(
     session: SessionContext,
     hierarchyArtifacts: ArtifactContext[],
-    interactions: ResearchInteractionRow[],
+    nearestInteractionAt: ReturnType<typeof indexInteractionTimes>,
     projectKey: string,
     includeExactTiming = false,
 ): Promise<ResearchVisualRows> {
@@ -2404,7 +2433,7 @@ async function buildHierarchyVisualRows(
             const width = dimensions.width ?? 0;
             const height = dimensions.height ?? 0;
             const elapsedMsBucket = bucketSnapshotElapsedMs(numberValue(snapshot.timestamp), session);
-            const nearestInteraction = nearestInteractionForElapsed(interactions, elapsedMsBucket);
+            const nearestInteraction = nearestInteractionAt(elapsedMsBucket);
             const rawScreen = snapshot.screenName || null;
             const screen = rawScreen ? screenKey(rawScreen, projectKey) : nearestInteraction?.screen_key ?? fallbackScreenKey(projectKey);
             const frameKey = hmac(`${projectKey}:hierarchy-frame:${artifactIndex}:${snapshotIndex}:${snapshot.timestamp}:${screen}`, 24);
@@ -2473,7 +2502,7 @@ async function buildHierarchyVisualRows(
 async function buildScreenshotVisualRows(
     session: SessionContext,
     screenshotArtifacts: ArtifactContext[],
-    interactions: ResearchInteractionRow[],
+    nearestInteractionAt: ReturnType<typeof indexInteractionTimes>,
     projectKey: string,
     includeExactTiming = false,
     artifactDataCache?: ArtifactDataCache,
@@ -2514,7 +2543,7 @@ async function buildScreenshotVisualRows(
         for (const frame of boundedFrames) {
             const features = imageFeatureGrid(frame.data);
             const elapsedMsBucket = bucketTimestampElapsedMs(frame.timestamp, session);
-            const nearestInteraction = nearestInteractionForElapsed(interactions, elapsedMsBucket);
+            const nearestInteraction = nearestInteractionAt(elapsedMsBucket);
             const screenKey = nearestInteraction?.screen_key ?? fallbackScreenKey(projectKey);
             const sourceFrameDigestKey = hmacBuffer(`${projectKey}:source-frame`, frame.data, 24);
             const visualSignatureKey = hmac(`${projectKey}:visual:${features?.signature ?? sourceFrameDigestKey}`, 24);
@@ -2564,7 +2593,7 @@ async function buildScreenshotVisualRows(
 async function buildRrwebVisualRows(
     session: SessionContext,
     rrwebArtifacts: ArtifactContext[],
-    interactions: ResearchInteractionRow[],
+    nearestInteractionAt: ReturnType<typeof indexInteractionTimes>,
     projectKey: string,
     includeExactTiming = false,
 ): Promise<ResearchVisualRows> {
@@ -2615,7 +2644,7 @@ async function buildRrwebVisualRows(
 
             const timestamp = numberValue(event.timestamp);
             const elapsedMsBucket = bucketTimestampElapsedMs(timestamp, session);
-            const nearestInteraction = nearestInteractionForElapsed(interactions, elapsedMsBucket);
+            const nearestInteraction = nearestInteractionAt(elapsedMsBucket);
             const screenKey = nearestInteraction?.screen_key ?? fallbackScreenKey(projectKey);
             const dataObject = event.data && typeof event.data === 'object' && !Array.isArray(event.data)
                 ? event.data as Record<string, unknown>
@@ -2722,13 +2751,14 @@ async function buildVisualRows(
     includeExactTiming = false,
     screenshotDataCache?: ArtifactDataCache,
 ): Promise<ResearchVisualRows> {
+    const nearestInteractionAt = indexInteractionTimes(interactions);
     // Each modality owns independent source indexes and is concatenated in the
     // same V1 order below, so its downloads/parsing can overlap safely.
     const [screenshotRows, hierarchyRows, rrwebRows] = await Promise.all([
         buildScreenshotVisualRows(
             session,
             artifacts.filter((artifact) => artifact.kind === 'screenshots'),
-            interactions,
+            nearestInteractionAt,
             projectKey,
             includeExactTiming,
             screenshotDataCache,
@@ -2736,14 +2766,14 @@ async function buildVisualRows(
         buildHierarchyVisualRows(
             session,
             artifacts.filter((artifact) => artifact.kind === 'hierarchy'),
-            interactions,
+            nearestInteractionAt,
             projectKey,
             includeExactTiming,
         ),
         buildRrwebVisualRows(
             session,
             artifacts.filter((artifact) => artifact.kind === 'rrweb'),
-            interactions,
+            nearestInteractionAt,
             projectKey,
             includeExactTiming,
         ),
@@ -2969,10 +2999,17 @@ function buildRrwebCaptureProfile(
     const pageMissingCount = rrwebFrames.filter((frame) => (
         numberValue(frame.page_width_bucket) === null || numberValue(frame.page_height_bucket) === null
     )).length;
-    const elapsed = rrwebFrames
-        .map((frame) => numberValue(frame.elapsed_ms_bucket))
-        .filter((value): value is number => value !== null);
-    const eventSpanMs = elapsed.length >= 2 ? Math.max(...elapsed) - Math.min(...elapsed) : null;
+    let firstElapsed = Infinity;
+    let lastElapsed = -Infinity;
+    let timedCount = 0;
+    for (const frame of rrwebFrames) {
+        const elapsed = numberValue(frame.elapsed_ms_bucket);
+        if (elapsed === null) continue;
+        firstElapsed = Math.min(firstElapsed, elapsed);
+        lastElapsed = Math.max(lastElapsed, elapsed);
+        timedCount++;
+    }
+    const eventSpanMs = timedCount >= 2 ? lastElapsed - firstElapsed : null;
     const rrwebFrameKeys = new Set(rrwebFrames.map((frame) => stringValue(frame.frame_key)).filter(Boolean));
     const domSkeletonElementCount = skeleton.filter((element) => (
         stringValue(element.frame_key) && rrwebFrameKeys.has(stringValue(element.frame_key))
@@ -5259,8 +5296,8 @@ function addV2ExactInteractionTiming(
             rawTimestamp ?? numberValue(event.elapsedMs ?? event.elapsed_ms),
             session,
         );
-        const nextFrame = elapsedMs === null ? null : frameElapsed.find((value) => value >= elapsedMs) ?? null;
-        const nextMutation = elapsedMs === null ? null : domMutationElapsed.find((value) => value >= elapsedMs) ?? null;
+        const nextFrame = elapsedMs === null ? null : frameElapsed[lowerBound(frameElapsed, elapsedMs)] ?? null;
+        const nextMutation = elapsedMs === null ? null : domMutationElapsed[lowerBound(domMutationElapsed, elapsedMs)] ?? null;
         const frameLatency = elapsedMs === null || nextFrame === null ? null : nextFrame - elapsedMs;
         const mutationLatency = elapsedMs === null || nextMutation === null ? null : nextMutation - elapsedMs;
         const isInputAction = ['tap', 'input', 'gesture', 'scroll'].includes(String(interaction.kind));
@@ -6762,6 +6799,8 @@ async function backfillV2JobPurgeAt(batch = 5_000, maxBatches = 10): Promise<num
 }
 
 export const __researchLakeTestInternals = {
+    indexInteractionTimes,
+    jsonlBuffer,
     containsIdentifierRisk,
     visualGridSpecForDimensions,
     imageFeatureGrid,
