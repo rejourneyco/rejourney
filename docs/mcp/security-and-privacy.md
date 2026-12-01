@@ -37,7 +37,7 @@ Every query the server runs is filtered to the projects of the connection. Anyth
 
 Every client signs in with OAuth 2.1 and PKCE on the Rejourney website. You never give it your Rejourney credentials, and there is no long-lived API key.
 
-- **Any MCP client can ask to connect, and you decide.** Claude Code is recognised by the client identity it publishes. Other clients register themselves, so the consent screen marks them as unverified and shows the host they will return you to. Nothing is shared until you click Allow. Registrations that never lead to a connection are deleted after a day.
+- **Any MCP client can ask to connect, and you decide.** Claude Desktop, Claude Code and Codex can sign in with their published identities. Clients using dynamic registration choose their own names, so the consent screen marks them as unverified and shows the host they will return you to. Nothing is shared until you click Allow. Registrations that never lead to a connection are deleted after a day.
 - **Only the browser that started a sign-in can finish it,** and only while you are signed in to Rejourney as the person who clicked Allow.
 
 - **Access tokens last 1 hour.**

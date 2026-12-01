@@ -8,12 +8,12 @@
  *   MCP_OAUTH_COOKIE_KEYS            comma-separated keys for the provider's cookies
  *   MCP_OAUTH_JWKS                   {"keys":[...private JWK...]}; required in production
  *   MCP_ALLOWED_CLIENT_IDS           client metadata document URLs allowed to sign in;
- *                                    default: Claude Code's
+ *                                    default: Claude Desktop, Claude Code and Codex
  *   MCP_DYNAMIC_REGISTRATION         "false" to turn off RFC 7591 registration (on by default)
  *
  * Any MCP client can connect. Clients that publish a metadata document on the
- * allow-list (Claude Code) sign in with it, and only those documents are ever
- * fetched. Every other client (Cursor, VS Code, Claude Desktop, ChatGPT, ...)
+ * allow-list (Claude Desktop, Claude Code and Codex) sign in with it, and only those documents are ever
+ * fetched. Every other client (Cursor, VS Code, ChatGPT, ...)
  * registers itself with RFC 7591; the consent screen marks those as
  * unverified and shows where they send the user back to. Registrations that
  * never lead to a connection are removed by MCP housekeeping.
@@ -27,6 +27,10 @@ import { createOAuthProvider } from '../mcp/oauth/provider.js';
 import { MCP_SCOPES } from '../mcp/router.js';
 
 export const CLAUDE_CODE_CLIENT_ID = 'https://claude.ai/oauth/claude-code-client-metadata';
+
+export const CLAUDE_DESKTOP_CLIENT_ID = 'https://claude.ai/oauth/mcp-oauth-client-metadata';
+
+export const CODEX_CLIENT_ID = 'https://chatgpt.com/oauth/codex/client.json';
 
 export interface McpApiConfig {
     issuer: string;
@@ -60,7 +64,7 @@ export function readMcpApiConfig(env: NodeJS.ProcessEnv = process.env): McpApiCo
         logger.error('MCP_OAUTH_JWKS is required in production; MCP sign-in stays off');
         return null;
     }
-    const allowed = (env.MCP_ALLOWED_CLIENT_IDS ?? CLAUDE_CODE_CLIENT_ID).split(',').map((id) => id.trim()).filter(Boolean);
+    const allowed = (env.MCP_ALLOWED_CLIENT_IDS?.split(',') ?? [CLAUDE_CODE_CLIENT_ID, CLAUDE_DESKTOP_CLIENT_ID, CODEX_CLIENT_ID]).map((id) => id.trim()).filter(Boolean);
     return {
         issuer: issuer.replace(/\/$/, ''),
         resource,

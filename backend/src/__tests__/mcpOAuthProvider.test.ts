@@ -43,6 +43,9 @@ const CIMD_BLOCKED_CLIENT_ID = 'https://blocked.example.test/oauth/client-metada
 // Claude Code's published Client ID Metadata Document, verbatim (fetched 2026-11-26).
 // Served to the provider by the injected fetch below; tests never touch the network.
 const CLAUDE_CODE_CLIENT_ID = 'https://claude.ai/oauth/claude-code-client-metadata';
+const CLAUDE_DESKTOP_ID = 'https://claude.ai/oauth/mcp-oauth-client-metadata';
+const CODEX_ID = 'https://chatgpt.com/oauth/codex/client.json';
+const DESKTOP_CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
 const CLAUDE_CODE_METADATA = {
     client_id: CLAUDE_CODE_CLIENT_ID,
     client_name: 'Claude Code',
@@ -72,6 +75,14 @@ const metadataFetch = vi.fn(async (input: string | URL | Request, _init?: Reques
             },
             { headers: { 'cache-control': 'max-age=60' } },
         );
+    }
+    if (url === CODEX_ID) {
+        return Response.json({ ...CLAUDE_CODE_METADATA, client_id: CODEX_ID, client_name: 'Codex',
+            application_type: 'native', client_uri: 'https://chatgpt.com/codex' });
+    }
+    if (url === CLAUDE_DESKTOP_ID) {
+        return Response.json({ ...CLAUDE_CODE_METADATA, client_id: CLAUDE_DESKTOP_ID, client_name: 'Claude',
+            redirect_uris: [DESKTOP_CALLBACK], grant_types: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:jwt-bearer'] });
     }
     if (url === CLAUDE_CODE_CLIENT_ID) {
         return Response.json(CLAUDE_CODE_METADATA);
@@ -767,6 +778,18 @@ describe('official MCP client SDK running the whole OAuth flow', () => {
             // The SDK asked for every advertised scope; the token carries only the consented ones.
             expect(authorizationUrl.searchParams.get('scope')?.split(' ')).toEqual([...MCP_SCOPES, 'offline_access']);
             expect(issued?.scope?.split(' ').filter((scope) => scope !== 'offline_access').sort()).toEqual(['issues:read', 'sessions:read']);
+        } finally {
+            await client.close();
+        }
+    });
+
+    it.each([[CLAUDE_DESKTOP_ID, DESKTOP_CALLBACK], [CODEX_ID, 'http://127.0.0.1:53001/callback']])('accepts the published identity %s and its registered callback', async (id, redirect) => {
+        nextDecision = approve({ projectIds: ['project-alpha'] });
+        const { client, callback } = await connectThroughOAuth(new RecordingOAuthClient(redirect, id));
+        try {
+            expect(callback.origin + callback.pathname).toBe(redirect);
+            expect((await client.callTool({ name: 'list_projects', arguments: {} })).structuredContent)
+                .toMatchObject({ projects: [{ id: 'project-alpha' }] });
         } finally {
             await client.close();
         }

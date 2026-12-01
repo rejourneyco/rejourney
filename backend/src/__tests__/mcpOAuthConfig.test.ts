@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CLAUDE_CODE_CLIENT_ID, readMcpApiConfig } from '../services/mcpOAuth.js';
+import { CLAUDE_CODE_CLIENT_ID, CLAUDE_DESKTOP_CLIENT_ID, CODEX_CLIENT_ID, readMcpApiConfig } from '../services/mcpOAuth.js';
 
 const base = {
     MCP_ENABLED: 'true',
@@ -14,7 +14,8 @@ describe('readMcpApiConfig', () => {
     it('lets any MCP client register itself by default', () => {
         const config = readMcpApiConfig(base);
         expect(config?.dynamicRegistration).toBe(true);
-        expect(config?.allowedClientIds).toEqual([CLAUDE_CODE_CLIENT_ID]);
+        expect(config?.allowedClientIds).toEqual([CLAUDE_CODE_CLIENT_ID, CLAUDE_DESKTOP_CLIENT_ID, CODEX_CLIENT_ID]);
+        expect(readMcpApiConfig({ ...base, MCP_ALLOWED_CLIENT_IDS: CLAUDE_CODE_CLIENT_ID })?.allowedClientIds).toEqual([CLAUDE_CODE_CLIENT_ID]);
     });
 
     it('turns self-registration off only for an explicit "false"', () => {

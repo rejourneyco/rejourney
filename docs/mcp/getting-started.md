@@ -83,7 +83,7 @@ Any MCP client that supports remote servers over HTTP with OAuth works. Give it 
 The first time your client connects, it opens a browser tab on rejourney.co.
 
 1. **Sign in.** You sign in the way you already do, with an email code or with GitHub. If you are already signed in to the dashboard in that browser, this step is skipped.
-2. **Review the consent screen.** It shows the name of the app that is asking for access and the host it will return you to. Check both, and that you started this yourself. Apps other than Claude Code name themselves, so the screen marks them as unverified.
+2. **Review the consent screen.** It shows the name of the app that is asking for access and the host it will return you to. Check both, and that you started this yourself. Claude Desktop, Claude Code and Codex can use their published identities. Apps that register themselves choose their own names and appear as unverified.
 3. **Pick a team.** A connection belongs to exactly one team.
 4. **Pick projects.** Share all of the team's projects or only the ones you select. The client can read nothing outside this list.
 5. **Click Allow.** The browser hands control back to your client, which is now connected.
