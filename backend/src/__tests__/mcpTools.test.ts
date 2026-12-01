@@ -742,7 +742,7 @@ describe('project investigation evidence', () => {
         })));
         try {
             await h.pg.db.insert(sessionMetrics).values([
-                { sessionId: ids[0], crashCount: 1, screensVisited: ['Menu', 'Play'], appStartupTimeMs: 3500 },
+                { sessionId: ids[0], crashCount: 1, anrCount: 3, screensVisited: ['Menu', 'Play'], appStartupTimeMs: 3500 },
                 { sessionId: ids[1], crashCount: 0, screensVisited: ['Menu'], appStartupTimeMs: 1000 },
             ]);
             const reports = async (name: string, args = {}) => {
@@ -752,7 +752,7 @@ describe('project investigation evidence', () => {
             };
             const stability = await reports('get_stability_trends');
             expect(stability).toMatchObject({ sessionsExamined: 4, capped: false, days: [
-                { measured: 2, crashed: 1, crashRate: 0.5, exampleSessionIds: [ids[0]] },
+                { measured: 2, crashed: 1, crashRate: 0.5, anrRate: 0.5, errorRate: 0, anrExampleSessionIds: [ids[0]], exampleSessionIds: [ids[0]] },
             ] });
             expect(await reports('compare_releases', { baseline: '1', candidate: '2' })).toMatchObject({
                 baseline: { measured: 2, crashRate: 0.5 }, candidate: { measured: 0, crashRate: null }, crashRateDelta: null,
@@ -767,7 +767,7 @@ describe('project investigation evidence', () => {
             const args = { kind: 'custom', steps: ['Play', 'Win'] };
             const funnel = await reports('run_funnel', args);
             expect(funnel).toMatchObject({ insufficientEvidence: 2, steps: [
-                { reached: 2, droppedAfter: 1, exampleDropoffSessionIds: [ids[1]] }, { reached: 1, droppedAfter: 0 },
+                { reached: 2, droppedAfter: 1, exampleDropoffSessionIds: [ids[1]] }, { reached: 1, droppedAfter: 0, exampleSessionIds: [ids[0]] },
             ] });
             expect((await reports('run_funnel', args)).steps).toEqual(funnel.steps);
         } finally {

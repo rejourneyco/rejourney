@@ -131,6 +131,7 @@ async function main(): Promise<void> {
             console.log(JSON.stringify({
                 level: 'info', service: 'mcp-server', kind: 'tool_call', tool: record.tool, outcome: record.outcome,
                 credits: record.credits, bytes: record.bytes, durationMs: record.durationMs, teamId: record.teamId, requestId: record.requestId,
+                poolWaiting: pool.waitingCount, poolTotal: pool.totalCount, poolIdle: pool.idleCount,
             }));
         },
         onError: (error, requestId) => {

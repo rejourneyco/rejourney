@@ -163,6 +163,8 @@ export function buildConnectSnippet(client: McpSetupClientId, serverUrl: string)
     switch (client) {
         case 'claude-code':
             return `claude mcp add --transport http --scope user rejourney ${serverUrl}`;
+        case 'codex':
+            return `codex mcp add rejourney --url ${serverUrl}`;
         case 'cursor':
             return JSON.stringify({ mcpServers: { rejourney: { url: serverUrl } } }, null, 2);
         case 'vscode':

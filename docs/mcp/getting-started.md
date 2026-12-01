@@ -44,6 +44,15 @@ To share the server with everyone who works in a repository, add it to the proje
 }
 ```
 
+## Codex
+
+Register Rejourney and complete consent in your browser.
+
+```bash
+codex mcp add rejourney --url https://mcp.rejourney.co/mcp
+codex mcp login rejourney
+```
+
 ## Cursor
 
 Add Rejourney to `~/.cursor/mcp.json` (every project) or `.cursor/mcp.json` in a repository:
@@ -72,7 +81,7 @@ Start `rejourney` from the MCP servers list and sign in when VS Code asks.
 
 ## Claude app (web and desktop)
 
-In Claude, open **Customize**, then **Connectors**, and add a custom connector with the server URL. Claude opens the Rejourney sign-in when you connect it.
+In Claude, open **Plugins** or **Customize → Connectors** and add a custom connector with the server URL. Choose Claude’s published identity when prompted. Claude opens the Rejourney sign-in when you connect it.
 
 ## Other clients
 

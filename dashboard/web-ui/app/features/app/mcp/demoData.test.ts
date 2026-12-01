@@ -120,13 +120,13 @@ describe('MCP demo data', () => {
 
 describe('MCP page content', () => {
   it('offers setup for several AI clients, ending with a generic one', () => {
-    expect(MCP_CLIENTS.map((client) => client.label)).toEqual(['Claude Code', 'Cursor', 'VS Code', 'Claude app', 'Other']);
+    expect(MCP_CLIENTS.map((client) => client.label)).toEqual(['Claude Code', 'Codex', 'Cursor', 'VS Code', 'Claude app', 'Other']);
     expect(new Set(MCP_CLIENTS.map((client) => client.id)).size).toBe(MCP_CLIENTS.length);
     expect(MCP_CLIENTS.at(-1)?.snippet).toBe('url');
   });
 
   it('marks only the cohort guide and the cohort tools as coming soon', () => {
-    expect(MCP_PROMPT_GUIDES.map((guide) => guide.title)).toEqual(['Review a session', 'Triage a crash', 'Analyse a cohort']);
+    expect(MCP_PROMPT_GUIDES.map((guide) => guide.title)).toEqual(['Review a session', 'Triage a crash', 'Investigate a release', 'Analyse a cohort']);
     expect(MCP_PROMPT_GUIDES.filter((guide) => guide.comingSoon).map((guide) => guide.title)).toEqual(['Analyse a cohort']);
     expect(MCP_COHORT_TOOL_COSTS.every((row) => row.comingSoon)).toBe(true);
     expect(MCP_REVIEW_TOOL_COSTS.some((row) => row.comingSoon)).toBe(false);

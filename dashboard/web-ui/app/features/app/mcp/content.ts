@@ -3,7 +3,7 @@ import { COHORT_REPORT_CREDITS, SESSION_REVIEW_CREDITS } from './presentation';
 /** Static copy for the MCP page: client setup, example prompts and the tool cost reference. */
 
 /** An AI client the MCP page shows setup for. */
-export type McpSetupClientId = 'claude-code' | 'cursor' | 'vscode' | 'claude-desktop' | 'other';
+export type McpSetupClientId = 'claude-code' | 'codex' | 'cursor' | 'vscode' | 'claude-desktop' | 'other';
 
 export interface McpSetupClient {
     id: McpSetupClientId;
@@ -17,9 +17,10 @@ export interface McpSetupClient {
 /** Setup for each AI client. Any MCP client with remote-server and OAuth support works through "Other". */
 export const MCP_CLIENTS: McpSetupClient[] = [
     { id: 'claude-code', label: 'Claude Code', snippet: 'command', hint: 'Then run /mcp in Claude Code and sign in.' },
+    { id: 'codex', label: 'Codex', snippet: 'command', hint: 'Sign in with codex mcp login rejourney.' },
     { id: 'cursor', label: 'Cursor', snippet: 'json', hint: 'Add to ~/.cursor/mcp.json, then sign in from Cursor\'s MCP settings.' },
     { id: 'vscode', label: 'VS Code', snippet: 'command', hint: 'Then start rejourney in the MCP servers list and sign in.' },
-    { id: 'claude-desktop', label: 'Claude app', snippet: 'url', hint: 'In Claude, open Customize → Connectors, add a custom connector and paste this URL.' },
+    { id: 'claude-desktop', label: 'Claude app', snippet: 'url', hint: 'In Claude, add a custom connector from Plugins or Connectors and paste this URL.' },
     { id: 'other', label: 'Other', snippet: 'url', hint: 'Paste this URL into any MCP client that supports remote servers. It signs in with OAuth.' },
 ];
 
@@ -47,7 +48,7 @@ export const MCP_PROMPT_GUIDES: McpPromptGuide[] = [
             'Show me what the user saw in the 30 seconds before they left the payment screen in this session: <session link>',
             'Take a random sample of 20 sessions on the latest app version and list the most common friction points.',
         ],
-        tools: ['find_friction', 'search_sessions', 'sample_sessions', 'get_session_digests', 'get_session_context', 'get_session_timeline'],
+        tools: ['find_friction', 'search_sessions', 'sample_sessions', 'get_session_digests', 'get_session_context', 'get_session_timeline', 'get_replay_evidence'],
         cost: `About ${SESSION_REVIEW_CREDITS} credits per session review.`,
     },
     {
@@ -64,6 +65,19 @@ export const MCP_PROMPT_GUIDES: McpPromptGuide[] = [
         ],
         tools: ['get_project_health', 'summarize_faults', 'list_issues', 'get_issue_context', 'get_crash_context'],
         cost: 'A crash context call costs 4 credits, an issue context call 3, a breakdown 2. Listing or opening an issue costs 1.',
+    },
+    {
+        id: 'ask-release-investigation',
+        title: 'Investigate a release',
+        summary: 'Compare releases and follow a finding into a replay.',
+        explanation: 'Start with a fixed date range. Check the number of sessions examined and how many reported a metric before comparing releases.',
+        prompts: [
+            'Which app version had the highest ANR rate yesterday? Show the denominator and an example.',
+            'Find two common screens and measure how many sessions reached both in order.',
+            'Open a matching replay and describe the recorded events around the failure.',
+        ],
+        tools: ['get_stability_trends', 'compare_releases', 'get_performance_breakdown', 'get_replay_coverage', 'get_event_catalog', 'get_screen_transitions', 'run_funnel', 'get_replay_evidence'],
+        cost: 'Each report or replay evidence window costs 2 credits.',
     },
     {
         id: 'ask-analyse-cohort',
@@ -107,6 +121,16 @@ export const MCP_REVIEW_TOOL_COSTS: McpToolCost[] = [
     { tool: 'get_crash_context', returns: 'Stack, device and the 30 seconds before one crash, ANR or error', cost: '4' },
     { tool: 'sample_sessions', returns: 'A uniform random sample of matching sessions', cost: '1' },
     { tool: 'get_session_digests', returns: 'Up to 50 compact session digests', cost: '1 + 1 per 10 sessions' },
+    { tool: 'get_stability_trends', returns: 'Daily measured sessions and stability rates', cost: '2' },
+    { tool: 'compare_releases', returns: 'Crash, ANR and error rate differences between two versions', cost: '2' },
+    { tool: 'get_performance_breakdown', returns: 'Startup and network measurements by device, platform or release', cost: '2' },
+    { tool: 'get_replay_coverage', returns: 'Playable sessions and reasons for missing recordings', cost: '2' },
+    { tool: 'get_event_catalog', returns: 'Recorded screen and custom-event names', cost: '2' },
+    { tool: 'get_screen_transitions', returns: 'Consecutive screens, counts and examples', cost: '2' },
+    { tool: 'run_funnel', returns: 'Step counts, observed drop-offs and sessions with insufficient evidence', cost: '2' },
+    { tool: 'get_replay_evidence', returns: 'Timestamped events and replay links for a two-minute window', cost: '2' },
+    { tool: 'preview_issue_update', returns: 'Current and proposed status for one issue', cost: '1' },
+    { tool: 'update_issue_status', returns: 'Apply a status change with explicit write permission', cost: '0' },
 ];
 
 /** Cohort analysis tools. These ship in a later phase. */

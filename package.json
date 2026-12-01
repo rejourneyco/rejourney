@@ -1,6 +1,6 @@
 {
   "name": "rejourney-monorepo",
-  "version": "4.1.141",
+  "version": "4.1.142",
   "private": true,
   "description": "Rejourney Monorepo - Session Recording Platform",
   "workspaces": [

@@ -25,7 +25,7 @@ Connections start with read access. An optional permission allows a client to ch
 | Investigation tool | Result | Arguments | Credits |
 |---|---|---|---|
 | `get_stability_trends` | Daily UTC crash rate, sessions with crashes, ANRs and errors, measured sessions, and crash examples. | Project and range | 2 |
-| `compare_releases` | Stability figures for two versions and candidate minus baseline crash rate. | Project, range, `baseline`, `candidate` | 2 |
+| `compare_releases` | Affected counts and measured-session crash, ANR and error rates for two versions, with rate differences and matching examples. | Project, range, `baseline`, `candidate` | 2 |
 | `get_performance_breakdown` | Startup and request measurements, coverage, slow-session counts, and examples. | Project, range, `groupBy` (device, version, platform) | 2 |
 | `get_replay_coverage` | Counts and examples for playable replays and each unavailability reason. | Project and range | 2 |
 | `get_event_catalog` | Top recorded screen and custom-event names, observation counts, and examples. | Project and range | 2 |

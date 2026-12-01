@@ -27,13 +27,24 @@ async function cohort(args: z.infer<typeof base>, ctx: McpContext, deps: McpTool
     return { rows: result.rows, info: { projectId: args.projectId, range: toRangeOutput(range), capped: result.capped, sessionsExamined: result.rows.length, scanLimit: result.cap } };
 }
 
-const stability = z.strictObject({ sessions: z.number(), measured: z.number(), crashed: z.number(), stalled: z.number(), errored: z.number(), crashRate: z.number().nullable(), exampleSessionIds: examples });
+const stability = z.strictObject({
+    sessions: z.number(), measured: z.number(), crashed: z.number(), stalled: z.number(), errored: z.number(),
+    crashRate: z.number().nullable(), anrRate: z.number().nullable(), errorRate: z.number().nullable(),
+    exampleSessionIds: examples, anrExampleSessionIds: examples, errorExampleSessionIds: examples,
+});
+
 function summarize(rows: InvestigationRow[]) {
-    const measured = rows.filter(r => r.crash !== null);
-    const crashed = measured.filter(r => Number(r.crash) > 0);
-    return { sessions: rows.length, measured: measured.length, crashed: crashed.length,
-        stalled: measured.filter(r => Number(r.anr) > 0).length, errored: measured.filter(r => Number(r.error) > 0).length,
-        crashRate: measured.length ? crashed.length / measured.length : null, exampleSessionIds: crashed.slice(0, 2).map(r => r.id) };
+    const measured = rows.filter(row => row.crash !== null);
+    const crashed = measured.filter(row => Number(row.crash) > 0);
+    const stalled = measured.filter(row => Number(row.anr) > 0);
+    const errored = measured.filter(row => Number(row.error) > 0);
+    const rate = (affected: InvestigationRow[]) => measured.length ? affected.length / measured.length : null;
+    const sample = (affected: InvestigationRow[]) => affected.slice(0, 2).map(row => row.id);
+    return {
+        sessions: rows.length, measured: measured.length, crashed: crashed.length, stalled: stalled.length, errored: errored.length,
+        crashRate: rate(crashed), anrRate: rate(stalled), errorRate: rate(errored),
+        exampleSessionIds: sample(crashed), anrExampleSessionIds: sample(stalled), errorExampleSessionIds: sample(errored),
+    };
 }
 
 function groupRows(rows: InvestigationRow[], key: (row: InvestigationRow) => string) {
@@ -49,7 +60,7 @@ function groupRows(rows: InvestigationRow[], key: (row: InvestigationRow) => str
 
 export const stabilityTrends = defineTool({
     ...common, name: 'get_stability_trends', title: 'Daily stability trends',
-    description: 'Daily UTC counts and measured-session rates for investigating stability changes. Examples are sessions with a crash.' + note,
+    description: 'Daily UTC counts and measured-session rates for investigating stability changes. Includes matching crash, ANR and error session IDs.' + note,
     inputSchema: base, argKinds, outputSchema: z.strictObject({ ...coverage, days: z.array(stability.extend({ day: out.text(10) })) }),
     async handler(args, ctx, deps) {
         const { rows, info } = await cohort(args, ctx, deps);
@@ -62,16 +73,19 @@ export const stabilityTrends = defineTool({
 const version = z.string().trim().min(1).max(50);
 export const compareReleases = defineTool({
     ...common, name: 'compare_releases', title: 'Compare two releases',
-    description: 'Compare two exact app versions within the same bounded project cohort. Delta is candidate minus baseline crash rate.' + note,
+    description: 'Compare two exact app versions within the same bounded project cohort. Rate deltas are candidate minus baseline for crashes, ANRs and errors.' + note,
     inputSchema: base.extend({ baseline: version, candidate: version }), argKinds: { ...argKinds, baseline: 'filter', candidate: 'filter' },
-    outputSchema: z.strictObject({ ...coverage, baseline: stability, candidate: stability, crashRateDelta: z.number().nullable() }),
+    outputSchema: z.strictObject({ ...coverage, baseline: stability, candidate: stability, crashRateDelta: z.number().nullable(), anrRateDelta: z.number().nullable(), errorRateDelta: z.number().nullable() }),
     async handler(args, ctx, deps) {
         if (args.baseline === args.candidate) throw invalidArgument('Choose two different app versions.');
         const { rows, info } = await cohort(args, ctx, deps);
         const baseline = summarize(rows.filter(r => r.version === args.baseline));
         const candidate = summarize(rows.filter(r => r.version === args.candidate));
-        const crashRateDelta = baseline.crashRate === null || candidate.crashRate === null ? null : candidate.crashRate - baseline.crashRate;
-        return { data: { ...info, baseline, candidate, crashRateDelta } };
+        const delta = (key: 'crashRate' | 'anrRate' | 'errorRate') => {
+            const before = baseline[key], after = candidate[key];
+            return before === null || after === null ? null : after - before;
+        };
+        return { data: { ...info, baseline, candidate, crashRateDelta: delta('crashRate'), anrRateDelta: delta('anrRate'), errorRateDelta: delta('errorRate') } };
     },
 });
 
@@ -163,10 +177,10 @@ export const funnel = defineTool({
     inputSchema: base.extend({ kind: z.enum(['screen','custom']), steps: z.array(z.string().trim().min(1).max(128)).min(2).max(8) }),
     argKinds: { ...argKinds, kind: 'neutral', steps: 'filter' },
     outputSchema: z.strictObject({ ...coverage, insufficientEvidence: z.number(), steps: z.array(z.strictObject({
-        step: z.number(), reached: z.number(), droppedAfter: z.number(), exampleDropoffSessionIds: examples })) }),
+        step: z.number(), reached: z.number(), droppedAfter: z.number(), exampleSessionIds: examples, exampleDropoffSessionIds: examples })) }),
     async handler(args, ctx, deps) {
         const { rows, info } = await cohort(args, ctx, deps, true);
-        const steps = args.steps.map((_name, index) => ({ step: index + 1, reached: 0, droppedAfter: 0, exampleDropoffSessionIds: [] as string[] }));
+        const steps = args.steps.map((_name, index) => ({ step: index + 1, reached: 0, droppedAfter: 0, exampleSessionIds: [] as string[], exampleDropoffSessionIds: [] as string[] }));
         let insufficientEvidence = 0;
         for (const row of rows) {
             let path = row.screens;
@@ -179,7 +193,13 @@ export const funnel = defineTool({
             }
             if (!path?.length || !row.endedAt) { insufficientEvidence++; continue; }
             let reached = 0;
-            for (const name of path) if (reached < steps.length && name === args.steps[reached]) steps[reached++].reached++;
+            for (const name of path) {
+                if (reached === steps.length) break;
+                if (name !== args.steps[reached]) continue;
+                const step = steps[reached++];
+                step.reached++;
+                if (step.exampleSessionIds.length < 2) step.exampleSessionIds.push(row.id);
+            }
             if (reached > 0 && reached < steps.length) {
                 const last = steps[reached-1];
                 last.droppedAfter++;
