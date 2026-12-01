@@ -324,7 +324,7 @@ export function createStorageArtifactReader(options: StorageArtifactReaderOption
                     break;
                 }
             }
-            const stopsEarly = listCapped || planned < artifacts.length;
+            let incomplete = listCapped || planned < artifacts.length;
 
             const inFlight = new Map<number, Promise<Fetched>>();
             let nextToStart = 0;
@@ -369,7 +369,10 @@ export function createStorageArtifactReader(options: StorageArtifactReaderOption
                     });
                 }
 
-                if (fetched.kind === 'skip') continue;
+                if (fetched.kind === 'skip') {
+                    if (window) incomplete = true;
+                    continue;
+                }
                 if (fetched.kind === 'stop') {
                     yield { events: [], capReached: true };
                     return;
@@ -383,7 +386,7 @@ export function createStorageArtifactReader(options: StorageArtifactReaderOption
                 }
                 yield { events: fetched.events, bytes: fetched.bytes };
             }
-            if (stopsEarly) yield { events: [], capReached: true };
+            if (incomplete) yield { events: [], capReached: true };
         },
     };
 }

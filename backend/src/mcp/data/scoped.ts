@@ -448,7 +448,7 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
         );
     }
 
-    async function loadSessionRows(ctx: McpContext, sessionIds: readonly string[]) {
+    async function loadSessionRows(ctx: McpContext, sessionIds: readonly string[], windowed = false) {
         const scope = projectScope(ctx, sessions.projectId);
         if (!scope || sessionIds.length === 0) return [];
         return db
@@ -462,7 +462,9 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
                 geoCity: sessions.geoCity,
                 geoCountryCode: sessions.geoCountryCode,
                 rawEventsDeletedAt: sessions.rawEventsDeletedAt,
-                events: sessions.events,
+                events: windowed ? sql<unknown>`case when pg_column_size(${sessions.events}) <= 65536
+                    and jsonb_typeof(${sessions.events}) = 'array' then case when jsonb_array_length(${sessions.events}) <= 512
+                    and octet_length(${sessions.events}::text) <= 262144 then ${sessions.events} end end` : sessions.events,
                 screensVisited: sessionMetrics.screensVisited,
                 totalEvents: sessionMetrics.totalEvents,
                 touchCount: sessionMetrics.touchCount,
@@ -536,6 +538,12 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
         if (ids.length === 0 || ctx.allowedProjectIds.length === 0) return bundles;
 
         const nullText = sql<string | null>`null::text`;
+        // Explicit replay windows belong to one session. Limit faults inside the window before the row cap.
+        const origin = seconds ? db.select({ at: sessions.startedAt }).from(sessions)
+            .where(and(eq(sessions.id, ids[0]), projectScope(ctx, sessions.projectId)!)).limit(1) : undefined;
+        const inWindow = (time: AnyPgColumn) => seconds && origin
+            ? sql`${time} between (${origin}) + make_interval(secs => ${seconds.from}::double precision)
+                and (${origin}) + make_interval(secs => ${seconds.to}::double precision)` : undefined;
         const faultsQuery = unionAll(
             db
                 .select({
@@ -551,8 +559,8 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
                     deviceStack: nullText.as('device_stack'),
                 })
                 .from(crashes)
-                .where(and(projectScope(ctx, crashes.projectId)!, inArray(crashes.sessionId, ids)))
-                .orderBy(desc(crashes.timestamp))
+                .where(and(projectScope(ctx, crashes.projectId)!, inArray(crashes.sessionId, ids), inWindow(crashes.timestamp)))
+                .orderBy(desc(crashes.timestamp), desc(crashes.id))
                 .limit(FAULT_ROWS_PER_SESSION * ids.length),
             db
                 .select({
@@ -569,8 +577,8 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
                     deviceStack: sql<string | null>`(${anrs.deviceMetadata}->>'stack')`.as('device_stack'),
                 })
                 .from(anrs)
-                .where(and(projectScope(ctx, anrs.projectId)!, inArray(anrs.sessionId, ids)))
-                .orderBy(desc(anrs.timestamp))
+                .where(and(projectScope(ctx, anrs.projectId)!, inArray(anrs.sessionId, ids), inWindow(anrs.timestamp)))
+                .orderBy(desc(anrs.timestamp), desc(anrs.id))
                 .limit(FAULT_ROWS_PER_SESSION * ids.length),
             db
                 .select({
@@ -586,11 +594,11 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
                     deviceStack: nullText.as('device_stack'),
                 })
                 .from(errors)
-                .where(and(projectScope(ctx, errors.projectId)!, inArray(errors.sessionId, ids)))
-                .orderBy(desc(errors.timestamp))
+                .where(and(projectScope(ctx, errors.projectId)!, inArray(errors.sessionId, ids), inWindow(errors.timestamp)))
+                .orderBy(desc(errors.timestamp), desc(errors.id))
                 .limit(FAULT_ROWS_PER_SESSION * ids.length),
         );
-        const [rows, faultRows] = await Promise.all([loadSessionRows(ctx, ids), faultsQuery]);
+        const [rows, faultRows] = await Promise.all([loadSessionRows(ctx, ids, Boolean(seconds)), faultsQuery]);
 
         const readStartedAt = performance.now();
         const loaded = await Promise.all(rows.map(async (row): Promise<SessionBundle> => {
@@ -626,6 +634,8 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
             // from the session row, which the grant filter already matched.
             const artifactEvents: unknown[] = [];
             let batches = 0;
+            const sourceIncomplete = Boolean(seconds) && (row.events === null ||
+                [crashRows, anrRows, errorRows].some(faults => faults.length >= FAULT_ROWS_PER_SESSION));
             let capReached = false;
             const ref = { projectId: row.projectId, sessionId: row.id };
             const around = aroundMs?.get(row.id);
@@ -692,7 +702,7 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
                     sessionStartMs,
                     durationSeconds,
                     events: mergeEventsWithFaults(normalizedEvents, faultEvents),
-                    eventStream: row.rawEventsDeletedAt ? 'expired' : capReached ? 'partial' : hasStream ? 'ok' : 'none',
+                    eventStream: row.rawEventsDeletedAt ? 'expired' : capReached || sourceIncomplete ? 'partial' : hasStream ? 'ok' : 'none',
                 },
             };
         }));
