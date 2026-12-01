@@ -1766,6 +1766,16 @@ export const mcpGrants = pgTable('mcp_grants', {
     index('mcp_grants_user_idx').on(table.userId),
 ]);
 
+export const mcpIssueUpdates = pgTable('mcp_issue_updates', {
+    grantId: varchar('grant_id', { length: 128 }).notNull().references(() => mcpGrants.grantId, { onDelete: 'cascade' }),
+    requestId: uuid('request_id').notNull(),
+    userId: uuid('user_id').notNull(),
+    issueId: uuid('issue_id').notNull().references(() => issues.id, { onDelete: 'cascade' }),
+    previousStatus: text('previous_status').notNull(),
+    resultingStatus: text('resulting_status').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, table => [primaryKey({ columns: [table.grantId, table.requestId] })]);
+
 /** One row per MCP tool call: sizes and ids, never arguments or results. Pruned after 90 days. */
 export const mcpCallLog = pgTable('mcp_call_log', {
     id: uuid('id').primaryKey().defaultRandom(),

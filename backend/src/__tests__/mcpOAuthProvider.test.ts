@@ -395,7 +395,7 @@ describe('authorization code + PKCE flow', () => {
         const flow = await authorize({ scope: null });
         const code = flow.external?.searchParams.get('code');
         expect(code, flow.external?.href).toBeTruthy();
-        expect(consentRequests[0].requestedScopes).toEqual([...MCP_SCOPES]);
+        expect(consentRequests[0].requestedScopes).toEqual(MCP_SCOPES.filter(s => s !== 'issues:write'));
 
         const res = await tokenRequest({
             grant_type: 'authorization_code',

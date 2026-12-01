@@ -17,6 +17,9 @@ export function projectsOnlyData(listProjects: (ctx: McpContext) => Promise<Proj
     };
     return {
         listProjects,
+        readIssueStatus: refuse('readIssueStatus'),
+        updateIssueStatus: refuse('updateIssueStatus'),
+        readInvestigation: refuse('readInvestigation'),
         findFriction: refuse('findFriction'),
         getProjectHealth: refuse('getProjectHealth'),
         searchSessions: refuse('searchSessions'),

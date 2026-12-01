@@ -11,7 +11,7 @@
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const holder = vi.hoisted(() => ({
@@ -144,13 +144,14 @@ function api(path: string, user: string | null, init: RequestInit = {}) {
     return fetch(`${server.baseUrl}/api/mcp${path}`, { ...init, headers });
 }
 
-async function startSignIn() {
+async function startSignIn(scope?: string) {
     const verifier = randomBytes(32).toString('base64url');
     const url = new URL(`${issuer}/authorize`);
     url.searchParams.set('response_type', 'code');
     url.searchParams.set('client_id', CLAUDE_CODE_CLIENT_ID);
     url.searchParams.set('redirect_uri', REDIRECT);
     url.searchParams.set('state', 'st');
+    if (scope) url.searchParams.set('scope', scope);
     url.searchParams.set('code_challenge', createHash('sha256').update(verifier).digest('base64url'));
     url.searchParams.set('code_challenge_method', 'S256');
     url.searchParams.set('resource', resource);
@@ -170,7 +171,7 @@ describe('consent endpoints', () => {
         const body: any = await response.json();
         expect(response.status, JSON.stringify(body)).toBe(200);
         expect(body.client).toMatchObject({ id: CLAUDE_CODE_CLIENT_ID, name: 'Claude Code', redirectHost: '127.0.0.1', loopbackOnly: true, registration: 'metadata_document' });
-        expect(body.scopes.map((scope: { id: string }) => scope.id)).toEqual([...MCP_SCOPES]);
+        expect(body.scopes.map((scope: { id: string }) => scope.id)).toEqual(MCP_SCOPES.filter(scope => scope !== 'issues:write'));
         expect(body.user).toEqual({ email: `${userA.id}@example.test` });
         // Only the user's own team appears.
         expect(body.teams.map((team: { id: string }) => team.id)).toEqual([teamA.id]);
@@ -212,6 +213,17 @@ describe('consent endpoints', () => {
         await vi.waitFor(() => expect(holder.emails).toHaveLength(1));
         expect(holder.emails[0]).toMatchObject({ clientName: 'Claude Code', teamName: 'Team A', projectNames: ['Team A app'] });
         expect(holder.audits.map((entry) => entry.action)).toContain('mcp_connection_created');
+    });
+
+    it.each([false, true])('requires the write checkbox even when the client requests all scopes (checked=%s)', async (checked) => {
+        const { uid, jar } = await startSignIn('issues:read issues:write');
+        const decision = await api(`/consent/${uid}`, userA.id, { method: 'POST', body: JSON.stringify({
+            decision: 'allow', teamId: teamA.id, projectIds: [teamA.projectId], allowIssueUpdates: checked,
+        }) });
+        const { redirectTo } = await decision.json() as { redirectTo: string };
+        expect((await browse(jar, redirectTo)).external?.searchParams.has('code')).toBe(true);
+        const [grant] = await pg.db.select().from(mcpGrants).orderBy(desc(mcpGrants.createdAt)).limit(1);
+        expect(grant.scopes.includes('issues:write')).toBe(checked);
     });
 
     it('requires the deciding dashboard session to still be live at finish', async () => {

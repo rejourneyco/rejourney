@@ -46,7 +46,7 @@ interface IsolationCase {
     missing: Record<string, unknown>;
     /** Strings from the other team that the foreign response must not contain. */
     foreignValues: string[];
-    expectation: 'not_found' | 'empty' | 'partial';
+    expectation: 'not_found' | 'empty' | 'partial' | 'no_matches';
 }
 
 /** Cases for one argument, by kind. `neutral` arguments produce none. */
@@ -90,6 +90,13 @@ function casesForArgument(tool: AnyMcpTool, argument: string, kind: McpArgKind, 
             return cases;
         }
         case 'filter': {
+            // Comparing two releases and matching a funnel may legitimately return metrics from
+            // the other (unchanged) arguments. Foreign and nonexistent labels must give identical counts.
+            if (argument === 'baseline' || argument === 'candidate' || argument === 'steps') {
+                const foreign = argument === 'steps' ? [other.filterValues.screenName, 'missing'] : other.filterValues.appVersion;
+                const absent = argument === 'steps' ? ['absent', 'missing'] : 'absent';
+                return [make('foreign value produces no matches', foreign, absent, 'no_matches', [])];
+            }
             const foreignValue = other.filterValues[argument as keyof DemoTeamManifest['filterValues']];
             if (foreignValue === undefined) throw new Error(`No foreign filter value for ${tool.name}.${argument}`);
             return [make(`a ${argument} value that only exists in another team's data`, foreignValue, 'no-such-value-anywhere', 'empty', [])];
@@ -169,6 +176,15 @@ describe('tenant isolation matrix (generated from the tool registry)', () => {
                     expect(foreign.error, where).toMatchObject({ code: 'not_found', message: 'Not found.' });
                     expect(normalizeResponse(foreign.text), where).toBe(normalizeResponse(missing.text));
                     expect(foreign.data, where).toEqual({});
+                } else if (entry.expectation === 'no_matches') {
+                    expect(foreign.isError || missing.isError).toBe(false);
+                    if (entry.argument === 'steps') {
+                        expect(foreign.data.steps.map((step: { reached: number }) => step.reached)).toEqual([0, 0]);
+                        expect(missing.data.steps.map((step: { reached: number }) => step.reached)).toEqual([0, 0]);
+                    } else {
+                        expect(foreign.data[entry.argument].sessions).toBe(0);
+                        expect(foreign.data[entry.argument]).toEqual(missing.data[entry.argument]);
+                    }
                 } else if (entry.expectation === 'empty') {
                     expect(foreign.isError, `${where}: ${foreign.text}`).toBe(false);
                     expect(emptiness(foreign), where).toEqual(emptiness(missing));

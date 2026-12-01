@@ -190,7 +190,7 @@ describe('MCP endpoint via the official client SDK', () => {
             const [tool] = tools;
             expect(tool.name).toBe('list_projects');
             expect(tool.title).toBe('List projects');
-            expect(tool.annotations?.readOnlyHint).toBe(true);
+            expect(tool.annotations?.readOnlyHint).toBe(tool.name !== 'update_issue_status');
             expect(tool.annotations?.openWorldHint).toBe(false);
             expect(tool.inputSchema).toMatchObject({ type: 'object', additionalProperties: false });
             expect(tool.outputSchema).toMatchObject({
@@ -409,7 +409,7 @@ describe('OAuth protected resource metadata (RFC 9728)', () => {
             expect(await res.json(), path).toEqual({
                 resource: app.mcpUrl,
                 authorization_servers: [ISSUER],
-                scopes_supported: ['sessions:read', 'replay:read', 'issues:read', 'analytics:read'],
+                scopes_supported: ['sessions:read', 'replay:read', 'issues:read', 'analytics:read', 'issues:write'],
                 bearer_methods_supported: ['header'],
                 resource_name: 'Rejourney MCP',
             });

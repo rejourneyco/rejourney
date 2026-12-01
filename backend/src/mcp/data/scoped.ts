@@ -31,7 +31,7 @@ import {
     sessions,
 } from '../../db/schema.js';
 import { resolveAnrStackTrace } from '../../services/anrStack.js';
-import { canOpenReplayFromSessionFields } from '../../services/replayAvailability.js';
+import { canOpenReplayFromSessionFields, replayUnavailableReason } from '../../services/replayAvailability.js';
 import { resolveStoredOrDerivedSessionDurationSeconds } from '../../services/sessionTiming.js';
 import type { ArtifactReader } from '../artifacts/reader.js';
 import type { McpContext } from '../context.js';
@@ -42,6 +42,7 @@ import {
     normalizeTimelineEvents,
     selectExtraCustomSessionEvents,
 } from '../timeline/normalize.js';
+import { createInvestigationReader } from './investigation.js';
 import type { McpDb } from './db.js';
 
 import {
@@ -282,16 +283,6 @@ function toSessionSummary(row: SessionSummaryRow): SessionSummary {
         deadTaps: number(row.deadTapCount),
         hasReplay: canOpenReplayFromSessionFields(row),
     };
-}
-
-function replayUnavailableReason(row: SessionSummaryRow): string | null {
-    if (canOpenReplayFromSessionFields(row)) return null;
-    if (row.recordingDeleted) return 'deleted';
-    if (row.isReplayExpired) return 'expired';
-    if (row.replayQuotaBillingExhausted) return 'quota_exhausted';
-    if (row.smartCaptureStatus === 'discarded') return 'discarded_by_smart_capture';
-    if (row.replayRetentionState && row.replayRetentionState !== 'saved') return 'not_saved';
-    return 'not_recorded';
 }
 
 function sortedCounts(value: unknown, limit: number): Array<{ name: string; count: number }> {
@@ -539,7 +530,7 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
      * (the lead-up to a crash), which is a handful of files however long the
      * session ran.
      */
-    async function loadBundles(ctx: McpContext, sessionIds: readonly string[], aroundMs?: ReadonlyMap<string, number>): Promise<Map<string, SessionBundle>> {
+    async function loadBundles(ctx: McpContext, sessionIds: readonly string[], aroundMs?: ReadonlyMap<string, number>, seconds?: { from: number; to: number }): Promise<Map<string, SessionBundle>> {
         const bundles = new Map<string, SessionBundle>();
         const ids = [...new Set(sessionIds)].slice(0, MAX_BUNDLE_SESSIONS);
         if (ids.length === 0 || ctx.allowedProjectIds.length === 0) return bundles;
@@ -638,7 +629,8 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
             let capReached = false;
             const ref = { projectId: row.projectId, sessionId: row.id };
             const around = aroundMs?.get(row.id);
-            const window = around === undefined
+            const start = row.startedAt.getTime();
+            const window = seconds ? { fromMs: start + seconds.from * 1000, toMs: start + seconds.to * 1000, needFromMs: start + seconds.from * 1000 } : around === undefined
                 ? undefined
                 : { fromMs: around - LEAD_UP_READ_BEFORE_MS, toMs: around + LEAD_UP_READ_AFTER_MS, needFromMs: around - LEAD_UP_NEEDED_BEFORE_MS };
             if (!row.rawEventsDeletedAt) {
@@ -734,6 +726,22 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
                 if (row.webDomain) platforms.add('web');
                 return { id: row.id, name: row.name, platforms: [...platforms].sort() };
             });
+        },
+
+        readInvestigation: createInvestigationReader(db),
+        async readIssueStatus(ctx, issueId) {
+            const scope = projectScope(ctx, issues.projectId);
+            if (!scope) return null;
+            const [row] = await db.select({ status: issues.status }).from(issues).where(and(scope, eq(issues.id, issueId))).limit(1);
+            return row?.status ?? null;
+        },
+        async updateIssueStatus(ctx, input) {
+            if (!ctx.scopes.includes('issues:write') || !ctx.allowedProjectIds.length) return 'not_found';
+            const [row] = await db.select({ result: sql<string>`public.mcp_update_issue_status(
+                ${ctx.grantId}, ${ctx.userId}::uuid, ${ctx.teamId}::uuid, ${issues.id},
+                ${input.expectedStatus}, ${input.status}, ${input.requestId}::uuid)` })
+                .from(issues).where(and(projectScope(ctx, issues.projectId)!, eq(issues.id, input.issueId))).limit(1);
+            return row?.result ?? 'not_found';
         },
 
         async getProjectHealth(ctx, input) {
@@ -1169,7 +1177,7 @@ export function createScopedData(db: McpDb, options: ScopedDataOptions): McpScop
 
         async getSessionTimeline(ctx, sessionId, read) {
             const around = read?.aroundMs === undefined ? undefined : new Map([[sessionId, read.aroundMs]]);
-            return (await loadBundles(ctx, [sessionId], around)).get(sessionId)?.timeline ?? null;
+            return (await loadBundles(ctx, [sessionId], around, read?.seconds)).get(sessionId)?.timeline ?? null;
         },
 
         async getSessionBundles(ctx, sessionIds, read) {

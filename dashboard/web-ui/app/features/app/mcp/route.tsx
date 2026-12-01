@@ -224,9 +224,7 @@ export const McpPage: React.FC = () => {
     return (
         <div className="rejourney-general-page flex h-full min-h-0 flex-col overflow-hidden bg-[#f8fafd] font-sans text-[#202124]">
             <div className="shrink-0">
-                <DashboardPageHeader title="MCP" {...dashboardPageHeaderProps('mcp')}>
-                    <span className={dashboardChipClass('info')}>Read-only</span>
-                </DashboardPageHeader>
+                <DashboardPageHeader title="MCP" {...dashboardPageHeaderProps('mcp')} />
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto">

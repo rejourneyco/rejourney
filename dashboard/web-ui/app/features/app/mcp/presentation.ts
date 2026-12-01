@@ -114,6 +114,7 @@ const SCOPE_LABELS: Record<McpScope, string> = {
     'sessions:read': 'Read sessions and timelines',
     'replay:read': 'View replay frames',
     'issues:read': 'Read crashes, ANRs and errors',
+    'issues:write': 'Update issue statuses',
     'analytics:read': 'Read project health and analytics',
 };
 

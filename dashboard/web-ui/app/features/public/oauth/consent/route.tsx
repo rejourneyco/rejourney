@@ -176,6 +176,7 @@ export default function OAuthConsentRoute() {
             onTeamChange={(teamId) => updateSelection((selection) => chooseTeam(selection, teamId))}
             onModeChange={(mode) => updateSelection((selection) => chooseMode(selection, mode))}
             onProjectToggle={(projectId, checked) => updateSelection((selection) => toggleProject(selection, projectId, checked))}
+            onIssueUpdates={(allowIssueUpdates) => updateSelection(selection => ({ ...selection, allowIssueUpdates }))}
             onAllow={() => void decide("allow")}
             onDeny={() => void decide("deny")}
             onSignOut={() => void signOut()}

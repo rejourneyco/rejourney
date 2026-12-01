@@ -4,6 +4,9 @@
  * cannot be added here without isolation cases.
  */
 
+import { stabilityTrends, compareReleases, performanceBreakdown, replayCoverage, eventCatalog, transitions, funnel } from './investigations.js';
+import { previewIssueUpdate, updateIssueStatus } from './issueStatus.js';
+import { replayEvidence } from './getReplayEvidence.js';
 import { findFrictionTool } from './findFriction.js';
 import { getCrashContextTool } from './getCrashContext.js';
 import { getIssueTool } from './getIssue.js';
@@ -39,6 +42,8 @@ export const MCP_TOOLS: readonly AnyMcpTool[] = [
     getIssueTool,
     getIssueContextTool,
     getCrashContextTool,
+    stabilityTrends, compareReleases, performanceBreakdown, replayCoverage, eventCatalog, transitions, funnel,
+    replayEvidence, previewIssueUpdate, updateIssueStatus,
 ];
 
 export const MCP_TOOL_NAMES: readonly string[] = MCP_TOOLS.map((tool) => tool.name);

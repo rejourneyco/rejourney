@@ -33,6 +33,7 @@ export interface ConsentScreenProps {
     onTeamChange?: (teamId: string) => void;
     onModeChange?: (mode: ProjectMode) => void;
     onProjectToggle?: (projectId: string, checked: boolean) => void;
+    onIssueUpdates?: (checked: boolean) => void;
     onAllow?: () => void;
     onDeny?: () => void;
     onSignOut?: () => void;
@@ -234,6 +235,7 @@ function ReadyView({
     onTeamChange,
     onModeChange,
     onProjectToggle,
+    onIssueUpdates,
     onAllow,
     onDeny,
     onSignOut,
@@ -260,7 +262,7 @@ function ReadyView({
                         Connect {clientName} to Rejourney
                     </h1>
                     <p className="mt-2 text-sm leading-6 text-[#3c4043]">
-                        {clientName} is asking to read data from your Rejourney account. Choose which team and projects it can see.
+                        {clientName} is requesting access to your Rejourney account. Choose which team and projects to share.
                     </p>
                 </div>
             </div>
@@ -309,7 +311,7 @@ function ReadyView({
                 <h2 id="consent-scopes-heading" className={sectionLabel}>{clientName} will be able to</h2>
                 {details.scopes.length > 0 && (
                     <ul className="space-y-2">
-                        {details.scopes.map((scope) => (
+                        {details.scopes.filter(scope => scope.id !== "issues:write").map((scope) => (
                             <li key={scope.id} className="text-sm leading-6">
                                 <span className="font-semibold text-[#202124]">{scope.label}</span>
                                 {scope.description && <span className="block text-[#5f6368]">{scope.description}</span>}
@@ -319,10 +321,17 @@ function ReadyView({
                 )}
                 <p className="flex items-start gap-2 rounded-none border border-[#ceead6] bg-[#e6f4ea] p-3 text-sm font-medium leading-6 text-[#137333]">
                     <ShieldCheck aria-hidden="true" className="mt-1 h-4 w-4 shrink-0" />
-                    <span>Read-only. {clientName} cannot create, change or delete anything in Rejourney.</span>
+                    <span>{selection.allowIssueUpdates ? `${clientName} can read this project data and update individual issue statuses.` : `Read-only. ${clientName} cannot create, change or delete anything in Rejourney.`}</span>
                 </p>
             </section>
 
+            {details.scopes.some(scope => scope.id === "issues:write") && (
+                <label className={choiceRow}>
+                    <input type="checkbox" className={choiceInput} checked={!!selection.allowIssueUpdates}
+                        disabled={busy} onChange={event => onIssueUpdates?.(event.target.checked)} />
+                    Allow {clientName} to change issue statuses in the selected projects
+                </label>
+            )}
             <form onSubmit={handleSubmit} noValidate className="space-y-6" aria-describedby={problem ? "consent-allow-hint" : undefined}>
                 <fieldset className="space-y-2">
                     <legend className={`${sectionLabel} mb-2`}>Team</legend>

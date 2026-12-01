@@ -28,6 +28,8 @@ When a result with a list would be larger than its cap, the server shortens the 
 
 A call is never charged more because its result was large.
 
+The seven project investigation reports and `get_replay_evidence` each cost 2 credits. Issue previews cost 1 credit. Applying or retrying a status change costs 0 credits and remains subject to rate limits.
+
 ## Allowance per plan
 
 | Plan | MCP credits per month |

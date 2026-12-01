@@ -3,7 +3,7 @@
 /** Claude Code is recognised by its verified client ID; every other AI app is 'other' and shows its own name. */
 export type McpClientKind = 'claude-code' | 'other';
 
-export type McpScope = 'sessions:read' | 'replay:read' | 'issues:read' | 'analytics:read';
+export type McpScope = 'sessions:read' | 'replay:read' | 'issues:read' | 'analytics:read' | 'issues:write';
 
 export type McpCallOutcome = 'ok' | 'limit_reached' | 'error';
 

@@ -49,7 +49,7 @@ export interface ConsentDetails {
 }
 
 export type ConsentDecisionBody =
-    | { decision: "allow"; teamId: string; projectIds: string[] }
+    | { decision: "allow"; teamId: string; projectIds: string[]; allowIssueUpdates?: boolean }
     | { decision: "deny" };
 
 export type LoadConsentResult =

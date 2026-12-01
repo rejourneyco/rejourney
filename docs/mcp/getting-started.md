@@ -6,7 +6,7 @@ https://mcp.rejourney.co/mcp
 
 Three things are worth knowing before you connect:
 
-- **It is read-only.** No tool can change, delete or create anything in Rejourney.
+- **Issue updates are optional.** A new connection starts with read access. When a client requests issue updates, select the separate checkbox to grant them.
 - **It makes no AI calls.** The server returns data and evidence. Your AI client does the reasoning and writes the answer.
 - **It is metered in credits.** Every plan includes a monthly allowance. See [Limits and billing](/docs/mcp/limits-and-billing).
 

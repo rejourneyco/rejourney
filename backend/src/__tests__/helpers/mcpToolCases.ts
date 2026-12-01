@@ -17,6 +17,16 @@ export function toolCases(team: DemoTeamManifest): Record<string, Array<Record<s
     const f = team.filterValues;
     const base = { projectId: project.id, ...SEED_RANGE };
     return {
+        get_stability_trends: [base],
+        compare_releases: [{ ...base, baseline: f.appVersion, candidate: 'test-candidate' }],
+        get_performance_breakdown: [base],
+        get_replay_coverage: [base],
+        get_event_catalog: [base],
+        get_screen_transitions: [base],
+        run_funnel: [{ ...base, kind: 'screen', steps: [f.screenName, 'Checkout'] }],
+        get_replay_evidence: [{ sessionId: s.rageThenCrash.sessionId, fromSeconds: 0, toSeconds: 90 }],
+        preview_issue_update: [{ issueId: s.rageThenCrash.issueId, status: 'resolved' }],
+        update_issue_status: [{ issueId: s.rageThenCrash.issueId, status: 'unresolved', expectedStatus: 'unresolved', requestId: '00112233-4455-4677-8899-aabbccddeeff' }],
         list_projects: [{}],
         get_usage: [{}],
         get_project_health: [base, { projectId: project.id }],

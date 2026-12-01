@@ -45,6 +45,7 @@ const UUID = z.uuid();
 const SCOPE_TEXT: Record<string, { label: string; description: string }> = {
     'sessions:read': { label: 'Sessions', description: 'Read sessions: screens visited, taps, failed and slow requests, and the timeline of what happened.' },
     'replay:read': { label: 'Replay links', description: 'Read whether a session has a replay and link to it in Rejourney.' },
+    'issues:write': { label: 'Issue status changes', description: 'Optionally allow this client to update the status of individual issues.' },
     'issues:read': { label: 'Crashes, ANRs and errors', description: 'Read crashes, ANRs, errors and issue groups, with their stacks and the moments before them.' },
     'analytics:read': { label: 'Project health', description: 'Read counts and trends: sessions, crash-free rate and where users struggle.' },
 };
@@ -250,7 +251,7 @@ router.get('/consent/:uid', sessionAuth, async (req: Request, res: Response) => 
                 .orderBy(projects.name);
 
         const requested = String(params.scope ?? '').split(' ').filter((scope) => (MCP_SCOPES as readonly string[]).includes(scope));
-        const scopes = (requested.length > 0 ? requested : [...MCP_SCOPES]).map((id) => ({ id, ...(SCOPE_TEXT[id] ?? { label: id, description: '' }) }));
+        const scopes = (requested.length > 0 ? requested : MCP_SCOPES.filter(s => s !== 'issues:write')).map((id) => ({ id, ...(SCOPE_TEXT[id] ?? { label: id, description: '' }) }));
 
         res.json({
             uid,
@@ -287,6 +288,7 @@ const consentBody = z.discriminatedUnion('decision', [
         decision: z.literal('allow'),
         teamId: z.uuid(),
         projectIds: z.array(z.uuid()).min(1).max(MAX_PROJECTS_PER_GRANT),
+        allowIssueUpdates: z.boolean().optional(),
     }),
 ]);
 
@@ -309,7 +311,7 @@ router.post('/consent/:uid', sessionAuth, writeApiRateLimiter, async (req: Reque
         if (parsed.data.decision === 'deny') {
             decision = { userId, decision: 'deny' };
         } else {
-            const { teamId } = parsed.data;
+            const { teamId, allowIssueUpdates } = parsed.data;
             const projectIds = [...new Set(parsed.data.projectIds)];
             const role = await memberRole(userId, teamId);
             if (!role) {
@@ -328,7 +330,12 @@ router.post('/consent/:uid', sessionAuth, writeApiRateLimiter, async (req: Reque
             }
             const params = interaction.params as Record<string, unknown>;
             const requested = String(params.scope ?? '').split(' ').filter((scope) => (MCP_SCOPES as readonly string[]).includes(scope));
-            decision = { userId, decision: 'allow', teamId, projectIds, scopes: requested.length > 0 ? requested : [...MCP_SCOPES] };
+            const scopes = requested.filter(scope => scope !== 'issues:write' || allowIssueUpdates === true);
+            if (!scopes.length) {
+                res.status(400).json({ error: 'no_scopes', message: 'Select a requested permission or deny this connection.' });
+                return;
+            }
+            decision = { userId, decision: 'allow', teamId, projectIds, scopes };
         }
         // The dashboard proxy issues host-only cookies. Bind the decision to the backing
         // session record here, while the browser is still on the dashboard origin.

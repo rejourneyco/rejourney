@@ -1,8 +1,8 @@
 This page describes what an AI client connected to the Rejourney MCP server can read, what it can never read, and how you cut it off.
 
-## Read-only
+## Connection permissions
 
-Every tool reads data. No tool creates, changes or deletes anything in Rejourney, and each tool is declared read-only to the client. A connected client cannot resolve an issue, delete a session, change a setting or invite a member.
+Issue status changes require a separate permission that starts unchecked. Each change checks the current grant, team membership, project and expected issue status in the same database transaction as the audit record.
 
 ## No AI on the server
 
@@ -12,7 +12,7 @@ Data returned by a tool goes to your AI client, and from there to the model prov
 
 ## What a connection can read
 
-A connection is the combination of one user, one team, the projects picked on the consent screen and a set of read scopes. It can read, for those projects only:
+A connection is the combination of one user, one team, the projects picked on the consent screen and the approved scopes. It can read, for those projects only:
 
 - sessions and their details;
 - session timelines: screens, taps with their labels, rage and dead taps, failed and slow requests, errors, custom events and log lines;
@@ -20,7 +20,7 @@ A connection is the combination of one user, one team, the projects picked on th
 - issue groups and project health figures;
 - the team's MCP usage.
 
-The scopes are `sessions:read`, `replay:read`, `issues:read` and `analytics:read`. The session tools need `sessions:read` and the issue and crash tools need `issues:read`. `list_projects` and `get_usage` work with any valid connection.
+The scopes are `sessions:read`, `replay:read`, `issues:read` and `analytics:read`, with optional `issues:write`. The session tools need `sessions:read` and the issue and crash tools need `issues:read`. `list_projects` and `get_usage` work with any valid connection.
 
 ## Access is checked on every call
 
@@ -46,7 +46,7 @@ Every client signs in with OAuth 2.1 and PKCE on the Rejourney website. You neve
 - **The MCP endpoint only accepts its own tokens.** It never reads cookies and refuses dashboard session tokens.
 - **Tokens are stored hashed** and are kept out of logs and URLs.
 
-If a token is stolen, it is limited to the projects you shared, to reading, to one hour of life and to the team's remaining credits. Revoking the connection on the MCP page stops it within a few seconds.
+If a token is stolen, it is limited to the projects you shared, to its approved scopes, to one hour of life and to the team's remaining credits. Revoking the connection on the MCP page stops it within a few seconds.
 
 Rejourney sends you an email when a new app is connected to your account.
 
@@ -114,7 +114,7 @@ The server reduces this risk in several ways:
 - Markdown link and image syntax and HTML tags in recorded text are made inert, so a hostile label cannot make a client load an outside URL.
 - No tool accepts a URL or makes an outbound request.
 - The server's instructions, and the description of every tool that returns recorded content, tell the client to treat that content as data.
-- Because access is read-only, a successful injection cannot change your Rejourney data.
+- Clients should require user intent before applying an issue status change.
 
 The remaining risk is in your AI client. If the same client also has tools that can write, send or deploy, review what it does after reading Rejourney data, and keep its confirmation prompts on.
 

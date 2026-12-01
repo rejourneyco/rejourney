@@ -210,6 +210,8 @@ async function main(): Promise<void> {
             'Empty database and empty migration journal: drizzle-kit push --force, then stamp current migration files.',
         );
         runDrizzlePushForce();
+        // Schema push creates tables, but cannot express scoped SQL functions.
+        await pool.query(readFileSync(join(migrationsFolder, '20261201160000_mcp_issue_updates', 'migration.sql'), 'utf8'));
 
         const postPushJournal = await migrationJournalRowCount(pool);
         if (postPushJournal !== null && postPushJournal > 0) {

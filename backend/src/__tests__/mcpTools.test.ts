@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { ESLint } from 'eslint';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { projects, sessions, teamMembers } from '../db/schema.js';
+import { projects, sessions, sessionMetrics, teamMembers } from '../db/schema.js';
 import type { McpContext } from '../mcp/context.js';
 import { MAX_DIGEST_SESSIONS } from '../mcp/data/types.js';
 import { TOOK_MS_META_KEY } from '../mcp/output/emit.js';
@@ -50,10 +50,12 @@ describe('registration', () => {
         expect(MCP_TOOL_NAMES).toEqual([
             'list_projects', 'get_usage', 'get_project_health', 'find_friction', 'search_sessions', 'sample_sessions', 'get_session',
             'get_session_digests', 'get_session_timeline', 'get_session_context', 'summarize_faults', 'list_issues', 'get_issue', 'get_issue_context', 'get_crash_context',
+            'get_stability_trends', 'compare_releases', 'get_performance_breakdown', 'get_replay_coverage', 'get_event_catalog', 'get_screen_transitions',
+            'run_funnel', 'get_replay_evidence', 'preview_issue_update', 'update_issue_status',
         ]);
         for (const tool of tools) {
             expect(tool.title, tool.name).toEqual(expect.any(String));
-            expect(tool.annotations, tool.name).toMatchObject({ readOnlyHint: true, openWorldHint: false });
+            expect(tool.annotations, tool.name).toMatchObject({ readOnlyHint: tool.name !== 'update_issue_status', openWorldHint: false });
             expect(tool.inputSchema, tool.name).toMatchObject({ type: 'object', additionalProperties: false });
             expect(tool.outputSchema, tool.name).toMatchObject({ type: 'object', additionalProperties: false });
             const output = tool.outputSchema as { properties: Record<string, { required?: string[] }>; required: string[] };
@@ -93,7 +95,8 @@ describe('registration', () => {
         const backendRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
         const toolsDir = join(backendRoot, 'src', 'mcp', 'tools');
         const files = readdirSync(toolsDir).filter((file) => file.endsWith('.ts'));
-        expect(files.length).toBeGreaterThanOrEqual(MCP_TOOLS.length);
+        const toolSources = files.map(file => readFileSync(join(toolsDir, file), 'utf8')).join('\n');
+        for (const { name } of MCP_TOOLS) expect(toolSources).toContain(`name: '${name}'`);
         for (const file of files) {
             const source = readFileSync(join(toolsDir, file), 'utf8');
             const imports = [...source.matchAll(/from\s+'([^']+)'/g)].map((match) => match[1]);
@@ -724,6 +727,55 @@ describe('summarize_faults', () => {
     });
 });
 
+describe('project investigation evidence', () => {
+    it('keeps sparse measurements and ambiguous event ordering separate from observed outcomes', async () => {
+        const start = new Date('2025-01-01T00:00:00Z');
+        const end = new Date(start.getTime() + 60_000);
+        const ids = ['invest_complete', 'invest_drop', 'invest_ambiguous', 'invest_legacy'];
+        const range = { projectId, from: start.toISOString(), to: end.toISOString() };
+        const event = (name: string, offset: number) => ({ type: 'custom', name, timestamp: start.getTime() + offset });
+        const eventLists = [[event('Win', 2000), event('Play', 1000)], [event('Play', 1000)],
+            [event('Play', 1000), event('Win', 1000)], []];
+        await h.pg.db.insert(sessions).values(ids.map((id, i) => ({
+            id, projectId, startedAt: start, endedAt: end, status: 'ready',
+            events: eventLists[i], appVersion: i < 2 ? '1' : '2', replayAvailable: i === 0,
+        })));
+        try {
+            await h.pg.db.insert(sessionMetrics).values([
+                { sessionId: ids[0], crashCount: 1, screensVisited: ['Menu', 'Play'], appStartupTimeMs: 3500 },
+                { sessionId: ids[1], crashCount: 0, screensVisited: ['Menu'], appStartupTimeMs: 1000 },
+            ]);
+            const reports = async (name: string, args = {}) => {
+                const result = await call(name, { ...range, ...args });
+                expect(result.isError, result.text).toBe(false);
+                return result.data;
+            };
+            const stability = await reports('get_stability_trends');
+            expect(stability).toMatchObject({ sessionsExamined: 4, capped: false, days: [
+                { measured: 2, crashed: 1, crashRate: 0.5, exampleSessionIds: [ids[0]] },
+            ] });
+            expect(await reports('compare_releases', { baseline: '1', candidate: '2' })).toMatchObject({
+                baseline: { measured: 2, crashRate: 0.5 }, candidate: { measured: 0, crashRate: null }, crashRateDelta: null,
+            });
+            const performance = await reports('get_performance_breakdown', { groupBy: 'version' });
+            expect(performance.groups[0]).toMatchObject({ name: '1', startupMeasured: 2, meanStartupMs: 2250, slowSessions: 1 });
+            expect((await reports('get_replay_coverage')).groups).toContainEqual(expect.objectContaining({ name: 'playable', count: 1 }));
+            const catalog = await reports('get_event_catalog');
+            expect(catalog.screens[0]).toMatchObject({ name: 'Menu', count: 2 });
+            expect(catalog.events[0]).toMatchObject({ name: 'Play', count: 3 });
+            expect(await reports('get_screen_transitions')).toMatchObject({ insufficientPaths: 3, transitions: [{ from: 'Menu', to: 'Play', count: 1 }] });
+            const args = { kind: 'custom', steps: ['Play', 'Win'] };
+            const funnel = await reports('run_funnel', args);
+            expect(funnel).toMatchObject({ insufficientEvidence: 2, steps: [
+                { reached: 2, droppedAfter: 1, exampleDropoffSessionIds: [ids[1]] }, { reached: 1, droppedAfter: 0 },
+            ] });
+            expect((await reports('run_funnel', args)).steps).toEqual(funnel.steps);
+        } finally {
+            await h.pg.db.delete(sessions).where(inArray(sessions.id, ids));
+        }
+    });
+});
+
 describe('result size', () => {
     it('no tool result is larger than a client can read, whatever the session or issue', async () => {
         const { MAX_RESULT_BYTES } = await import('../mcp/output/emit.js');
@@ -734,7 +786,7 @@ describe('result size', () => {
                 expect(Buffer.byteLength(out.text, 'utf8'), `${tool.name} ${JSON.stringify(args).slice(0, 80)}`).toBeLessThanOrEqual(MAX_RESULT_BYTES);
             }
         }
-    });
+    }, 30_000);
 
     it('get_session_context shrinks the timeline before it drops moments, and says what it left out', async () => {
         const { SESSION_CONTEXT_BYTE_TARGET } = await import('../mcp/tools/getSessionContext.js');
@@ -770,9 +822,39 @@ describe('reading event files for context', () => {
     });
 });
 
+describe('issue updates', () => {
+    it('applies once, detects stale previews, and keeps the audit and retries scoped to the same grant', async () => {
+        const issueId = A.special.rageThenCrash.issueId;
+        const preview = await call('preview_issue_update', { issueId, status: 'resolved' });
+        const expectedStatus = preview.data.previousStatus;
+        const request = { issueId, expectedStatus, status: 'resolved', requestId: '00000000-0000-4000-8000-00000000aaaa' };
+        const results = await Promise.all([call('update_issue_status', request), call('update_issue_status', request)]);
+        expect(results.map(r => r.data.replayed).sort()).toEqual([false, true]);
+        expect(results.every(r => r.data.meta.credits === 0)).toBe(true);
+        expect((await call('update_issue_status', { ...request, status: 'ongoing' })).error?.code).toBe('conflict');
+        expect((await call('update_issue_status', { ...request, requestId: '00000000-0000-4000-8000-00000000aaab' })).error?.code).toBe('conflict');
+        const audit = await h.pg.client.query('select resulting_status from mcp_issue_updates where request_id = $1', [request.requestId]);
+        expect(audit.rows).toEqual([{ resulting_status: 'resolved' }]);
+        h.addToken('rjm_read_only', { scopes: ['issues:read'] });
+        expect((await call('update_issue_status', request, 'rjm_read_only')).error?.code).toBe('insufficient_scope');
+        const restored = await call('update_issue_status', { issueId, expectedStatus: 'resolved', status: expectedStatus, requestId: '00000000-0000-4000-8000-00000000aaac' });
+        expect(restored.data.resultingStatus).toBe(expectedStatus);
+    });
+});
+
 describe('argument validation happens before any query', () => {
     const uuid = '00000000-0000-4000-8000-00000000dead';
     const cases: Array<[string, string, Record<string, unknown>]> = [
+        ['invalid trend project', 'get_stability_trends', { projectId: 'bad' }],
+        ['missing candidate', 'compare_releases', { projectId: uuid, baseline: '1' }],
+        ['invalid group', 'get_performance_breakdown', { projectId: uuid, groupBy: 'user' }],
+        ['missing replay coverage project', 'get_replay_coverage', {}],
+        ['missing catalog project', 'get_event_catalog', {}],
+        ['missing transition project', 'get_screen_transitions', {}],
+        ['empty steps', 'run_funnel', { projectId: uuid, kind: 'screen', steps: [] }],
+        ['wide evidence window', 'get_replay_evidence', { sessionId: 'one', fromSeconds: 0, toSeconds: 150 }],
+        ['invalid preview status', 'preview_issue_update', { issueId: uuid, status: 'closed' }],
+        ['missing idempotency key', 'update_issue_status', { issueId: uuid, status: 'resolved', expectedStatus: 'ongoing' }],
         ['unknown argument', 'list_projects', { projectId: uuid }],
         ['project id that is not a uuid', 'search_sessions', { projectId: 'project-a' }],
         ['SQL in a project id', 'get_project_health', { projectId: "x' OR 1=1 --" }],

@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto';
 
 export type McpToolErrorCode =
+    | 'conflict'
     | 'not_found'
     | 'invalid_argument'
     | 'insufficient_scope'
@@ -22,6 +23,7 @@ export type McpToolErrorCode =
     | 'internal';
 
 const PUBLIC_MESSAGES: Record<McpToolErrorCode, string> = {
+    conflict: 'The issue or request has changed. Preview the current status before applying a new update.',
     not_found: 'Not found.',
     invalid_argument: 'Invalid argument.',
     insufficient_scope: 'This connection was not granted the scope this tool needs.',

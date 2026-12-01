@@ -270,12 +270,11 @@ export function DataPrivacySection({ masking }: { masking: boolean | null }) {
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <SectionTitle>Data and privacy</SectionTitle>
                 <div className="flex flex-wrap gap-2">
-                    <span className={dashboardChipClass('info')}>Read-only</span>
                     <span className={dashboardChipClass(chip.tone)}>{chip.label}</span>
                 </div>
             </div>
             <p className="mt-3 max-w-[760px] text-sm leading-6 text-[#5f6368]">
-                Access is read-only. No tool can change or delete anything. {maskingText}
+                Issue updates require separate consent for each connection. {maskingText}
             </p>
             <div className="mt-3 grid gap-3 xl:grid-cols-2">
                 <div className="border border-[#dadce0] bg-white p-3">

@@ -39,3 +39,13 @@ export function hasSuccessfulRecording(
 ): boolean {
     return canOpenReplayFromSessionFields(session, readyScreenshotArtifacts);
 }
+
+export function replayUnavailableReason(row: ReplayVisibilitySession): string | null {
+    if (canOpenReplayFromSessionFields(row)) return null;
+    if (row.recordingDeleted) return 'deleted';
+    if (row.isReplayExpired) return 'expired';
+    if (row.replayQuotaBillingExhausted) return 'quota_exhausted';
+    if (row.smartCaptureStatus === 'discarded') return 'discarded_by_smart_capture';
+    if (row.replayRetentionState && row.replayRetentionState !== 'saved') return 'not_saved';
+    return 'not_recorded';
+}

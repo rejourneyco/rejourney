@@ -171,7 +171,7 @@ export function createOAuthProvider(options: OAuthProviderOptions): Provider {
     // request for everything the resource offers; consent decides what is granted.
     provider.use(async (ctx, next) => {
         if (ctx.method === 'GET' && ctx.path === AUTHORIZATION_ROUTE && !ctx.query.scope) {
-            ctx.query = { ...ctx.query, scope: resourceScope };
+            ctx.query = { ...ctx.query, scope: options.scopes.filter(scope => scope !== 'issues:write').join(' ') };
         }
         await next();
     });

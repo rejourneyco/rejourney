@@ -59,6 +59,7 @@ export interface McpToolDefinition<
     outputSchema: Output;
     /** OAuth scope the grant must hold, or null when any valid grant may call it. */
     requiredScope: string | null;
+    mutates?: boolean;
     /** Credits charged for a call with these (already validated) arguments. */
     credits: (args: z.infer<Input>) => number;
     /** Classification of every input argument. */

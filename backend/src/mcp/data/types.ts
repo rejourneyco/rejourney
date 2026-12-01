@@ -1,3 +1,4 @@
+import type { createInvestigationReader } from './investigation.js';
 /**
  * Shapes and limits of the scoped data layer. No database imports: tools may
  * import this file, never `scoped.ts`.
@@ -401,6 +402,9 @@ export interface FaultSummary {
 }
 
 export interface McpScopedData {
+    readIssueStatus(ctx: McpContext, issueId: string): Promise<string | null>;
+    updateIssueStatus(ctx: McpContext, input: { issueId: string; expectedStatus: string; status: string; requestId: string }): Promise<string>;
+    readInvestigation: ReturnType<typeof createInvestigationReader>;
     /**
      * Crash, ANR or error rows of one project and range, grouped by signature
      * and broken down by version, platform, OS, device, screen and day. Works
@@ -419,7 +423,7 @@ export interface McpScopedData {
      * `aroundMs` reads only the recorded events near that instant (five minutes
      * before to ten seconds after): enough for a lead-up, not a whole timeline.
      */
-    getSessionTimeline(ctx: McpContext, sessionId: string, read?: { aroundMs?: number }): Promise<SessionTimelineSource | null>;
+    getSessionTimeline(ctx: McpContext, sessionId: string, read?: { aroundMs?: number; seconds?: { from: number; to: number } }): Promise<SessionTimelineSource | null>;
     /**
      * Up to eight sessions with their timelines and fault rows; ids that cannot be read are absent.
      * `aroundMs` maps a session id to the instant its read is narrowed to, as above.

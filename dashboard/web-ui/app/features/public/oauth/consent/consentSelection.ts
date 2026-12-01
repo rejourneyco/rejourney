@@ -7,6 +7,7 @@ export type ProjectMode = "all" | "selected";
 export interface ConsentSelection {
     teamId: string | null;
     mode: ProjectMode;
+    allowIssueUpdates?: boolean;
     /** Only used when mode is "selected". */
     projectIds: string[];
 }
@@ -67,5 +68,5 @@ export function buildAllowBody(details: ConsentDetails, selection: ConsentSelect
     const projectIds = selection.mode === "all"
         ? team.projects.map((project) => project.id)
         : chosenProjectIds(team, selection);
-    return { decision: "allow", teamId: team.id, projectIds };
+    return { decision: "allow", teamId: team.id, projectIds, ...(selection.allowIssueUpdates && details.scopes.some(s => s.id === "issues:write") ? { allowIssueUpdates: true } : {}) };
 }

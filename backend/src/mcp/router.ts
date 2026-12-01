@@ -37,7 +37,7 @@ import { createMcpServerFactory } from './server.js';
 import { createUnmeteredUsageProvider } from './usage.js';
 import type { McpUsageProvider } from './usage.js';
 
-export const MCP_SCOPES = ['sessions:read', 'replay:read', 'issues:read', 'analytics:read'] as const;
+export const MCP_SCOPES = ['sessions:read', 'replay:read', 'issues:read', 'analytics:read', 'issues:write'] as const;
 
 /** §6.3: request bodies are capped at 256 KB. */
 const MCP_MAX_BODY_BYTES = 256 * 1024;

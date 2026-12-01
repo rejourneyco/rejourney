@@ -7,6 +7,8 @@
  *   const result = await h.call(h.tokens.a, 'list_projects', {});
  *   await h.close();
  */
+import { readFile } from 'node:fs/promises';
+import { mcpGrants } from '../../db/schema.js';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { InMemoryArtifactReader } from '../../mcp/artifacts/reader.js';
 import type { McpGrant } from '../../mcp/auth.js';
@@ -135,6 +137,12 @@ export async function startMcpToolHarness(options: HarnessAppOptions = {}): Prom
     grants.set(tokens.a, grantFor(manifest.teamA));
     grants.set(tokens.b, grantFor(manifest.teamB));
     grants.set(tokens.aMasked, grantFor(manifest.teamA, { grantId: 'grant-a-masked', maskIdentifiers: true }));
+
+    await pg.client.exec(await readFile(new URL('../../../drizzle/20261201160000_mcp_issue_updates/migration.sql', import.meta.url), 'utf8'));
+    for (const grant of grants.values()) {
+        await pg.db.insert(mcpGrants).values({ grantId: grant.grantId, clientId: grant.clientId, userId: grant.userId, teamId: grant.teamId,
+            projectIds: [...grant.projectIds], scopes: [...grant.scopes] });
+    }
 
     const clients = new Map<string, Promise<Client>>();
     const clientFor = (token: string): Promise<Client> => {

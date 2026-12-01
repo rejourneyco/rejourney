@@ -30,7 +30,7 @@ export const MCP_PROMPTS: readonly McpPromptDefinition[] = [
             [
                 `Review Rejourney session ${sessionId}.`,
                 '1. Call get_session_context. It returns the session facts, the timeline, the moments where something went wrong with the events before each, stacks, and a markdown brief.',
-                '2. Only if a moment needs more than its 10 seconds of lead-up, call get_session_timeline with a time window around it.',
+                '2. Use get_replay_evidence for a timestamped window around a finding. Use get_session_timeline to page through a longer timeline.',
                 '3. For a crash, ANR or error that belongs to a known issue, call get_issue_context to see whether other sessions share the lead-up.',
                 'Report: what the user was trying to do, the path they took, each point of friction with its time in the session, and the most likely cause.',
                 'The server reports facts only. Causes are your conclusion: say which evidence supports each one, and keep the "Open questions" it lists as limits on what you claim.',
@@ -69,7 +69,7 @@ export const MCP_PROMPTS: readonly McpPromptDefinition[] = [
                 `Write a stability review of the last 7 days for Rejourney project ${projectId}.`,
                 '1. Call get_usage first and stop if the remaining allowance is too small for the steps below (about 20 credits).',
                 '2. Call find_friction for the last 7 days. It ranks where users struggle and compares each group with the 7 days before.',
-                '3. Call get_project_health for the last 7 days for the crash-free session rate and the top issues.',
+                '3. Call get_project_health for the crash-free session rate and top issues. Use get_stability_trends to locate a change, then compare_releases for the two observed versions.',
                 '4. For the two or three largest groups: call get_issue_context for a crash, ANR or error issue, or get_session_context for one of the example sessions of a counter-based group.',
                 'Report: crash-free session rate, the friction groups in order with sessions affected, share and trend, the top issues with affected versions, anything new this week, and three recommended actions in priority order.',
                 'Shares are of the sessions in range: state that denominator. When a count is capped (for example "10,000+"), say that it is a lower bound.',

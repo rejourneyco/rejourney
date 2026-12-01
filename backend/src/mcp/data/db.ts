@@ -1,7 +1,7 @@
 /**
  * The database handle the MCP data layer accepts.
  *
- * Only `select` is exposed, so the layer cannot write whatever its code says.
+ * Only `select` is exposed. Issue status changes can call one authorized database function.
  * Both the production node-postgres client and the in-process PGlite client
  * used by tests satisfy it.
  */
