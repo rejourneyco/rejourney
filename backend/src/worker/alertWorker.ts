@@ -227,17 +227,7 @@ async function collectRisingIssueTrends(
             sql`${issues.issueType} in ('crash', 'anr', 'error')`,
             sql`${issues.status} not in ('resolved', 'ignored')`,
         ))
-        .groupBy(
-            issues.id,
-            issues.projectId,
-            issues.shortId,
-            issues.issueType,
-            issues.title,
-            issues.subtitle,
-            issues.culprit,
-            issues.affectedVersions,
-            issues.lastSeen,
-        );
+        .groupBy(issues.id);
 
     for (const row of rows) {
         const currentOccurrences = Number(row.currentOccurrences || 0);
