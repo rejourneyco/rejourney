@@ -3754,7 +3754,7 @@ async function completeJob(
     },
 ): Promise<void> {
     const sdk = params.sdkEventTimeline ?? null;
-    await pool.query(
+    const result = await pool.query(
         `
         UPDATE research_extraction_jobs
         SET
@@ -3772,9 +3772,9 @@ async function completeJob(
             sdk_event_artifact_count = COALESCE($12::integer, sdk_event_artifact_count),
             sdk_event_artifact_missing_count = COALESCE($13::integer, sdk_event_artifact_missing_count),
             processed_at = NOW(),
-            last_error = NULL,
+            last_error = NULL, processing_started_at = NULL,
             updated_at = NOW()
-        WHERE id = $1
+        WHERE id = $1 AND (schema_version <> 2 OR (status = 'processing' AND claimed_by = $14 AND attempts = $15))
         `,
         [
             job.id,
@@ -3790,8 +3790,12 @@ async function completeJob(
             sdk?.sdk_event_count ?? null,
             sdk?.sdk_event_artifact_count ?? null,
             sdk?.sdk_event_artifact_missing_count ?? null,
+            claimOwner(), job.attempts,
         ],
     );
+    if (job.schema_version === 2 && result.rowCount !== 1) {
+        throw new Error('Research extraction claim is no longer active');
+    }
 }
 
 async function stampSdkEventTimeline(jobId: string, summary: SdkEventTimelineSummary): Promise<void> {
@@ -3820,11 +3824,11 @@ async function failJob(job: ResearchJobRow, err: unknown): Promise<void> {
         SET
             status = 'failed',
             next_retry_at = NOW() + ($2 * INTERVAL '1 minute'),
-            last_error = $3,
+            last_error = $3, processing_started_at = NULL,
             updated_at = NOW()
-        WHERE id = $1
+        WHERE id = $1 AND (schema_version <> 2 OR (status = 'processing' AND claimed_by = $4 AND attempts = $5))
         `,
-        [job.id, retryMinutes, message.slice(0, 2000)],
+        [job.id, retryMinutes, message.slice(0, 2000), claimOwner(), job.attempts],
     );
 }
 
@@ -3839,6 +3843,8 @@ function buildReleaseUnstartedResearchJobsSql(): string {
             claimed_by = NULL
         WHERE id = ANY($1::uuid[])
           AND status = 'processing'
+          AND (schema_version <> 2 OR (claimed_by = $2 AND processing_started_at IS NULL
+              AND (id, attempts) IN (SELECT * FROM unnest($1::uuid[], $3::int[]))))
     `;
 }
 
@@ -3846,7 +3852,7 @@ async function releaseUnstartedResearchJobs(jobs: readonly ResearchJobRow[]): Pr
     if (jobs.length === 0) return 0;
     const result = await pool.query(
         buildReleaseUnstartedResearchJobsSql(),
-        [jobs.map((job) => job.id)],
+        [jobs.map((job) => job.id), claimOwner(), jobs.map((job) => job.attempts)],
     );
     return result.rowCount ?? 0;
 }
@@ -3865,17 +3871,17 @@ async function failV2Job(job: ResearchJobRow, err: unknown): Promise<void> {
         return;
     }
     const message = err instanceof Error ? err.message : String(err);
-    await pool.query(
+    const result = await pool.query(
         `
         UPDATE research_extraction_jobs
         SET status = 'rejected', next_retry_at = NULL,
             reject_reason = 'v2_retry_window_exhausted', last_error = $2,
-            processed_at = NOW(), updated_at = NOW()
-        WHERE id = $1 AND schema_version = 2
+            processed_at = NOW(), processing_started_at = NULL, updated_at = NOW()
+        WHERE id = $1 AND schema_version = 2 AND status = 'processing' AND claimed_by = $3 AND attempts = $4
         `,
-        [job.id, message.slice(0, 2000)],
+        [job.id, message.slice(0, 2000), claimOwner(), job.attempts],
     );
-    if (job.lake_type === 'interaction') {
+    if (result.rowCount === 1 && job.lake_type === 'interaction') {
         await expireResearchLakeV2VisualHold(job.session_id);
     }
 }
@@ -6377,18 +6383,35 @@ async function seedV2BackfillSessionState(limit: number): Promise<{ sessions: nu
     return { sessions: seeded, interaction };
 }
 
+const interruptedV2Attempt = 'Worker exited during research-lake V2 extraction';
+
+function buildRecoverStaleV2JobsSql(): string {
+    return `
+        WITH stale AS (
+            SELECT id, processing_started_at IS NOT NULL AS started,
+                   processing_started_at IS NOT NULL AND last_error = $3
+                     AND GREATEST(created_at, due_at) <= NOW() - ($2 * INTERVAL '1 hour') AS exhausted
+            FROM research_extraction_jobs
+            WHERE schema_version = 2 AND status = 'processing'
+              AND updated_at < NOW() - ($1 * INTERVAL '1 minute')
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE research_extraction_jobs j
+        SET status = CASE WHEN stale.exhausted THEN 'rejected' ELSE 'failed' END,
+            reject_reason = CASE WHEN stale.exhausted THEN 'v2_retry_window_exhausted' ELSE j.reject_reason END,
+            processed_at = CASE WHEN stale.exhausted THEN NOW() ELSE j.processed_at END,
+            next_retry_at = CASE WHEN stale.exhausted THEN NULL ELSE NOW() END,
+            last_error = CASE WHEN stale.started THEN $3 ELSE j.last_error END,
+            processing_started_at = NULL, claimed_by = NULL, updated_at = NOW()
+        FROM stale WHERE j.id = stale.id
+    `;
+}
+
 async function recoverStaleV2Jobs(): Promise<number> {
     const staleMinutes = Math.max(15, Math.ceil((config.RESEARCH_LAKE_V2_MAX_RUNTIME_MS + STALE_PROCESSING_BUFFER_MS) / 60_000));
-    const result = await pool.query(
-        `
-        UPDATE research_extraction_jobs
-        SET status = 'failed', next_retry_at = NOW(),
-            last_error = 'Recovered stale processing research-lake V2 job after worker deadline', updated_at = NOW()
-        WHERE schema_version = 2 AND status = 'processing'
-          AND updated_at < NOW() - ($1 * INTERVAL '1 minute')
-        `,
-        [staleMinutes],
-    );
+    const result = await pool.query(buildRecoverStaleV2JobsSql(), [
+        staleMinutes, Math.max(1, config.RESEARCH_LAKE_V2_RETRY_WINDOW_HOURS), interruptedV2Attempt,
+    ]);
     return result.rowCount ?? 0;
 }
 
@@ -6418,12 +6441,14 @@ function buildClaimV2JobsSql(): string {
             SELECT rej.id
             FROM ranked
             INNER JOIN research_extraction_jobs rej ON rej.id = ranked.id
+            WHERE rej.status IN ('pending', 'failed') AND rej.due_at <= NOW()
+              AND (rej.next_retry_at IS NULL OR rej.next_retry_at <= NOW())
             ORDER BY ranked.project_rank, ranked.oldest_purge_at, ranked.project_id, ranked.purge_at, ranked.created_at, ranked.id
             LIMIT $3
             FOR UPDATE OF rej SKIP LOCKED
         )
         UPDATE research_extraction_jobs rej
-        SET status = 'processing', attempts = attempts + 1, updated_at = NOW(), claimed_by = $4
+        SET status = 'processing', attempts = attempts + 1, updated_at = NOW(), claimed_by = $4, processing_started_at = NULL
         FROM candidates
         WHERE rej.id = candidates.id
         RETURNING rej.id, rej.session_id, rej.lake_type, rej.project_id, rej.team_id, rej.due_at,
@@ -6608,6 +6633,15 @@ export async function runResearchLakeV2ExtractionCycle(): Promise<ResearchLakeV2
                 },
                 async (job) => {
                     const lane = summary.byLake[job.lake_type as ResearchLakeV2Type];
+                    // A batch can outlive its worker. Only a job actually handed to
+                    // the extractor can exhaust the retry window after repeated exits.
+                    const started = await pool.query(
+                        `UPDATE research_extraction_jobs SET processing_started_at = NOW(), updated_at = NOW()
+                         WHERE id = $1 AND status = 'processing' AND claimed_by = $2 AND attempts = $3
+                           AND processing_started_at IS NULL`,
+                        [job.id, claimOwner(), job.attempts],
+                    );
+                    if (started.rowCount !== 1) return;
                     lane.attempted++;
                     try {
                         const status = await processV2Job(job);
@@ -6770,6 +6804,7 @@ export const __researchLakeTestInternals = {
     tagTimedRows,
     sdkPositionBuckets,
     buildClaimV2JobsSql,
+    buildRecoverStaleV2JobsSql,
     v2RetryWindowExhausted,
     shouldRefreshV2ReleaseAdoption,
     nextResearchSeedRetryAtMs,

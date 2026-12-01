@@ -954,6 +954,7 @@ export const researchExtractionJobs = pgTable(
         purgeAt: timestamp('purge_at'),
         // Hostname of the pod that claimed the row; diagnostic only, never a lock.
         claimedBy: varchar('claimed_by', { length: 64 }),
+        processingStartedAt: timestamp('processing_started_at'),
         createdAt: timestamp('created_at').defaultNow().notNull(),
         updatedAt: timestamp('updated_at').defaultNow().notNull(),
     },

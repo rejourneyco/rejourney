@@ -296,6 +296,14 @@ describe('research lake anonymized payload shape', () => {
         expect(sql).toContain('claimed_by = $4');
     });
 
+    it('requeues unstarted claims and only expires repeated interrupted attempts outside the retry window', () => {
+        const sql = __researchLakeTestInternals.buildRecoverStaleV2JobsSql();
+        expect(sql).toContain('processing_started_at IS NOT NULL AND last_error = $3');
+        expect(sql).toContain("GREATEST(created_at, due_at) <= NOW() - ($2 * INTERVAL '1 hour')");
+        expect(sql).toContain("CASE WHEN stale.exhausted THEN 'rejected' ELSE 'failed' END");
+        expect(sql).toContain('FOR UPDATE SKIP LOCKED');
+    });
+
     it('adds purge_at and claimed_by additively without an index', () => {
         const migrationSql = readFileSync(
             `${process.cwd()}/drizzle/20260917120000_research_lake_job_purge_at/migration.sql`,
