@@ -34,6 +34,7 @@ const drizzleKit = require('drizzle-kit/api-postgres') as typeof import('drizzle
 /** The tables the MCP tools read. Their foreign keys only point at each other. */
 export const MCP_TABLES = {
     users: schema.users,
+    userSessions: schema.userSessions,
     teams: schema.teams,
     teamMembers: schema.teamMembers,
     projects: schema.projects,

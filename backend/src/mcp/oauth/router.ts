@@ -10,7 +10,7 @@
  *    which stores it as a short-lived `McpConsentDecision` record)
  *   GET /oauth/interaction/:uid/finish   → checks the provider's interaction
  *    cookie (so only the browser that started the request can finish it) and
- *    the dashboard session (so only the user who decided can), then creates
+ *    the single-use dashboard handoff bound to the session, then creates
  *    the grant and sends the browser back to the AI client.
  * Tests may instead pass `resolveConsent`, which decides at once.
  */
@@ -49,10 +49,8 @@ export const CONSENT_DECISION_MODEL = 'McpConsentDecision';
 export interface DashboardConsentOptions {
     /** Absolute URL of the consent page; `?uid=` is appended. */
     consentPageUrl: string;
-    /** The signed-in dashboard user, from the session cookie; null when not signed in. */
-    resolveSessionUser: (req: Request) => Promise<{ id: string } | null>;
-    /** Reads and deletes the stored decision for the interaction (single use). */
-    takeDecision: (uid: string) => Promise<StoredConsentDecision | null>;
+    /** Redeem the dashboard handoff for this browser interaction and live dashboard session. */
+    takeDecision: (uid: string, clientId: string, receipt: string) => Promise<StoredConsentDecision | null>;
     /** Re-checks an "allow" right before the grant is created (membership, team switch, projects). */
     confirm?: (decision: StoredConsentDecision & { decision: 'allow' }) => Promise<boolean>;
     /** Called after a grant is saved: audit log, email. Must not throw. */
@@ -172,20 +170,30 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
             try {
                 res.setHeader('Cache-Control', 'no-store');
                 res.setHeader('Referrer-Policy', 'no-referrer');
-                const interaction = await provider.interactionDetails(req, res);
-                const backToConsent = () => {
-                    const target = new URL(dashboard.consentPageUrl);
-                    target.searchParams.set('uid', interaction.uid);
-                    res.redirect(303, target.toString());
-                };
-                const user = await dashboard.resolveSessionUser(req);
-                if (!user) {
-                    backToConsent();
+                const restart = () => res.status(410).type('text').send(
+                    'This sign-in request is no longer valid. Start a new connection from your AI app.',
+                );
+                const receipt = req.query.handoff;
+                if (typeof receipt !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(receipt)) {
+                    restart();
                     return;
                 }
-                const decision = await dashboard.takeDecision(interaction.uid);
-                if (!decision || decision.userId !== user.id) {
-                    backToConsent();
+                let interaction: Awaited<ReturnType<Provider['interactionDetails']>>;
+                try {
+                    interaction = await provider.interactionDetails(req, res);
+                } catch (error) {
+                    if ((error as { error?: string }).error !== 'invalid_request'
+                        && (error as { name?: string }).name !== 'SessionNotFound') throw error;
+                    restart();
+                    return;
+                }
+                if (interaction.uid !== req.params.uid) {
+                    restart();
+                    return;
+                }
+                const decision = await dashboard.takeDecision(interaction.uid, String(interaction.params.client_id), receipt);
+                if (!decision) {
+                    restart();
                     return;
                 }
                 if (decision.decision === 'deny') {
@@ -193,16 +201,16 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
                     return;
                 }
                 if (!decision.teamId || !decision.projectIds?.length || !decision.scopes?.length) {
-                    backToConsent();
+                    restart();
                     return;
                 }
                 const allow = { ...decision, decision: 'allow' as const };
                 if (dashboard.confirm && !(await dashboard.confirm(allow))) {
-                    backToConsent();
+                    restart();
                     return;
                 }
                 const record = await grantAndFinish(req, res, interaction, {
-                    userId: user.id,
+                    userId: decision.userId,
                     teamId: decision.teamId,
                     projectIds: decision.projectIds,
                     scopes: decision.scopes,

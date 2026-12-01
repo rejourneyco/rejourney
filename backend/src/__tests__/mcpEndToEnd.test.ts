@@ -28,6 +28,7 @@ import { PostgresGrantRecordStore, PostgresOAuthStore, createPostgresTokenStore 
 import { createOAuthProvider } from '../mcp/oauth/provider.js';
 import { CONSENT_DECISION_MODEL, createOAuthMetadataHandler, createOAuthRouter, oauthMetadataPath } from '../mcp/oauth/router.js';
 import type { StoredConsentDecision } from '../mcp/oauth/router.js';
+import { hashOAuthCredential } from '../mcp/oauth/adapter.js';
 import { MCP_SCOPES } from '../mcp/router.js';
 import { CookieJar, browse, listenEphemeral } from './helpers/httpTestServer.js';
 import type { TestServer } from './helpers/httpTestServer.js';
@@ -96,12 +97,9 @@ beforeAll(async () => {
         grants,
         dashboardConsent: {
             consentPageUrl: `${DASHBOARD}/oauth/consent`,
-            resolveSessionUser: async () => sessionUser,
-            takeDecision: async (uid) => {
-                const payload = await store.find(CONSENT_DECISION_MODEL, uid);
-                if (!payload) return null;
-                await store.destroy(CONSENT_DECISION_MODEL, uid);
-                return payload as unknown as StoredConsentDecision;
+            takeDecision: async (uid, clientId, receipt) => {
+                const payload = await store.redeemConsent(uid, clientId, receipt);
+                return payload && payload.userId === sessionUser?.id ? payload as unknown as StoredConsentDecision : null;
             },
             onGrantCreated: (record) => grantsCreated.push(record.grantId),
         },
@@ -162,12 +160,15 @@ async function startSignIn() {
 }
 
 /** What the consent page's POST stores. */
+const receipts = new Map<string, string>();
 async function decide(uid: string, decision: StoredConsentDecision) {
-    await store.upsert(CONSENT_DECISION_MODEL, uid, decision as unknown as Record<string, unknown>, { expiresInSeconds: 600 });
+    const receipt = randomBytes(32).toString('base64url');
+    receipts.set(uid, receipt);
+    await store.upsert(CONSENT_DECISION_MODEL, uid, { ...decision, clientId: CLAUDE_CODE_CLIENT_ID, receiptHash: hashOAuthCredential(receipt) }, { expiresInSeconds: 120, insertOnly: true });
 }
 
 async function finish(uid: string, jar: CookieJar) {
-    return browse(jar, `${issuer}/interaction/${uid}/finish`);
+    return browse(jar, `${issuer}/interaction/${uid}/finish?handoff=${receipts.get(uid) ?? ''}`);
 }
 
 async function signIn() {
@@ -211,31 +212,30 @@ describe('sign-in through the dashboard consent page', () => {
         const dump = JSON.stringify(rows);
         expect(dump).not.toContain(tokens.access_token);
         expect(dump).not.toContain(tokens.refresh_token);
-        // No consent decision is left behind: it is single use.
-        expect(rows.some((row) => row.model === CONSENT_DECISION_MODEL)).toBe(false);
+        for (const receipt of receipts.values()) expect(dump).not.toContain(receipt);
 
         const [grant] = await pg.db.select().from(mcpGrants).where(eq(mcpGrants.userId, userA.id)).limit(1);
         expect(grant).toMatchObject({ clientId: CLAUDE_CODE_CLIENT_ID, clientName: 'Claude Code', teamId: teamA.id, projectIds: [teamA.projectId], revokedAt: null });
         expect(grantsCreated).toContain(grant.grantId);
     });
 
-    it('sends the browser back to the consent page when no decision was made, the session is gone, or another user decided', async () => {
+    it('asks the user to restart when no decision was made, the session is gone, or another user decided', async () => {
         const flow = await startSignIn();
         let result = await finish(flow.uid, flow.jar);
-        expect(result.external?.pathname).toBe('/oauth/consent');
+        expect(result.response.status).toBe(410);
 
         await decide(flow.uid, { userId: userA.id, decision: 'allow', teamId: teamA.id, projectIds: [teamA.projectId], scopes: [...MCP_SCOPES] });
         sessionUser = null;
         result = await finish(flow.uid, flow.jar);
-        expect(result.external?.pathname).toBe('/oauth/consent');
+        expect(result.response.status).toBe(410);
 
         sessionUser = { id: userB.id };
         result = await finish(flow.uid, flow.jar);
-        expect(result.external?.pathname).toBe('/oauth/consent');
+        expect(result.response.status).toBe(410);
         // The decision was spent by that attempt: user A must decide again.
         sessionUser = { id: userA.id };
         result = await finish(flow.uid, flow.jar);
-        expect(result.external?.pathname).toBe('/oauth/consent');
+        expect(result.response.status).toBe(410);
     });
 
     it('refuses to finish from a browser that did not start the request', async () => {

@@ -15,16 +15,19 @@
  * dashboard shows as "not enabled".
  */
 
-import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
+import { randomBytes } from 'node:crypto';
+import { and, desc, eq, gt, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import { db } from '../db/client.js';
-import { mcpCallLog, mcpGrants, mcpUsagePeriods, projects, teamMembers, teams, users } from '../db/schema.js';
+import { mcpCallLog, mcpGrants, mcpUsagePeriods, projects, teamMembers, teams, users, userSessions } from '../db/schema.js';
 import { logger } from '../logger.js';
 import { mcpClientRegistrationRateLimiter, requireTeamAccess, sessionAuth, writeApiRateLimiter } from '../middleware/index.js';
 import { resolveAllowance } from '../mcp/allowance.js';
 import type { McpTeamBilling } from '../mcp/allowance.js';
+import { hashOAuthCredential } from '../mcp/oauth/adapter.js';
+import { OAuthRecordConflictError } from '../mcp/oauth/store.js';
 import { CONSENT_DECISION_MODEL, createOAuthMetadataHandler, createOAuthRouter, oauthMetadataPath } from '../mcp/oauth/router.js';
 import type { StoredConsentDecision } from '../mcp/oauth/router.js';
 import type { McpGrantRecord } from '../mcp/oauth/grants.js';
@@ -34,7 +37,7 @@ import { sendMcpConnectionEmail } from '../services/mcpEmails.js';
 import { syncTeamMcpLimits } from '../services/mcpEntitlement.js';
 import { CLAUDE_CODE_CLIENT_ID, getMcpOAuth } from '../services/mcpOAuth.js';
 
-const CONSENT_DECISION_TTL_SECONDS = 10 * 60;
+const CONSENT_DECISION_TTL_SECONDS = 120;
 const MAX_PROJECTS_PER_GRANT = 500;
 const ADMIN_ROLES = new Set(['owner', 'admin']);
 const UUID = z.uuid();
@@ -47,32 +50,6 @@ const SCOPE_TEXT: Record<string, { label: string; description: string }> = {
 };
 
 // --- Helpers -----------------------------------------------------------------
-
-/** The signed-in dashboard user, or null. Runs the normal session check without answering the request. */
-export function resolveSessionUser(req: Request): Promise<{ id: string; email: string } | null> {
-    return new Promise((resolve) => {
-        let settled = false;
-        const done = (value: { id: string; email: string } | null) => {
-            if (!settled) {
-                settled = true;
-                resolve(value);
-            }
-        };
-        const silent = {
-            status() {
-                return this;
-            },
-            json() {
-                done(null);
-                return this;
-            },
-            setHeader() {
-                return this;
-            },
-        } as unknown as Response;
-        void sessionAuth(req, silent, () => done(req.user ? { id: req.user.id, email: req.user.email } : null)).catch(() => done(null));
-    });
-}
 
 function requireMcp(_req: Request, res: Response, next: NextFunction): void {
     if (!getMcpOAuth()) {
@@ -153,14 +130,13 @@ async function loadTeamWithLimits(teamId: string): Promise<TeamRow | null> {
 
 // --- Consent -------------------------------------------------------------------
 
-async function takeDecision(uid: string): Promise<StoredConsentDecision | null> {
-    const oauth = getMcpOAuth();
-    if (!oauth) return null;
-    const payload = await oauth.store.find(CONSENT_DECISION_MODEL, uid);
-    if (!payload) return null;
-    await oauth.store.destroy(CONSENT_DECISION_MODEL, uid);
-    const decision = payload as unknown as StoredConsentDecision;
-    return typeof decision.userId === 'string' && (decision.decision === 'allow' || decision.decision === 'deny') ? decision : null;
+async function takeDecision(uid: string, clientId: string, receipt: string): Promise<StoredConsentDecision | null> {
+    const payload = await getMcpOAuth()?.store.redeemConsent(uid, clientId, receipt);
+    if (!payload || typeof payload.sessionId !== 'string' || typeof payload.userId !== 'string') return null;
+    const [session] = await db.select({ id: userSessions.id }).from(userSessions).where(and(
+        eq(userSessions.id, payload.sessionId), eq(userSessions.userId, payload.userId), gt(userSessions.expiresAt, new Date()),
+    )).limit(1);
+    return session ? payload as unknown as StoredConsentDecision : null;
 }
 
 async function confirmDecision(decision: StoredConsentDecision): Promise<boolean> {
@@ -216,7 +192,6 @@ export function mountMcpOAuth(app: Express): void {
         grants: oauth.grants,
         dashboardConsent: {
             consentPageUrl: `${oauth.config.dashboardBaseUrl}/oauth/consent`,
-            resolveSessionUser,
             takeDecision,
             confirm: confirmDecision,
             onGrantCreated,
@@ -355,9 +330,28 @@ router.post('/consent/:uid', sessionAuth, writeApiRateLimiter, async (req: Reque
             const requested = String(params.scope ?? '').split(' ').filter((scope) => (MCP_SCOPES as readonly string[]).includes(scope));
             decision = { userId, decision: 'allow', teamId, projectIds, scopes: requested.length > 0 ? requested : [...MCP_SCOPES] };
         }
-        await oauth.store.upsert(CONSENT_DECISION_MODEL, uid, decision as unknown as Record<string, unknown>, { expiresInSeconds: CONSENT_DECISION_TTL_SECONDS });
-        res.json({ redirectTo: `${oauth.config.issuer}/interaction/${encodeURIComponent(uid)}/finish` });
+        // The dashboard proxy issues host-only cookies. Bind the decision to the backing
+        // session record here, while the browser is still on the dashboard origin.
+        const sessionToken = req.cookies?.session ?? req.headers.authorization?.replace(/^Bearer /, '');
+        const [session] = sessionToken ? await db.select({ id: userSessions.id }).from(userSessions).where(and(
+            eq(userSessions.token, sessionToken), eq(userSessions.userId, userId), gt(userSessions.expiresAt, new Date()),
+        )).limit(1) : [];
+        if (!session) {
+            res.status(401).json({ error: 'session_expired', message: 'Sign in again to connect your AI app.' });
+            return;
+        }
+        const receipt = randomBytes(32).toString('base64url');
+        await oauth.store.upsert(CONSENT_DECISION_MODEL, uid, {
+            ...decision, sessionId: session.id, clientId: String(interaction.params.client_id), receiptHash: hashOAuthCredential(receipt),
+        }, { expiresInSeconds: CONSENT_DECISION_TTL_SECONDS, insertOnly: true });
+        const finish = new URL(`${oauth.config.issuer}/interaction/${encodeURIComponent(uid)}/finish`);
+        finish.searchParams.set('handoff', receipt);
+        res.json({ redirectTo: finish.href });
     } catch (err) {
+        if (err instanceof OAuthRecordConflictError) {
+            res.status(409).json({ error: 'decision_submitted', message: 'This choice was already submitted. Start a new connection from your AI app.' });
+            return;
+        }
         logger.error({ err }, 'MCP consent decision failed');
         res.status(500).json({ error: 'internal', message: 'Your choice could not be saved. Try again.' });
     }

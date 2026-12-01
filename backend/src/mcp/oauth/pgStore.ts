@@ -17,7 +17,7 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { mcpGrants, mcpOAuthRecords } from '../../db/schema.js';
 import type { McpGrant, McpTokenStore } from '../auth.js';
 import type { McpWriteDb } from '../data/db.js';
-import { oauthStorageKey } from './adapter.js';
+import { hashOAuthCredential, oauthStorageKey } from './adapter.js';
 import type { McpGrantRecord, McpGrantRecordStore } from './grants.js';
 import { OAuthRecordConflictError } from './store.js';
 import type { OAuthPayload, OAuthStore, OAuthUpsertOptions } from './store.js';
@@ -94,6 +94,21 @@ export class PostgresOAuthStore implements OAuthStore {
 
     findByUserCode(model: string, userCode: string): Promise<OAuthPayload | undefined> {
         return this.findWhere(model, eq(mcpOAuthRecords.userCode, userCode));
+    }
+
+    /** Keep the consumed marker until expiry so duplicate submissions cannot revive a decision. */
+    async redeemConsent(uid: string, clientId: string, receipt: string): Promise<OAuthPayload | undefined> {
+        const [row] = await this.db.update(mcpOAuthRecords)
+            .set({ consumedAt: sql`now()` as unknown as Date })
+            .where(and(
+                eq(mcpOAuthRecords.model, 'McpConsentDecision'),
+                eq(mcpOAuthRecords.key, uid),
+                sql`${mcpOAuthRecords.payload}->>'clientId' = ${clientId}`,
+                sql`${mcpOAuthRecords.payload}->>'receiptHash' = ${hashOAuthCredential(receipt)}`,
+                isNull(mcpOAuthRecords.consumedAt),
+                notExpired,
+            )).returning({ payload: mcpOAuthRecords.payload });
+        return row?.payload;
     }
 
     async consume(model: string, key: string): Promise<void> {

@@ -57,7 +57,7 @@ vi.mock('../services/mcpOAuth.js', () => ({
     getMcpOAuth: () => holder.oauth,
 }));
 
-import { mcpCallLog, mcpGrants, mcpOAuthRecords, projects, teamMembers, teams, users } from '../db/schema.js';
+import { mcpCallLog, mcpGrants, mcpOAuthRecords, projects, teamMembers, teams, users, userSessions } from '../db/schema.js';
 import { PostgresGrantRecordStore, PostgresOAuthStore } from '../mcp/oauth/pgStore.js';
 import { createOAuthProvider } from '../mcp/oauth/provider.js';
 import { MCP_SCOPES } from '../mcp/router.js';
@@ -111,11 +111,14 @@ beforeAll(async () => {
         grants,
     };
 
+    await pg.db.insert(userSessions).values({ userId: userA.id, token: 'browser-fixture-token', expiresAt: new Date(Date.now() + 3600000) });
+
     // A plain member of team A, besides its owner.
     await pg.db.insert(users).values({ id: MEMBER_ID, email: 'member@team-a.example.test', displayName: 'Mina' });
     await pg.db.insert(teamMembers).values({ teamId: teamA.id, userId: MEMBER_ID, role: 'member' });
 
     const app = express();
+    app.use((await import('cookie-parser')).default());
     app.use(express.json());
     app.use(express.urlencoded({ extended: true }));
     mountMcpOAuth(app as never);
@@ -136,7 +139,7 @@ beforeEach(async () => {
 
 function api(path: string, user: string | null, init: RequestInit = {}) {
     const headers = new Headers(init.headers);
-    if (user) headers.set('cookie', `test_user=${user}`);
+    if (user) headers.set('cookie', `test_user=${user}; session=browser-fixture-token`);
     if (init.body) headers.set('Content-Type', 'application/json');
     return fetch(`${server.baseUrl}/api/mcp${path}`, { ...init, headers });
 }
@@ -190,10 +193,10 @@ describe('consent endpoints', () => {
         const ok = await post(userA.id, { decision: 'allow', teamId: teamA.id, projectIds: [teamA.projectId] });
         expect(ok.status).toBe(200);
         const { redirectTo } = await ok.json() as any;
-        expect(redirectTo).toBe(`${issuer}/interaction/${uid}/finish`);
+        expect(new URL(redirectTo).pathname).toBe(`/oauth/interaction/${uid}/finish`);
+        expect((await post(userA.id, { decision: 'allow', teamId: teamA.id, projectIds: [teamA.projectId] })).status).toBe(409);
 
-        // The finish step needs both the request's browser and the user's session.
-        jar.set('test_user', userA.id);
+        // The dashboard session cookie is host-only and absent at the issuer.
         const done = await browse(jar, redirectTo);
         expect(done.external?.origin + (done.external?.pathname ?? '')).toBe(REDIRECT);
         const code = done.external!.searchParams.get('code')!;
@@ -211,10 +214,34 @@ describe('consent endpoints', () => {
         expect(holder.audits.map((entry) => entry.action)).toContain('mcp_connection_created');
     });
 
+    it('requires the deciding dashboard session to still be live at finish', async () => {
+        const { uid, jar } = await startSignIn();
+        const decision = await api(`/consent/${uid}`, userA.id, { method: 'POST', body: JSON.stringify({ decision: 'deny' }) });
+        const { redirectTo } = await decision.json() as { redirectTo: string };
+        await pg.db.update(userSessions).set({ expiresAt: new Date(0) }).where(eq(userSessions.userId, userA.id));
+        try {
+            expect((await browse(jar, redirectTo)).response.status).toBe(410);
+        } finally {
+            await pg.db.update(userSessions).set({ expiresAt: new Date(Date.now() + 3600000) }).where(eq(userSessions.userId, userA.id));
+        }
+    });
+
+    it('redeems a matching receipt once across independent store instances', async () => {
+        const { uid } = await startSignIn();
+        const decision = await api(`/consent/${uid}`, userA.id, { method: 'POST', body: JSON.stringify({ decision: 'deny' }) });
+        const { redirectTo } = await decision.json() as { redirectTo: string };
+        const proof = new URL(redirectTo).searchParams.get('handoff')!;
+        const first = new PostgresOAuthStore(pg.db);
+        const second = new PostgresOAuthStore(pg.db);
+        expect(await first.redeemConsent(uid, 'different-client', proof)).toBeUndefined();
+        expect(await first.redeemConsent(uid, CLAUDE_CODE_CLIENT_ID, 'different-receipt')).toBeUndefined();
+        const results = await Promise.all([first, second].map(store => store.redeemConsent(uid, CLAUDE_CODE_CLIENT_ID, proof)));
+        expect(results.filter(Boolean)).toHaveLength(1);
+    });
+
     it('a deny reaches Claude Code as access_denied', async () => {
         const { uid, jar } = await startSignIn();
         const denied = await api(`/consent/${uid}`, userA.id, { method: 'POST', body: JSON.stringify({ decision: 'deny' }) });
-        jar.set('test_user', userA.id);
         const done = await browse(jar, (await denied.json() as any).redirectTo);
         expect(done.external?.searchParams.get('error')).toBe('access_denied');
     });
