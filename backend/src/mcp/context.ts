@@ -4,7 +4,7 @@
  * A token says what a user approved in the past. Before every tool call the
  * server checks what is still true now: the user is still a member of the
  * team, and each granted project still exists, still belongs to that team and
- * is not deleted. That is one query, cached in memory for a few seconds.
+ * is not deleted. Each tool call checks these fields in one indexed query.
  */
 
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
@@ -58,7 +58,7 @@ export interface DbAccessCheckerOptions {
     maxEntries?: number;
 }
 
-export const DEFAULT_ACCESS_CACHE_TTL_MS = 3000;
+export const DEFAULT_ACCESS_CACHE_TTL_MS = 0;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isUuid(value: unknown): value is string {

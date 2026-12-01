@@ -289,7 +289,9 @@ describe('access check', () => {
         await checker.check(grant);
         expect(h.dbRoundTrips()).toBe(1);
 
-        // Removed, but inside the cache window: still the old answer. After it: gone.
+        const currentAccess = createDbAccessChecker(h.pg.db);
+        expect((await currentAccess.check(grant)).isMember).toBe(true);
+        // An explicitly cached checker keeps its previous answer until its TTL expires.
         await h.pg.db.delete(teamMembers).where(and(eq(teamMembers.teamId, teamA.id), eq(teamMembers.userId, grant.userId)));
         try {
             h.resetDbRoundTrips();
@@ -299,8 +301,8 @@ describe('access check', () => {
             now += 2;
             expect(await checker.check(grant)).toEqual({ isMember: false, activeProjectIds: [] });
             expect(h.dbRoundTrips()).toBe(1);
-            // With the cache off (as the tool tests run), the very next call sees it.
-            expect((await createDbAccessChecker(h.pg.db, { ttlMs: 0 }).check(grant)).isMember).toBe(false);
+            // The default checker must discard the previous authorization immediately.
+            expect((await currentAccess.check(grant)).isMember).toBe(false);
         } finally {
             await h.pg.db.insert(teamMembers).values({ teamId: teamA.id, userId: grant.userId, role: 'owner' });
         }

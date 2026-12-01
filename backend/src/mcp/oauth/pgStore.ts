@@ -221,7 +221,7 @@ export class PostgresGrantRecordStore implements McpGrantRecordStore {
 }
 
 export interface PostgresTokenStoreOptions {
-    /** How long a lookup may be reused. Revocation takes effect within this. Default 5 s. */
+    /** Optional lookup reuse for test or embedded callers. The server checks the live grant on every request. */
     cacheMs?: number;
     maxEntries?: number;
     now?: () => number;
@@ -232,7 +232,7 @@ export interface PostgresTokenStoreOptions {
  * access-token record and its live grant in one query.
  */
 export function createPostgresTokenStore(db: McpWriteDb, options: PostgresTokenStoreOptions = {}): McpTokenStore {
-    const cacheMs = options.cacheMs ?? 5_000;
+    const cacheMs = options.cacheMs ?? 0;
     const maxEntries = options.maxEntries ?? 10_000;
     const now = options.now ?? Date.now;
     const cache = new Map<string, { at: number; grant: McpGrant | null }>();

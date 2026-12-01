@@ -29,7 +29,7 @@ A token records what you approved when you connected. Before each tool call the 
 - that you are still a member of the team;
 - that each shared project still exists, still belongs to that team and has not been deleted.
 
-If you have left the team, calls fail with the error code `access_revoked`. A deleted project drops out of the connection and the other projects keep working. The check is repeated within a few seconds, so removing a member cuts off their connections almost immediately.
+If you have left the team, calls fail with the error code `access_revoked`. A deleted project drops out of the connection and the other projects keep working. Each tool call checks current membership, live projects and team masking settings before reading or reusing results.
 
 Every query the server runs is filtered to the projects of the connection. Anything outside it, including another team's data, returns the same `Not found.` answer as something that does not exist, so a client cannot learn whether an id belongs to someone else.
 
@@ -46,7 +46,7 @@ Every client signs in with OAuth 2.1 and PKCE on the Rejourney website. You neve
 - **The MCP endpoint only accepts its own tokens.** It never reads cookies and refuses dashboard session tokens.
 - **Tokens are stored hashed** and are kept out of logs and URLs.
 
-If a token is stolen, it is limited to the projects you shared, to its approved scopes, to one hour of life and to the team's remaining credits. Revoking the connection on the MCP page stops it within a few seconds.
+If a token is stolen, it is limited to the projects you shared, to its approved scopes, to one hour of life and to the team's remaining credits. After you revoke a connection on the MCP page, its next authenticated request is refused.
 
 Rejourney sends you an email when a new app is connected to your account.
 
