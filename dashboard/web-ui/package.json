@@ -20,9 +20,9 @@
   },
   "dependencies": {
     "@headlessui/react": "^2.2.9",
-    "@react-router/express": "^7.18.2",
-    "@react-router/node": "^7.18.2",
-    "@react-router/serve": "^7.18.2",
+    "@react-router/express": "^7.18.7",
+    "@react-router/node": "^7.18.7",
+    "@react-router/serve": "^7.18.7",
     "@rejourneyco/browser": "file:../../packages/browser",
     "@rrweb/replay": "^2.0.0-alpha.20",
     "@stripe/react-stripe-js": "^5.4.1",
@@ -43,7 +43,7 @@
     "react-is": "^18.2.0",
     "react-map-gl": "^7.1.7",
     "react-markdown": "^10.1.0",
-    "react-router": "^7.18.2",
+    "react-router": "^7.18.7",
     "react-window": "^2.2.3",
     "react-window-infinite-loader": "^2.0.0",
     "reactflow": "^11.11.4",
@@ -51,7 +51,7 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
-    "@react-router/dev": "^7.18.2",
+    "@react-router/dev": "^7.18.7",
     "@types/mapbox-gl": "^3.4.1",
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.7",
