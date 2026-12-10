@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      retry_publish:
+        type: boolean
+        default: false
+        description: Retry publishing the current main-branch browser SDK version
 
 permissions:
   contents: read
@@ -58,6 +63,8 @@ jobs:
 
       - name: Check if web package version changed
         id: version_check
+        env:
+          RETRY_PUBLISH: ${{ inputs.retry_publish }}
         run: |
           VERSION="$(jq -r .version packages/browser/package.json)"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -66,6 +73,11 @@ jobs:
           if [ "$VERSION" = "0.0.0" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "Web SDK is at bootstrap version 0.0.0; skipping publish/tag/release."
+            exit 0
+          fi
+
+          if [ "$RETRY_PUBLISH" = "true" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -94,7 +106,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Install dependencies
         run: npm ci --ignore-scripts
@@ -106,9 +117,8 @@ jobs:
       - name: Check version and publish web SDK
         working-directory: ./packages/browser
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_PUBLISH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          echo "::add-mask::$NODE_AUTH_TOKEN"
           PACKAGE_NAME=$(jq -r .name package.json)
           CURRENT_VERSION=$(jq -r .version package.json)
           echo "Package: $PACKAGE_NAME"
@@ -119,14 +129,15 @@ jobs:
             exit 1
           fi
 
-          PUBLISHED_VERSION=$(npm view $PACKAGE_NAME version 2>/dev/null || echo "0.0.0")
-          echo "Published Version: $PUBLISHED_VERSION"
-
-          if [ "$CURRENT_VERSION" != "$PUBLISHED_VERSION" ]; then
-             echo "Publishing version $CURRENT_VERSION to NPM..."
-             npm publish --access public
+          if npm view "$PACKAGE_NAME@$CURRENT_VERSION" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "Version $CURRENT_VERSION is already published. Skipping."
           else
-             echo "Version $CURRENT_VERSION is already published. Skipping."
+            echo "Publishing version $CURRENT_VERSION to npm..."
+            if ! npm publish --access public --registry=https://registry.npmjs.org; then
+              if [ -z "$NPM_PUBLISH_TOKEN" ]; then exit 1; fi
+              printf '%s\n' '//registry.npmjs.org/:_authToken=${NPM_PUBLISH_TOKEN}' > "$RUNNER_TEMP/npm-publish.npmrc"
+              npm publish --access public --registry=https://registry.npmjs.org --userconfig "$RUNNER_TEMP/npm-publish.npmrc"
+            fi
           fi
 
   release-browser-tag:
@@ -151,15 +162,17 @@ jobs:
             exit 1
           fi
 
-          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q "$TAG"; then
-            echo "Tag $TAG already exists — bump packages/browser/package.json version to create a new release."
-            exit 1
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            exit 0
           fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag "$TAG"
-          git push origin "$TAG"
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag "$TAG"
+            git push origin "$TAG"
+          fi
 
           NOTES_FILE=".github/releases/browser-${VERSION}.md"
           NOTES_ARGS=(--notes "Published to npm as \`@rejourneyco/browser@${VERSION}\`." --generate-notes)
