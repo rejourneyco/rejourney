@@ -1676,9 +1676,9 @@ function attentionFromPriorOrEmpty(prior: WebAttentionPrior, normalizedScreenNam
     };
 }
 
-function mobileAttentionFromPriorOrEmpty(prior: WebAttentionPrior, normalizedScreenName: string, emptyReason: string) {
+async function mobileAttentionFromPriorOrEmpty(prior: WebAttentionPrior, normalizedScreenName: string, emptyReason: string) {
     const dimensions = dimensionsFromAttentionPrior(prior);
-    const result = buildMobileAttentionHeatmap([], dimensions, hasTouchPriorSignal(prior) ? prior : null, normalizedScreenName);
+    const result = await buildMobileAttentionHeatmap([], dimensions, hasTouchPriorSignal(prior) ? prior : null, normalizedScreenName);
     return {
         ...result,
         reason: result.hotspots.length > 0 ? null : emptyReason,
@@ -2033,7 +2033,7 @@ async function loadMobileAttentionHeatmap(projectId: string, screenName: string,
     }
 
     return {
-        ...buildMobileAttentionHeatmap(sessionInputs, fallbackDimensions, attentionPrior, normalizedScreenName),
+        ...await buildMobileAttentionHeatmap(sessionInputs, fallbackDimensions, attentionPrior, normalizedScreenName),
         reason: null,
     };
 }

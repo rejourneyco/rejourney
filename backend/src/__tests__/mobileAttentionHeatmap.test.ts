@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { buildMobileAttentionHeatmap, type MobileHierarchySnapshot } from '../utils/mobileAttentionHeatmap.js';
 
@@ -52,8 +52,42 @@ const containerNode = (
 });
 
 describe('mobileAttentionHeatmap', () => {
-    it('turns a pause on visible hierarchy content into attention hotspots without taps', () => {
-        const result = buildMobileAttentionHeatmap([
+    it('preserves the visible result when Rust scores dense touch windows', async () => {
+        const timestamp = 10_000;
+        const events = Array.from({ length: 18 }, (_, index) => ({
+            type: 'touch',
+            timestamp: timestamp + index * 280,
+            screenName: 'Home',
+            touches: Array.from({ length: 8 }, (_, tap) => ({
+                x: 20 + (index * 23 + tap * 11) % 350,
+                y: 50 + (index * 137 + tap * 17) % 750,
+            })),
+        }));
+        const inputs = [{
+            events,
+            hierarchySnapshots: [hierarchy(timestamp, [
+                buttonNode(16, 100, 361, 350),
+                textNode(20, 482, 350, 130, 60),
+            ])],
+        }];
+        const now = new Date();
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(now);
+        try {
+            vi.stubEnv('RJ_NATIVE_ATTENTION_TOUCH', 'false');
+            const reference = await buildMobileAttentionHeatmap(inputs, {}, null, 'Home');
+            vi.stubEnv('RJ_NATIVE_ATTENTION_TOUCH', 'true');
+            const scored = await buildMobileAttentionHeatmap(inputs, {}, null, 'Home');
+            expect(scored.hotspots.length).toBeGreaterThan(0);
+            expect(scored).toEqual(reference);
+        } finally {
+            vi.unstubAllEnvs();
+            vi.useRealTimers();
+        }
+    });
+
+    it('turns a pause on visible hierarchy content into attention hotspots without taps', async () => {
+        const result = await buildMobileAttentionHeatmap([
             {
                 platform: 'ios',
                 events: [],
@@ -79,8 +113,8 @@ describe('mobileAttentionHeatmap', () => {
         expect(result.signalsUsed).toContain('screenshots');
     });
 
-    it('uses touch lookahead to lift the likely pre-tap target', () => {
-        const result = buildMobileAttentionHeatmap([
+    it('uses touch lookahead to lift the likely pre-tap target', async () => {
+        const result = await buildMobileAttentionHeatmap([
             {
                 platform: 'ios',
                 events: [
@@ -108,8 +142,8 @@ describe('mobileAttentionHeatmap', () => {
         expect(result.hotspots[0]?.kind).toMatch(/attention|touch/);
     });
 
-    it('lifts search bars as semantic attention targets before taps happen', () => {
-        const result = buildMobileAttentionHeatmap([
+    it('lifts search bars as semantic attention targets before taps happen', async () => {
+        const result = await buildMobileAttentionHeatmap([
             {
                 platform: 'ios',
                 events: [],
@@ -128,8 +162,8 @@ describe('mobileAttentionHeatmap', () => {
         expect(result.hotspots[0]?.y).toBeLessThan(0.28);
     });
 
-    it('keeps bottom app bars and selected tabs visible in the attention field', () => {
-        const result = buildMobileAttentionHeatmap([
+    it('keeps bottom app bars and selected tabs visible in the attention field', async () => {
+        const result = await buildMobileAttentionHeatmap([
             {
                 platform: 'ios',
                 events: [],
@@ -151,8 +185,8 @@ describe('mobileAttentionHeatmap', () => {
         expect(result.hotspots.slice(0, 40).some((hotspot) => hotspot.y > 0.84 && hotspot.intensity > 0.55)).toBe(true);
     });
 
-    it('treats image and video regions as strong visual attention candidates', () => {
-        const result = buildMobileAttentionHeatmap([
+    it('treats image and video regions as strong visual attention candidates', async () => {
+        const result = await buildMobileAttentionHeatmap([
             {
                 platform: 'ios',
                 events: [],
@@ -171,8 +205,8 @@ describe('mobileAttentionHeatmap', () => {
         expect(result.hotspots[0]?.y).toBeLessThan(0.54);
     });
 
-    it('suppresses dwell credited during fast scroll gestures', () => {
-        const stable = buildMobileAttentionHeatmap([
+    it('suppresses dwell credited during fast scroll gestures', async () => {
+        const stable = await buildMobileAttentionHeatmap([
             {
                 platform: 'ios',
                 events: [],
@@ -182,7 +216,7 @@ describe('mobileAttentionHeatmap', () => {
                 screenshotTimestamps: [1_300, 1_600],
             },
         ], {}, null, 'Home');
-        const fastScroll = buildMobileAttentionHeatmap([
+        const fastScroll = await buildMobileAttentionHeatmap([
             {
                 platform: 'ios',
                 events: [
@@ -205,8 +239,8 @@ describe('mobileAttentionHeatmap', () => {
         expect(fastScrollDwell).toBeLessThan(stableDwell);
     });
 
-    it('does not credit attention while the app is backgrounded', () => {
-        const result = buildMobileAttentionHeatmap([
+    it('does not credit attention while the app is backgrounded', async () => {
+        const result = await buildMobileAttentionHeatmap([
             {
                 platform: 'ios',
                 events: [
@@ -223,8 +257,8 @@ describe('mobileAttentionHeatmap', () => {
         expect(result.dwellByDepth.every((value) => value === 0)).toBe(true);
     });
 
-    it('falls back to normalized touch priors when replay signals are unavailable', () => {
-        const result = buildMobileAttentionHeatmap([], {
+    it('falls back to normalized touch priors when replay signals are unavailable', async () => {
+        const result = await buildMobileAttentionHeatmap([], {
             viewportWidth: 393,
             viewportHeight: 852,
         }, {
@@ -240,8 +274,8 @@ describe('mobileAttentionHeatmap', () => {
         expect(result.confidence).toBe('low');
     });
 
-    it('derives average session duration from replay sampling timestamps when stored duration is unavailable', () => {
-        const result = buildMobileAttentionHeatmap([
+    it('derives average session duration from replay sampling timestamps when stored duration is unavailable', async () => {
+        const result = await buildMobileAttentionHeatmap([
             {
                 platform: 'ios',
                 events: [],

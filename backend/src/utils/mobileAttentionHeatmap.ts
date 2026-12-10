@@ -1,4 +1,4 @@
-import { decodeArtifactBytes } from '../services/nativeArtifactProcessing.js';
+import { computeNativeMobileAttentionTouchScores, decodeArtifactBytes } from '../services/nativeArtifactProcessing.js';
 import { normalizeHeatmapScreenName } from './heatmapScreens.js';
 import { isGameplayTelemetryEvent } from './gameplayIntervals.js';
 
@@ -17,6 +17,7 @@ const TOUCH_LOOKAHEAD_MS = 337;
 const TOUCH_TEMPORAL_SIGMA_MS = 300;
 const TOUCH_LOOKAHEAD_WINDOW_MS = 1_200;
 const TOUCH_RADIUS_LOGICAL_UNITS = 44;
+const NATIVE_TOUCH_SCORE_MIN_PAIRS = 8_192;
 const DEFAULT_VIEWPORT_WIDTH = 393;
 const DEFAULT_VIEWPORT_HEIGHT = 852;
 const MAX_HOTSPOTS = 1200;
@@ -959,17 +960,26 @@ function addTouchCandidateTiles(candidates: Set<number>, touches: TouchPoint[], 
     }
 }
 
-function touchLookaheadForTile(index: number, touches: TouchPoint[], intervalMid: number, dimensions: { width: number; height: number }): number {
+function temporalTouchWeight(touch: TouchPoint, intervalMid: number): number {
+    const delta = touch.timestamp - intervalMid - TOUCH_LOOKAHEAD_MS;
+    return Math.exp(-(delta * delta) / (2 * TOUCH_TEMPORAL_SIGMA_MS * TOUCH_TEMPORAL_SIGMA_MS));
+}
+
+function touchLookaheadForTile(
+    index: number,
+    touches: TouchPoint[],
+    temporalWeights: number[],
+    dimensions: { width: number; height: number },
+): number {
     if (touches.length === 0) return 0;
     const center = tileCenter(index);
     let value = 0;
-    for (const touch of touches) {
+    for (let i = 0; i < touches.length; i += 1) {
+        const touch = touches[i];
         const dx = (center.x - touch.x) * dimensions.width;
         const dy = (center.y - touch.y) * dimensions.height;
         const spatial = Math.exp(-(dx * dx + dy * dy) / (2 * TOUCH_RADIUS_LOGICAL_UNITS * TOUCH_RADIUS_LOGICAL_UNITS));
-        const temporalDelta = touch.timestamp - intervalMid - TOUCH_LOOKAHEAD_MS;
-        const temporal = Math.exp(-(temporalDelta * temporalDelta) / (2 * TOUCH_TEMPORAL_SIGMA_MS * TOUCH_TEMPORAL_SIGMA_MS));
-        value += spatial * temporal * touch.weight;
+        value += spatial * temporalWeights[i] * touch.weight;
     }
     return clamp(value, 0, 2);
 }
@@ -994,7 +1004,7 @@ function scrollStability(velocity: number): number {
     return clamp(Math.exp(-Math.abs(velocity) / 1_200), 0.15, 1);
 }
 
-function scoreInterval(params: {
+async function scoreInterval(params: {
     accumulator: AttentionAccumulator;
     features: TileFeatures;
     touches: TouchPoint[];
@@ -1004,7 +1014,7 @@ function scoreInterval(params: {
     scrollVelocity: number;
     previousProbabilities: Float64Array;
     lastExposedAt: Float64Array;
-}): Float64Array {
+}): Promise<Float64Array> {
     const candidates = new Set(params.features.candidates);
     const relevantTouches = relevantTouchesForInterval(params.touches, params.intervalMid);
     addTouchCandidateTiles(candidates, relevantTouches, params.dimensions);
@@ -1019,12 +1029,36 @@ function scoreInterval(params: {
         }
     }
 
+    const temporalWeights = relevantTouches.map((touch) => temporalTouchWeight(touch, params.intervalMid));
+    let nativeTouchScores: Float64Array | undefined;
+    if (candidates.size * relevantTouches.length >= NATIVE_TOUCH_SCORE_MIN_PAIRS && process.env.RJ_NATIVE_ATTENTION_TOUCH !== 'false') {
+        const packedTouches = new Float64Array(relevantTouches.length * 4);
+        for (let i = 0; i < relevantTouches.length; i += 1) {
+            const { x, y, weight } = relevantTouches[i];
+            const offset = i * 4;
+            packedTouches[offset] = x;
+            packedTouches[offset + 1] = y;
+            packedTouches[offset + 2] = temporalWeights[i];
+            packedTouches[offset + 3] = weight;
+        }
+        nativeTouchScores = await computeNativeMobileAttentionTouchScores(
+            Uint32Array.from(candidates),
+            packedTouches,
+            params.dimensions.width,
+            params.dimensions.height,
+            TOUCH_RADIUS_LOGICAL_UNITS,
+        )?.catch(() => undefined);
+    }
+
     const entries: Array<{ index: number; z: number; touchLookahead: number; returnDwell: number }> = [];
     let maxZ = Number.NEGATIVE_INFINITY;
 
+    let candidatePosition = 0;
     for (const index of candidates) {
         const exposure = params.features.exposure[index];
-        const touchLookahead = touchLookaheadForTile(index, relevantTouches, params.intervalMid, params.dimensions);
+        const touchLookahead = nativeTouchScores?.[candidatePosition]
+            ?? touchLookaheadForTile(index, relevantTouches, temporalWeights, params.dimensions);
+        candidatePosition += 1;
         const continuity = continuityForTile(index, params.previousProbabilities, previousMax);
         if (exposure <= 0 && touchLookahead <= 0.01 && continuity <= 0.01) continue;
 
@@ -1221,12 +1255,12 @@ function downsampleTimestamps(timestamps: number[], minGapMs = 350, limit = 300)
     return result;
 }
 
-export function buildMobileAttentionHeatmap(
+export async function buildMobileAttentionHeatmap(
     sessions: MobileAttentionSessionInput[],
     fallbackDimensions: Partial<MobileAttentionHeatmapDimensions> = {},
     touchPrior?: MobileAttentionTouchPrior | null,
     screenName?: string | null,
-): MobileAttentionHeatmapResult {
+): Promise<MobileAttentionHeatmapResult> {
     let dimensions: MobileAttentionHeatmapDimensions = mergeDimensions({
         pageWidth: null,
         pageHeight: null,
@@ -1319,7 +1353,7 @@ export function buildMobileAttentionHeatmap(
                 const velocity = mid <= gestureVelocityUntil
                     ? Math.max(measuredScrollVelocity, 1_800)
                     : measuredScrollVelocity;
-                previousProbabilities = scoreInterval({
+                previousProbabilities = await scoreInterval({
                     accumulator,
                     features: currentFeatures,
                     touches,

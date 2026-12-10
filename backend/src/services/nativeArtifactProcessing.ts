@@ -28,6 +28,13 @@ export type InspectedJsonArtifact = {
 };
 
 type ReplayNativeBinding = {
+    computeMobileAttentionTouchScores?: (
+        tiles: Uint32Array,
+        touches: Float64Array,
+        width: number,
+        height: number,
+        radius: number,
+    ) => Promise<Float64Array>;
     extractScreenshotArchive(input: Buffer, maxOutputBytes: number): Promise<NativeScreenshotArchive>;
     inspectIngestJsonArtifact?: (
         input: Buffer,
@@ -91,4 +98,14 @@ export async function decodeArtifactBytes(data: Buffer): Promise<Buffer> {
         }
     }
     return gunzipAsync(data);
+}
+
+export function computeNativeMobileAttentionTouchScores(
+    tiles: Uint32Array,
+    touches: Float64Array,
+    width: number,
+    height: number,
+    radius: number,
+): Promise<Float64Array> | undefined {
+    return loadBinding()?.computeMobileAttentionTouchScores?.(tiles, touches, width, height, radius);
 }

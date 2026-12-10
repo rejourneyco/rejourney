@@ -1,6 +1,9 @@
 mod archive;
+mod attention;
 mod clock_scan;
 mod event_summary;
+
+pub use attention::compute_mobile_attention_touch_scores;
 
 use napi::{
     Env, Error, Result, Task,
