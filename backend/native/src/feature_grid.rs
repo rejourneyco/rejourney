@@ -43,11 +43,29 @@ pub(crate) fn sample_rgb(
     columns: usize,
     rows: usize,
 ) -> io::Result<Vec<u8>> {
+    let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(3));
+    if bytes != Some(pixels.len()) {
+        return Err(io::Error::other(
+            "Invalid RGB buffer length for screenshot feature grid",
+        ));
+    }
+    sample_pixels(width, height, columns, rows, |x, y| {
+        let at = (y * width + x) * 3;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    })
+}
+
+pub(crate) fn sample_pixels(
+    width: usize,
+    height: usize,
+    columns: usize,
+    rows: usize,
+    pixel: impl Fn(usize, usize) -> [u8; 3],
+) -> io::Result<Vec<u8>> {
     let cells = rows
         .checked_mul(columns)
         .filter(|&n| n != 0 && n <= MAX_CELLS);
-    let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(3));
-    let Some(cells) = cells.filter(|_| bytes == Some(pixels.len()) && !pixels.is_empty()) else {
+    let Some(cells) = cells.filter(|_| width != 0 && height != 0) else {
         return Err(io::Error::other(
             "Invalid dimensions for screenshot feature grid",
         ));
@@ -56,7 +74,10 @@ pub(crate) fn sample_rgb(
     let x_bounds: Vec<_> = (0..columns)
         .map(|x| channel_bounds(x, width, columns))
         .collect();
-    let pixel_luma = |i: usize| luma(pixels[i], pixels[i + 1], pixels[i + 2]);
+    let pixel_luma = |x, y| {
+        let [r, g, b] = pixel(x, y);
+        luma(r, g, b)
+    };
 
     for gy in 0..rows {
         let (y0, y1, step_y) = channel_bounds(gy, height, rows);
@@ -68,18 +89,17 @@ pub(crate) fn sample_rgb(
             let mut blue_sum = 0_u64;
             let mut samples = 0_u32;
             for y in (y0..y1).step_by(step_y) {
-                let down = (y + step_y).min(height - 1) * width;
+                let down = (y + step_y).min(height - 1);
                 for x in (x0..x1).step_by(step_x) {
-                    let at = (y * width + x) * 3;
-                    let right = (y * width + (x + step_x).min(width - 1)) * 3;
-                    let below = (down + x) * 3;
-                    let value = pixel_luma(at);
+                    let right = (x + step_x).min(width - 1);
+                    let [r, g, b] = pixel(x, y);
+                    let value = luma(r, g, b);
                     luma_sum += value;
-                    red_sum += u64::from(pixels[at]);
-                    green_sum += u64::from(pixels[at + 1]);
-                    blue_sum += u64::from(pixels[at + 2]);
-                    edge_sum += ((value - pixel_luma(right)).abs()
-                        + (value - pixel_luma(below)).abs())
+                    red_sum += u64::from(r);
+                    green_sum += u64::from(g);
+                    blue_sum += u64::from(b);
+                    edge_sum += ((value - pixel_luma(right, y)).abs()
+                        + (value - pixel_luma(x, down)).abs())
                         / 2.0;
                     samples += 1;
                 }

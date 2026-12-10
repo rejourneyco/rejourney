@@ -1,3 +1,4 @@
+import type { HierarchySummary } from './nativeArtifactProcessing.js';
 import { extractFramesFromArchive, type ExtractedFrame } from './screenshotFrames.js';
 
 type ReplayArtifactVerificationParams = {
@@ -8,13 +9,14 @@ type ReplayArtifactVerificationParams = {
     job: any;
     log: any;
     parsedPayload?: unknown;
+    hierarchySummary?: HierarchySummary;
     sessionStartTime: number;
 };
 
 function assertValidHierarchyPayload(
     data: Buffer,
     parsedPayload?: unknown,
-): { nodeCount: number; rootType: string } {
+): HierarchySummary {
     const parsed = parsedPayload === undefined
         ? JSON.parse(data.toString('utf8'))
         : parsedPayload as any;
@@ -74,7 +76,7 @@ export async function processRecoveredReplayArtifact(params: ReplayArtifactVerif
     }
 
     if (job.kind === 'hierarchy') {
-        const { nodeCount, rootType } = assertValidHierarchyPayload(data, parsedPayload);
+        const { nodeCount, rootType } = params.hierarchySummary ?? assertValidHierarchyPayload(data, parsedPayload);
         log.info({
             artifactId,
             nodeCount,

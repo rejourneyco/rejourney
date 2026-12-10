@@ -16,10 +16,16 @@ export type NativeScreenshotArchive = {
     entries: ArchiveEntry[];
 };
 
+export type NativeIngestVerification = 'rrweb' | 'events' | 'hierarchy';
+export type HierarchySummary = { nodeCount: number; rootType: string };
+
+const INGEST_VERIFICATION = { rrweb: 1, events: 2, hierarchy: 3 } as const;
+
 export type InspectedJsonArtifact = {
     inflated?: Buffer;
     mayHaveFutureTimestamp: boolean;
     rrwebEventCount?: number;
+    hierarchySummary?: HierarchySummary;
     eventSummary?: {
         eventCount: number;
         startTime?: number;
@@ -28,6 +34,7 @@ export type InspectedJsonArtifact = {
 };
 
 type ReplayNativeBinding = {
+    decodeResearchJpegFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer | null>;
     sampleResearchFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer>;
     compressResearchGzip?: (input: Buffer) => Promise<Buffer>;
     buildResearchZip?: (files: { name: string; buffer: Buffer }[], store: boolean) => Promise<Buffer>;
@@ -76,10 +83,11 @@ export function inspectNativeIngestJsonArtifact(
     input: Buffer,
     maxOutputBytes: number,
     futureTimestampThreshold: number,
-    verification?: 'rrweb' | 'events',
+    verification?: NativeIngestVerification,
 ): Promise<InspectedJsonArtifact> | undefined {
     if (process.env.RJ_NATIVE_EVENT_CLOCK_SCAN === 'false') return undefined;
-    return loadBinding()?.inspectIngestJsonArtifact?.(input, maxOutputBytes, futureTimestampThreshold, verification === 'rrweb' ? 1 : verification === 'events' ? 2 : undefined);
+    const verifier = verification && INGEST_VERIFICATION[verification];
+    return loadBinding()?.inspectIngestJsonArtifact?.(input, maxOutputBytes, futureTimestampThreshold, verifier);
 }
 
 const gunzipAsync = promisify(gunzip);
@@ -139,4 +147,18 @@ export function sampleNativeResearchFeatureGrid(
     if (pixels.length < 300 * 1024 || process.env.RJ_NATIVE_RESEARCH_GRID === 'false') return undefined;
     const buffer = Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength);
     return loadBinding()?.sampleResearchFeatureGrid?.(buffer, width, height, columns, rows);
+}
+
+export function decodeNativeResearchJpegFeatureGrid(
+    input: Buffer,
+    width: number,
+    height: number,
+    columns: number,
+    rows: number,
+): Promise<Buffer | null> | undefined {
+    const pixels = width * height;
+    if (pixels < 100 * 1024 || pixels > 8_000_000
+        || process.env.RJ_NATIVE_RESEARCH_GRID === 'false'
+        || process.env.RJ_NATIVE_RESEARCH_JPEG === 'false') return undefined;
+    return loadBinding()?.decodeResearchJpegFeatureGrid?.(input, width, height, columns, rows);
 }

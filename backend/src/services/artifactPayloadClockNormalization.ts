@@ -1,6 +1,6 @@
 import { gzip, gunzip, gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
-import { inspectNativeIngestJsonArtifact } from './nativeArtifactProcessing.js';
+import { inspectNativeIngestJsonArtifact, type HierarchySummary, type NativeIngestVerification } from './nativeArtifactProcessing.js';
 import { uploadToS3ForArtifact } from '../db/s3.js';
 import {
     MAX_FUTURE_CLIENT_CLOCK_SKEW_MS,
@@ -93,6 +93,7 @@ export type ArtifactPayloadClockNormalizationResult = {
     parsed: unknown | null;
     uploadedSizeBytes: number | null;
     verifiedRrwebEventCount?: number;
+    hierarchySummary?: HierarchySummary;
     numericEventSummary?: { eventCount: number; startTime: number | null; endTime: number | null };
 };
 
@@ -283,7 +284,7 @@ function normalizeParsedPayload(
     };
 }
 
-async function normalizeStoredPayload(params: ClockNormalizationInput, inspectFor?: 'rrweb' | 'events'): Promise<ArtifactPayloadClockNormalizationResult> {
+async function normalizeStoredPayload(params: ClockNormalizationInput, inspectFor?: NativeIngestVerification): Promise<ArtifactPayloadClockNormalizationResult> {
     const { data } = params;
     const compressed = isGzipBuffer(data);
     // A compressed payload can be much larger than its object size. The gzip
@@ -317,6 +318,9 @@ async function normalizeStoredPayload(params: ClockNormalizationInput, inspectFo
                         },
                     };
                 }
+                if (inspectFor === 'hierarchy' && inspected.hierarchySummary) {
+                    return { ...unchangedPayload(data, null), hierarchySummary: inspected.hierarchySummary };
+                }
                 raw = inspected.inflated ?? data;
                 mayHaveFutureTimestamp = inspected.mayHaveFutureTimestamp;
             } catch {
@@ -340,7 +344,7 @@ export async function normalizeArtifactPayloadClockFieldsInStorage(params: {
     data: Buffer;
     endpointId?: string | null;
     kind: string;
-    inspectFor?: 'rrweb' | 'events';
+    inspectFor?: NativeIngestVerification;
     log?: { info: (payload: Record<string, unknown>, message: string) => void };
     projectId: string;
     s3Key: string;

@@ -216,6 +216,7 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
             data,
             endpointId: context.artifact.endpointId,
             kind: 'hierarchy',
+            inspectFor: 'hierarchy',
             log: context.log,
             projectId: context.projectId,
             s3Key: context.s3Key,
@@ -228,6 +229,7 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
             job: context.job,
             log: context.log,
             parsedPayload: normalized.parsed ?? undefined,
+            hierarchySummary: normalized.hierarchySummary,
             sessionStartTime: context.session.startedAt.getTime(),
         });
         const sizeBytes = normalized.uploadedSizeBytes ?? repairResult.sizeBytes ?? data.length;

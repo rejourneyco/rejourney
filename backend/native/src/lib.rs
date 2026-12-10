@@ -3,7 +3,9 @@ mod attention;
 mod clock_scan;
 mod event_summary;
 mod feature_grid;
+mod hierarchy_summary;
 mod research_archive;
+mod research_jpeg;
 
 pub use attention::compute_mobile_attention_touch_scores;
 
@@ -77,11 +79,18 @@ pub struct NumericEventSummary {
 }
 
 #[napi(object)]
+pub struct HierarchySummary {
+    pub node_count: u32,
+    pub root_type: String,
+}
+
+#[napi(object)]
 pub struct InspectedJsonArtifact {
     pub inflated: Option<Buffer>,
     pub may_have_future_timestamp: bool,
     pub rrweb_event_count: Option<u32>,
     pub event_summary: Option<NumericEventSummary>,
+    pub hierarchy_summary: Option<HierarchySummary>,
 }
 
 pub struct InspectJsonArtifact {
@@ -125,8 +134,19 @@ impl Task for InspectJsonArtifact {
         } else {
             None
         };
+        let hierarchy_summary = if verification == Some(3) {
+            hierarchy_summary::verify(bytes).map(|(node_count, root_type)| HierarchySummary {
+                node_count,
+                root_type,
+            })
+        } else {
+            None
+        };
         Ok(InspectedJsonArtifact {
-            inflated: if rrweb_event_count.is_none() && event_summary.is_none() {
+            inflated: if rrweb_event_count.is_none()
+                && event_summary.is_none()
+                && hierarchy_summary.is_none()
+            {
                 inflated.map(Buffer::from)
             } else {
                 None
@@ -134,6 +154,7 @@ impl Task for InspectJsonArtifact {
             may_have_future_timestamp,
             rrweb_event_count,
             event_summary,
+            hierarchy_summary,
         })
     }
 
@@ -256,5 +277,50 @@ pub fn sample_research_feature_grid(
         height,
         columns,
         rows,
+    })
+}
+
+pub struct ResearchJpegFeatureGrid {
+    jpeg: Buffer,
+    width: usize,
+    height: usize,
+    columns: usize,
+    rows: usize,
+}
+
+impl Task for ResearchJpegFeatureGrid {
+    type Output = Option<Vec<u8>>;
+    type JsValue = Option<Buffer>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let Some(image) = research_jpeg::decode(&self.jpeg, self.width, self.height) else {
+            return Ok(None);
+        };
+        feature_grid::sample_pixels(self.width, self.height, self.columns, self.rows, |x, y| {
+            image.rgb(x, y)
+        })
+        .map(Some)
+        .map_err(|error| Error::from_reason(error.to_string()))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output.map(Buffer::from))
+    }
+}
+
+#[napi]
+pub fn decode_research_jpeg_feature_grid(
+    jpeg: Buffer,
+    width: u32,
+    height: u32,
+    columns: u32,
+    rows: u32,
+) -> AsyncTask<ResearchJpegFeatureGrid> {
+    AsyncTask::new(ResearchJpegFeatureGrid {
+        jpeg,
+        width: width as usize,
+        height: height as usize,
+        columns: columns as usize,
+        rows: rows as usize,
     })
 }

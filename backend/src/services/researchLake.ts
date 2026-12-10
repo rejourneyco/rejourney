@@ -1,4 +1,4 @@
-import { buildNativeResearchZip, compressNativeResearchGzip, sampleNativeResearchFeatureGrid } from './nativeArtifactProcessing.js';
+import { buildNativeResearchZip, compressNativeResearchGzip, decodeNativeResearchJpegFeatureGrid, sampleNativeResearchFeatureGrid } from './nativeArtifactProcessing.js';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { gzip } from 'node:zlib';
@@ -1905,6 +1905,16 @@ function quantizeColor(r: number, g: number, b: number): number {
     return 6;
 }
 
+function unpackScreenshotCells(packed: Buffer | null, { columns, rows }: FeatureGridSpec) {
+    const cells = columns * rows;
+    if (!packed || packed.length !== cells * 3) return null;
+    return {
+        lumaGrid: Array.from(packed.subarray(0, cells)),
+        edgeGrid: Array.from(packed.subarray(cells, 2 * cells)),
+        colorGrid: Array.from(packed.subarray(2 * cells)),
+    };
+}
+
 async function sampleScreenshotCells(
     decoded: { width: number; height: number; data: Uint8Array },
     gridSpec: FeatureGridSpec,
@@ -1914,15 +1924,8 @@ async function sampleScreenshotCells(
     const native = sampleNativeResearchFeatureGrid(data, width, height, columns, rows);
     if (native) {
         try {
-            const packed = await native;
-            const cells = columns * rows;
-            if (packed.length === cells * 3) {
-                return {
-                    lumaGrid: Array.from(packed.subarray(0, cells)),
-                    edgeGrid: Array.from(packed.subarray(cells, 2 * cells)),
-                    colorGrid: Array.from(packed.subarray(2 * cells)),
-                };
-            }
+            const cells = unpackScreenshotCells(await native, gridSpec);
+            if (cells) return cells;
         } catch (err) {
             logger.warn({ err }, 'Rust screenshot feature sampling failed, using the JavaScript sampler');
         }
@@ -1987,16 +1990,34 @@ async function sampleScreenshotCells(
     return { lumaGrid, edgeGrid, colorGrid };
 }
 
-async function imageFeatureGrid(buffer: Buffer): Promise<ScreenshotFeatureGrid | null> {
+async function sampleJpegFeatureGrid(buffer: Buffer, width: number, height: number, gridSpec: FeatureGridSpec) {
+    const native = decodeNativeResearchJpegFeatureGrid(buffer, width, height, gridSpec.columns, gridSpec.rows);
+    if (!native) return null;
     try {
-        const decoded = jpeg.decode(buffer, { maxMemoryUsageInMB: JPEG_MAX_MEMORY_MB, formatAsRGBA: false });
-        if (!decoded.width || !decoded.height || decoded.data.length === 0) return null;
+        return unpackScreenshotCells(await native, gridSpec);
+    } catch (err) {
+        logger.warn({ err }, 'Rust screenshot JPEG decoding failed, using the JavaScript decoder');
+        return null;
+    }
+}
 
-        const gridSpec = visualGridSpecForDimensions(decoded.width, decoded.height);
-        const { lumaGrid, edgeGrid, colorGrid } = await sampleScreenshotCells(decoded, gridSpec);
+async function imageFeatureGrid(buffer: Buffer): Promise<ScreenshotFeatureGrid | null> {
+    const dimensions = jpegDimensions(buffer);
+    try {
+        let { width, height } = dimensions ?? { width: 0, height: 0 };
+        let gridSpec = visualGridSpecForDimensions(width, height);
+        let cells = width && height ? await sampleJpegFeatureGrid(buffer, width, height, gridSpec) : null;
+        if (!cells) {
+            const decoded = jpeg.decode(buffer, { maxMemoryUsageInMB: JPEG_MAX_MEMORY_MB, formatAsRGBA: false });
+            ({ width, height } = decoded);
+            if (!width || !height || decoded.data.length === 0) return null;
+            gridSpec = visualGridSpecForDimensions(width, height);
+            cells = await sampleScreenshotCells(decoded, gridSpec);
+        }
+        const { lumaGrid, edgeGrid, colorGrid } = cells;
         const signature = [
-            decoded.width,
-            decoded.height,
+            width,
+            height,
             gridSpec.columns,
             gridSpec.rows,
             lumaGrid.join(''),
@@ -2005,8 +2026,8 @@ async function imageFeatureGrid(buffer: Buffer): Promise<ScreenshotFeatureGrid |
         ].join(':');
 
         return {
-            width: decoded.width,
-            height: decoded.height,
+            width,
+            height,
             gridColumns: gridSpec.columns,
             gridRows: gridSpec.rows,
             orientation: gridSpec.orientation,
@@ -2019,7 +2040,6 @@ async function imageFeatureGrid(buffer: Buffer): Promise<ScreenshotFeatureGrid |
         };
     } catch (err) {
         logger.warn({ err }, 'Failed to decode screenshot frame for research lake feature grid');
-        const dimensions = jpegDimensions(buffer);
         if (!dimensions) return null;
         const gridSpec = visualGridSpecForDimensions(dimensions.width, dimensions.height);
         const gridCellCount = gridSpec.columns * gridSpec.rows;
