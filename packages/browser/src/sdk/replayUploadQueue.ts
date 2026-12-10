@@ -45,10 +45,6 @@ function ingestBaseUrl(config: RejourneyWebConfig): string {
 
 const encoder = new TextEncoder();
 
-function byteLength(input: unknown): number {
-  return encoder.encode(JSON.stringify(input)).byteLength;
-}
-
 async function gzipJson(payload: unknown): Promise<Uint8Array> {
   const { gzipSync } = await import('fflate');
   return gzipSync(encoder.encode(JSON.stringify(payload)));
@@ -116,6 +112,7 @@ export class ReplayUploadQueue {
   private readonly options: UploadQueueOptions;
   private eventBuffer: RejourneyEvent[] = [];
   private rrwebBuffer: unknown[] = [];
+  private rrwebBufferBytes = 2; // The JSON array brackets.
   private rrwebSequence = 0;
   private eventBatchNumber = 0;
   private rrwebChunkStartedAt = Date.now();
@@ -152,8 +149,10 @@ export class ReplayUploadQueue {
   }
 
   queueRrwebEvent(event: unknown): void {
+    const eventBytes = encoder.encode(JSON.stringify(event) ?? 'null').byteLength;
+    this.rrwebBufferBytes += eventBytes + (this.rrwebBuffer.length > 0 ? 1 : 0);
     this.rrwebBuffer.push(event);
-    if (this.rrwebBuffer.length >= RRWEB_FLUSH_MAX_EVENTS || byteLength(this.rrwebBuffer) >= RRWEB_FLUSH_MAX_BYTES) {
+    if (this.rrwebBuffer.length >= RRWEB_FLUSH_MAX_EVENTS || this.rrwebBufferBytes >= RRWEB_FLUSH_MAX_BYTES) {
       void this.flushRrweb();
     }
   }
@@ -228,6 +227,7 @@ export class ReplayUploadQueue {
       isCheckout: false,
       events: this.rrwebBuffer.splice(0, this.rrwebBuffer.length),
     };
+    this.rrwebBufferBytes = 2;
     this.rrwebChunkStartedAt = Date.now();
 
     const payload = await gzipJson(envelope);

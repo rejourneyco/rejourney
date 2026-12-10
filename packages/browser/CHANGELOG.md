@@ -1,5 +1,10 @@
 # @rejourneyco/browser Release Notes
 
+## 0.5.1 - 2026-12-10
+
+- Track the UTF-8 size of replay chunks incrementally to reduce recording work on client pages.
+- Keep SDK diagnostics quiet by default. Enable `debug: true` to see SDK warnings and errors. Site console output and replay capture settings retain their behavior.
+
 ## 0.5.0 - 2026-07-16
 
 ### Added
