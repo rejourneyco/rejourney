@@ -4,6 +4,7 @@ import {
     getInsightsTrends,
     getRevenueLedger,
     getRevenueOverview,
+    getRevenueRefreshStatus,
     getStabilityIssues,
     getTeamBillingDashboard,
     getTeamBillingHistory,
@@ -63,6 +64,7 @@ export type BooksContext = {
 
 /** Delay before re-reading the revenue overview while a background purchase import is still running. */
 export const REVENUE_IMPORT_PENDING_REFETCH_MS = 3000;
+const REVENUE_IMPORT_MAX_REFETCHES = 5;
 
 type ExportProps = {
     onExport: (key: string, build: () => Promise<string>) => Promise<void>;
@@ -73,14 +75,21 @@ type ExportProps = {
 // Loaders (shared by the report views and the export center)
 // ---------------------------------------------------------------------------
 
-async function loadRevenue(ctx: BooksContext): Promise<RevenueOverview | null> {
+async function loadRevenue(ctx: BooksContext, checkPendingOnly = false): Promise<RevenueOverview | null> {
     if (ctx.isDemoMode) return buildDemoBooks().overview;
     if (!ctx.projectId) return null;
-    return getRevenueOverview(ctx.projectId, ctx.timeRange, null);
+    return getRevenueOverview(ctx.projectId, ctx.timeRange, null, { checkPendingOnly });
+}
+
+async function loadRevenueForExport(ctx: BooksContext): Promise<RevenueOverview | null> {
+    const overview = await loadRevenue(ctx);
+    if (!overview?.importPending) return overview;
+    await new Promise((resolve) => window.setTimeout(resolve, REVENUE_IMPORT_PENDING_REFETCH_MS));
+    return loadRevenue(ctx, true);
 }
 
 async function loadJournalCsv(ctx: BooksContext): Promise<string> {
-    const overview = await loadRevenue(ctx);
+    const overview = await loadRevenueForExport(ctx);
     let ledger: RevenueLedgerEntry[] = [];
     if (ctx.isDemoMode) {
         ledger = buildDemoBooks().ledger;
@@ -157,7 +166,7 @@ async function loadStability(ctx: BooksContext): Promise<StabilityRecords> {
 function useReportData<T>(
     load: () => Promise<T>,
     deps: unknown[],
-    options: { enabled?: boolean; refetchOnceIf?: (data: T) => boolean } = {},
+    options: { enabled?: boolean; refetch?: (data: T) => Promise<T> | undefined } = {},
 ): { data: T | null; isLoading: boolean; error: string | null } {
     const enabled = options.enabled ?? true;
     const [state, setState] = useState<{ data: T | null; isLoading: boolean; error: string | null }>({ data: null, isLoading: true, error: null });
@@ -166,19 +175,26 @@ function useReportData<T>(
         let cancelled = false;
         let refetchTimer: number | null = null;
         setState((current) => ({ ...current, isLoading: true, error: null }));
+        let refetches = 0;
+        const scheduleRefetch = (data: T) => {
+            if (!options.refetch || refetches >= REVENUE_IMPORT_MAX_REFETCHES) return;
+            refetchTimer = window.setTimeout(() => {
+                refetchTimer = null;
+                const next = options.refetch?.(data);
+                if (!next) return;
+                refetches += 1;
+                void next.then(onData).catch(() => {
+                    if (!cancelled) scheduleRefetch(data);
+                });
+            }, REVENUE_IMPORT_PENDING_REFETCH_MS);
+        };
+        const onData = (data: T) => {
+            if (cancelled) return;
+            setState({ data, isLoading: false, error: null });
+            scheduleRefetch(data);
+        };
         load()
-            .then((data) => {
-                if (cancelled) return;
-                setState({ data, isLoading: false, error: null });
-                if (options.refetchOnceIf?.(data)) {
-                    refetchTimer = window.setTimeout(() => {
-                        refetchTimer = null;
-                        load()
-                            .then((next) => { if (!cancelled) setState({ data: next, isLoading: false, error: null }); })
-                            .catch(() => { /* Keep the data already shown. */ });
-                    }, REVENUE_IMPORT_PENDING_REFETCH_MS);
-                }
-            })
+            .then(onData)
             .catch((error) => { if (!cancelled) setState({ data: null, isLoading: false, error: error instanceof Error ? error.message : 'Unable to load this report.' }); });
         return () => {
             cancelled = true;
@@ -188,8 +204,6 @@ function useReportData<T>(
     }, [enabled, ...deps]);
     return state;
 }
-
-const isRevenueImportPending = (data: RevenueOverview | null) => Boolean(data?.importPending);
 
 const ReportError: React.FC<{ error: string | null }> = ({ error }) => error
     ? <div className="border-b border-[#f6aea9] bg-[#fce8e6] px-5 py-2.5 text-sm text-[#a50e0e]">{error}</div>
@@ -202,7 +216,10 @@ const ReportError: React.FC<{ error: string | null }> = ({ error }) => error
 export const RevenueSummaryReport: React.FC<{ ctx: BooksContext } & ExportProps> = ({ ctx, onExport, exportingKey }) => {
     const { data, isLoading, error } = useReportData(() => loadRevenue(ctx), [ctx.projectId, ctx.timeRange, ctx.isDemoMode], {
         enabled: ctx.lensReady,
-        refetchOnceIf: isRevenueImportPending,
+        refetch: (overview) => {
+            if (!ctx.projectId || !overview?.importPending) return;
+            return getRevenueRefreshStatus(ctx.projectId).then(({ pending }) => pending ? overview : loadRevenue(ctx, true));
+        },
     });
     const currency = data?.selectedCurrency ?? 'usd';
     const months = useMemo(() => groupRevenueByMonth(data?.daily ?? []), [data?.daily]);
@@ -538,8 +555,8 @@ export const ExportCenter: React.FC<{ ctx: BooksContext } & ExportProps> = ({ ct
             title: 'Revenue',
             items: [
                 { key: 'revenue-journal', title: 'Revenue journal', description: 'Every record with debit, credit, running balance and status.', build: () => loadJournalCsv(ctx) },
-                { key: 'revenue-monthly', title: 'Monthly revenue', description: 'Gross, refunds, fees and net per month.', build: async () => { const data = await loadRevenue(ctx); return buildMonthlyRevenueCsv(groupRevenueByMonth(data?.daily ?? []), data?.selectedCurrency ?? 'usd'); } },
-                { key: 'revenue-daily', title: 'Daily revenue', description: 'One row per day with lifecycle counts.', build: async () => buildDailyRevenueCsv((await loadRevenue(ctx))?.daily ?? []) },
+                { key: 'revenue-monthly', title: 'Monthly revenue', description: 'Gross, refunds, fees and net per month.', build: async () => { const data = await loadRevenueForExport(ctx); return buildMonthlyRevenueCsv(groupRevenueByMonth(data?.daily ?? []), data?.selectedCurrency ?? 'usd'); } },
+                { key: 'revenue-daily', title: 'Daily revenue', description: 'One row per day with lifecycle counts.', build: async () => buildDailyRevenueCsv((await loadRevenueForExport(ctx))?.daily ?? []) },
             ],
         },
         {

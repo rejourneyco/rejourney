@@ -2514,12 +2514,26 @@ function buildDisconnectedRevenueProvider(provider: RevenueProvider, label: stri
     };
 }
 
-export async function getRevenueOverview(projectId: string, timeRange?: string, currency?: string | null): Promise<RevenueOverview> {
+export async function getRevenueOverview(
+    projectId: string,
+    timeRange?: string,
+    currency?: string | null,
+    options?: { checkPendingOnly?: boolean },
+): Promise<RevenueOverview> {
     const params = new URLSearchParams();
     if (timeRange) params.set('timeRange', timeRange);
     if (currency) params.set('currency', currency);
+    if (options?.checkPendingOnly) params.set('refresh', 'status');
     const qs = params.toString();
     return fetchJson<RevenueOverview>(`/api/projects/${projectId}/revenue${qs ? `?${qs}` : ''}`);
+}
+
+export async function getRevenueRefreshStatus(projectId: string): Promise<{ pending: boolean }> {
+    return fetchJson<{ pending: boolean }>(`/api/projects/${projectId}/revenue/refresh-status`);
+}
+
+export async function getRevenueEventPreview(projectId: string): Promise<RevenueSyncPreview | null> {
+    return fetchJson<RevenueSyncPreview | null>(`/api/projects/${projectId}/revenue/event-preview`);
 }
 
 export async function setRevenueSource(projectId: string, provider: RevenueProvider): Promise<{ success: boolean; provider: RevenueProvider }> {

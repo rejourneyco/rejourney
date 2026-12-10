@@ -44,7 +44,9 @@ import {
     getGrowthObservability,
     getInsightsTrends,
     getObservabilityDeepMetrics,
+    getRevenueEventPreview,
     getRevenueOverview,
+    getRevenueRefreshStatus,
     REVENUE_USD_TOTAL,
     getRetentionCohorts,
     getSessionsPaginated,
@@ -738,6 +740,7 @@ const CUSTOM_EVENT_SELECTION_STORAGE_PREFIX = 'rejourney.general.customEventSele
 const REVENUE_IMPACT_COLLAPSED_STORAGE_PREFIX = 'rejourney.general.revenueImpactCollapsed';
 /** Delay before re-reading the revenue overview while a background purchase import is still running. */
 const REVENUE_IMPORT_PENDING_REFETCH_MS = 3000;
+const REVENUE_IMPORT_MAX_REFETCHES = 5;
 const MAX_VERSION_RELEASE_MARKERS = 6;
 
 const REVENUE_PROVIDER_META: Record<RevenueProvider, {
@@ -1627,7 +1630,29 @@ const RevenueImpactSectionView: React.FC<{
                     : actionState?.kind === 'select_provider'
                                 ? 'Changing revenue source...'
                                 : null;
-    const syncPreview = revenue?.syncPreview ?? null;
+    const [previewState, setPreviewState] = useState<{
+        projectId: string;
+        key: string;
+        data: RevenueOverview['syncPreview'];
+    } | null>(null);
+    const shouldLoadPreview = !isDemoMode && Boolean(revenue?.customEventConfig) && (
+        (isSettingsOpen && settingsProvider === 'custom_events')
+        || (activeProvider === 'custom_events' && status === 'syncing')
+    );
+    const previewKey = JSON.stringify([revenue?.customEventConfig, revenue?.connection.lastSyncStartedAt]);
+
+    useEffect(() => {
+        if (!projectId || !shouldLoadPreview) return;
+        let cancelled = false;
+        void getRevenueEventPreview(projectId).then((data) => {
+            if (!cancelled) setPreviewState({ projectId, key: previewKey, data });
+        }).catch(() => { /* Revenue totals remain available independently of the setup preview. */ });
+        return () => { cancelled = true; };
+    }, [projectId, previewKey, shouldLoadPreview]);
+
+    const syncPreview = shouldLoadPreview && previewState?.projectId === projectId && previewState.key === previewKey
+        ? previewState.data
+        : revenue?.syncPreview ?? null;
     const syncPreviewLabel = syncPreview
         ? `${formatCompact(syncPreview.revenueEventCount)} revenue-shaped events across ${formatCompact(syncPreview.matchedSessionCount)} matching sessions`
         : null;
@@ -1641,7 +1666,8 @@ const RevenueImpactSectionView: React.FC<{
             : activeProvider === 'superwall'
                 ? 'No Superwall revenue returned for this range yet. Run Sync to backfill again, or switch to All time.'
                 : 'No synced revenue data yet. Connect a revenue source and run Sync.';
-    const isRevenueSyncInProgress = status === 'syncing'
+    const isRevenueSyncInProgress = Boolean(revenue?.importPending)
+        || status === 'syncing'
         || actionState?.kind === 'sync'
         || actionState?.kind === 'connect_superwall'
         || actionState?.kind === 'connect_revenuecat'
@@ -2687,7 +2713,6 @@ export const GeneralOverview: React.FC = () => {
 
     useEffect(() => {
         let isCancelled = false;
-        let importRefetchTimer: number | null = null;
 
         if (!lensReady) return;
 
@@ -2713,20 +2738,6 @@ export const GeneralOverview: React.FC = () => {
             .then((data) => {
                 if (isCancelled) return;
                 setRevenue(data);
-                if (data?.importPending) {
-                    // Recent purchases are still importing in the background:
-                    // refetch once shortly so the totals include them.
-                    importRefetchTimer = window.setTimeout(() => {
-                        importRefetchTimer = null;
-                        getRevenueOverview(projectId, timeRange, revenueOverviewCurrency)
-                            .then((next) => {
-                                if (!isCancelled) setRevenue(next);
-                            })
-                            .catch(() => {
-                                // Keep the overview already shown.
-                            });
-                    }, REVENUE_IMPORT_PENDING_REFETCH_MS);
-                }
             })
             .catch((error) => {
                 if (isCancelled) return;
@@ -2741,22 +2752,41 @@ export const GeneralOverview: React.FC = () => {
 
         return () => {
             isCancelled = true;
-            if (importRefetchTimer !== null) window.clearTimeout(importRefetchTimer);
         };
     }, [isDemoMode, lensReady, manualRefreshVersion, selectedProject?.id, timeRange, revenueOverviewCurrency]);
 
+    const fullRevenueSyncPending = revenueOverview?.connection.status === 'syncing';
+    const recentRevenueImportPending = Boolean(revenueOverview?.importPending);
     useEffect(() => {
-        if (!selectedProject?.id || isDemoMode || revenueOverview?.connection.status !== 'syncing') return;
-        let isPolling = false;
-        const interval = window.setInterval(() => {
-            if (isPolling) return;
-            isPolling = true;
-            void loadRevenue({ showLoading: false }).finally(() => {
-                isPolling = false;
-            });
-        }, 2500);
-        return () => window.clearInterval(interval);
-    }, [isDemoMode, loadRevenue, revenueOverview?.connection.status, selectedProject?.id]);
+        const projectId = selectedProject?.id;
+        if (!projectId || isDemoMode || !(fullRevenueSyncPending || recentRevenueImportPending)) return;
+        let cancelled = false;
+        let timer: number | undefined;
+        let refetches = 0;
+        const poll = () => {
+            timer = window.setTimeout(async () => {
+                try {
+                    const pending = fullRevenueSyncPending ? false : (await getRevenueRefreshStatus(projectId)).pending;
+                    if (cancelled) return;
+                    if (!pending) {
+                        const data = await getRevenueOverview(projectId, timeRange, revenueOverviewCurrency, { checkPendingOnly: true });
+                        if (cancelled) return;
+                        setRevenue(data);
+                        if (data.connection.status !== 'syncing' && !data.importPending) return;
+                    }
+                } catch {
+                    // Keep the last successful totals visible while the import runs.
+                }
+                refetches += 1;
+                if (!cancelled && (fullRevenueSyncPending || refetches < REVENUE_IMPORT_MAX_REFETCHES)) poll();
+            }, REVENUE_IMPORT_PENDING_REFETCH_MS);
+        };
+        poll();
+        return () => {
+            cancelled = true;
+            if (timer !== undefined) window.clearTimeout(timer);
+        };
+    }, [fullRevenueSyncPending, recentRevenueImportPending, isDemoMode, selectedProject?.id, timeRange, revenueOverviewCurrency]);
 
     useEffect(() => {
         if (!lensReady) return;

@@ -71,7 +71,9 @@ const REPLAY_KINDS = new Set(['screenshots', 'hierarchy', 'rrweb']);
  * Called once per queue / worker instance; BullMQ internally creates two
  * connections per Worker (commands + blocking subscribe).
  */
-export function createBullMQRedisConnection() {
+export function createBullMQRedisConnection(
+    options: { commandTimeout?: number; enableOfflineQueue?: boolean } = {},
+) {
     if (config.REDIS_SENTINEL_HOST) {
         return new IORedis({
             sentinels: [{ host: config.REDIS_SENTINEL_HOST, port: config.REDIS_SENTINEL_PORT ?? 26379 }],
@@ -81,11 +83,13 @@ export function createBullMQRedisConnection() {
             role: 'master',
             maxRetriesPerRequest: null,
             enableReadyCheck: false,
+            ...options,
         });
     }
     return new IORedis(config.REDIS_URL, {
         maxRetriesPerRequest: null,
         enableReadyCheck: false,
+        ...options,
         password: config.REDIS_PASSWORD ?? undefined,
     });
 }

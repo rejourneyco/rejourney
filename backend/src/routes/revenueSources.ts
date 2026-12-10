@@ -5,6 +5,7 @@ import { db, teamMembers } from '../db/client.js';
 import { sessionAuth, requireProjectAccess } from '../middleware/auth.js';
 import { dashboardRateLimiter, writeApiRateLimiter } from '../middleware/rateLimit.js';
 import { auditFromRequest } from '../services/auditLog.js';
+import { getRecentRevenueRefreshPending } from '../services/revenueRefreshQueue.js';
 import {
     configureCustomEventRevenue,
     connectRevenueCatRevenue,
@@ -13,6 +14,7 @@ import {
     disconnectGenericRevenueProvider,
     enqueueGenericRevenueSync,
     excludeRevenueTransaction,
+    getRevenueEventPreview,
     getRevenueOverview,
     listRevenueLedgerEntries,
     restoreRevenueTransaction,
@@ -105,9 +107,38 @@ revenueProjectRouter.get(
             timeRange,
             currency,
             canManage,
+            checkPendingOnly: req.query.refresh === 'status',
         });
 
         res.json(overview);
+    },
+);
+
+revenueProjectRouter.get(
+    '/refresh-status',
+    sessionAuth,
+    dashboardRateLimiter,
+    requireProjectAccess,
+    async (req, res) => {
+        if (!req.project || !req.user) {
+            res.status(401).json({ error: 'Unauthorized' });
+            return;
+        }
+        res.json({ pending: await getRecentRevenueRefreshPending(req.project.id, false) });
+    },
+);
+
+revenueProjectRouter.get(
+    '/event-preview',
+    sessionAuth,
+    dashboardRateLimiter,
+    requireProjectAccess,
+    async (req, res) => {
+        if (!req.project || !req.user) {
+            res.status(401).json({ error: 'Unauthorized' });
+            return;
+        }
+        res.json(await getRevenueEventPreview(req.project.id));
     },
 );
 

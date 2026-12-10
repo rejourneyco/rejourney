@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
     deletes: 0,
     set: vi.fn(async (..._args: unknown[]): Promise<string | null> => 'OK'),
     evalScript: vi.fn(async () => 1),
+    refreshPending: vi.fn(async () => true),
 }));
 
 // A drizzle query chain that resolves to the next queued select result.
@@ -23,6 +24,7 @@ vi.mock('../db/client.js', async () => {
     const schema = await import('../db/schema.js');
     const client = {
         select: vi.fn(() => chain()),
+        selectDistinct: vi.fn(() => chain()),
         execute: vi.fn(async (query: unknown) => {
             mocks.executed.push(query);
             return [];
@@ -42,7 +44,12 @@ vi.mock('../services/clickhouseRevenueEventsSink.js', () => ({
     writeRevenueEventsToClickHouse: vi.fn(async () => undefined),
 }));
 
-const { refreshRecentCustomEventRevenue } = await import('../services/revenueSources.js');
+vi.mock('../services/revenueRefreshQueue.js', () => ({
+    REVENUE_REFRESH_INTERVAL_SECONDS: 60,
+    getRecentRevenueRefreshPending: mocks.refreshPending,
+}));
+
+const { getRevenueOverview, refreshRecentCustomEventRevenue } = await import('../services/revenueSources.js');
 const dialect = new PgDialect();
 
 function connection(status = 'connected') {
@@ -113,5 +120,26 @@ describe('refreshRecentCustomEventRevenue', () => {
 
         expect(await refreshRecentCustomEventRevenue('project-1')).toBe(false);
         expect(mocks.executed).toEqual([]);
+    });
+});
+
+describe('the Rejourney Events revenue overview', () => {
+    it('returns saved totals while a recent import is running without scanning session history', async () => {
+        mocks.selectResults.push([connection()], [{ activeProvider: 'custom_events' }]);
+        const overview = await getRevenueOverview('project-1', { canManage: true, currency: 'usd' });
+
+        expect(overview.activeProvider).toBe('custom_events');
+        expect(overview.importPending).toBe(true);
+        expect(overview.syncPreview).toBeNull();
+        expect(mocks.refreshPending).toHaveBeenLastCalledWith('project-1', true);
+        expect(mocks.executed).toEqual([]);
+        expect(mocks.set).not.toHaveBeenCalled();
+    });
+
+    it('checks the existing import when a viewer re-reads totals instead of queuing another one', async () => {
+        mocks.selectResults.push([connection()], [{ activeProvider: 'custom_events' }]);
+        await getRevenueOverview('project-1', { canManage: true, checkPendingOnly: true });
+
+        expect(mocks.refreshPending).toHaveBeenLastCalledWith('project-1', false);
     });
 });

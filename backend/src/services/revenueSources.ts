@@ -22,6 +22,7 @@ import { encrypt, isEncryptionKeyConfigured, safeDecrypt, safeEncrypt } from './
 import { getUsdRatesByDate, toUsdCents, type UsdRates } from './fxRates.js';
 import { getRedis } from '../db/redis.js';
 import { acquireRedisLease, releaseRedisLease, type RedisLease } from './redisLease.js';
+import { getRecentRevenueRefreshPending, REVENUE_REFRESH_INTERVAL_SECONDS } from './revenueRefreshQueue.js';
 
 // Providers all write into the same generic revenue tables and ClickHouse
 // revenue_events fact table.
@@ -253,10 +254,7 @@ const GENERIC_REVENUE_INCREMENTAL_OVERLAP_MS = 48 * 60 * 60 * 1000;
  * any session still recording or whose events are still being rolled up.
  */
 const REFRESH_IMPORT_WINDOW_MS = 6 * 60 * 60 * 1000;
-const REFRESH_IMPORT_MIN_INTERVAL_SECONDS = 60;
-// The overview waits this long for the import; a slower import answers with
-// importPending so the page reloads once when it has landed.
-const REFRESH_IMPORT_WAIT_MS = 4_000;
+
 /**
  * Custom-event imports for a project (refresh, scheduled, manual, initial) hold this
  * lock, so a delete-and-rebuild never interleaves with a refresh import across pods.
@@ -465,18 +463,32 @@ function defaultProviderStatus(provider: RevenueProvider): RevenueProviderStatus
     };
 }
 
-async function getProviderStatuses(projectId: string): Promise<RevenueProviderStatus[]> {
+async function getOverviewProviderState(projectId: string) {
     const statuses = new Map<RevenueProvider, RevenueProviderStatus>(
         SUPPORTED_REVENUE_PROVIDERS
             .map((provider) => [provider, defaultProviderStatus(provider)]),
     );
 
     const genericConnections = await dbRead
-        .select()
+        .select({
+            provider: projectRevenueConnections.provider,
+            status: projectRevenueConnections.status,
+            externalAccountId: projectRevenueConnections.externalAccountId,
+            externalAccountName: projectRevenueConnections.externalAccountName,
+            createdAt: projectRevenueConnections.createdAt,
+            lastSyncStartedAt: projectRevenueConnections.lastSyncStartedAt,
+            lastSyncCompletedAt: projectRevenueConnections.lastSyncCompletedAt,
+            lastSyncError: projectRevenueConnections.lastSyncError,
+            customEventConfig: projectRevenueConnections.customEventConfig,
+        })
         .from(projectRevenueConnections)
         .where(eq(projectRevenueConnections.projectId, projectId));
 
+    let customEventConfig: CustomRevenueEventConfig | null = null;
     for (const connection of genericConnections) {
+        if (connection.provider === 'custom_events') {
+            customEventConfig = normalizeCustomEventConfig(connection.customEventConfig);
+        }
         if (!isRevenueProvider(connection.provider)) continue;
         statuses.set(connection.provider, {
             ...defaultProviderStatus(connection.provider),
@@ -490,7 +502,7 @@ async function getProviderStatuses(projectId: string): Promise<RevenueProviderSt
         });
     }
 
-    return Array.from(statuses.values());
+    return { providers: Array.from(statuses.values()), customEventConfig };
 }
 
 function parseRevenueTimeRange(timeRange: string | undefined): number | null {
@@ -579,14 +591,14 @@ async function getCurrencySummaries(
 async function getDailyRows(
     projectId: string,
     provider: RevenueProvider | null,
-    selectedCurrency: string | null,
+    currencies: string[],
     currentStartKey: string | null,
 ): Promise<RevenueDailyRow[]> {
-    if (!provider || !selectedCurrency) return [];
+    if (!provider || currencies.length === 0) return [];
     const conditions = [
         eq(projectRevenueDaily.projectId, projectId),
         eq(projectRevenueDaily.sourceProvider, provider),
-        eq(projectRevenueDaily.currency, selectedCurrency),
+        inArray(projectRevenueDaily.currency, currencies),
     ];
     if (currentStartKey) conditions.push(gte(projectRevenueDaily.date, currentStartKey));
 
@@ -633,23 +645,27 @@ async function getDailyRows(
 async function getPreviousGrossByDate(
     projectId: string,
     provider: RevenueProvider | null,
-    selectedCurrency: string,
+    currencies: string[],
     previousStartKey: string | null,
     previousEndKey: string | null,
-): Promise<Array<{ date: string; grossAmountCents: number }> | null> {
+): Promise<Array<{ date: string; currency: string; grossAmountCents: number }> | null> {
     if (!provider || !previousStartKey || !previousEndKey) return null;
 
     const rows = await dbRead
-        .select({ date: projectRevenueDaily.date, grossAmountCents: projectRevenueDaily.grossAmountCents })
+        .select({
+            date: projectRevenueDaily.date,
+            currency: projectRevenueDaily.currency,
+            grossAmountCents: projectRevenueDaily.grossAmountCents,
+        })
         .from(projectRevenueDaily)
         .where(and(
             eq(projectRevenueDaily.projectId, projectId),
             eq(projectRevenueDaily.sourceProvider, provider),
-            eq(projectRevenueDaily.currency, selectedCurrency),
+            inArray(projectRevenueDaily.currency, currencies),
             gte(projectRevenueDaily.date, previousStartKey),
             lt(projectRevenueDaily.date, previousEndKey),
         ));
-    return rows.map((row) => ({ date: row.date, grossAmountCents: numberFromDb(row.grossAmountCents) }));
+    return rows.map((row) => ({ ...row, grossAmountCents: numberFromDb(row.grossAmountCents) }));
 }
 
 async function getPreviousGrossAmountCents(
@@ -1386,12 +1402,7 @@ async function getCustomEventSyncPreview(
     const eventNameArraySql = sql`ARRAY[${sql.join(eventNames.map((eventName) => sql`${eventName}`), sql`, `)}]::text[]`;
     const amountMultiplier = normalizedConfig.amountUnit === 'minor' ? 1 : 100;
     const previewQuery = await dbRead.execute(sql`
-        WITH project_sessions AS (
-          SELECT id, events
-          FROM ${sessions}
-          WHERE ${sessions.projectId} = ${projectId}
-        ),
-        event_rows AS (
+        WITH event_rows AS (
           SELECT
             s.id AS session_id,
             lower(COALESCE(NULLIF(event->>'name', ''), NULLIF(event->>'type', ''))) AS event_name,
@@ -1403,8 +1414,9 @@ async function getCustomEventSyncPreview(
               WHEN jsonb_typeof(event->'payload') = 'string' THEN (event->>'payload')::jsonb
               ELSE '{}'::jsonb
             END AS props
-          FROM project_sessions s
+          FROM ${sessions} s
           CROSS JOIN LATERAL jsonb_array_elements(s.events) AS events(event)
+          WHERE s.project_id = ${projectId}
         ),
         matched AS (
           SELECT
@@ -1421,7 +1433,7 @@ async function getCustomEventSyncPreview(
           WHERE event_name = ANY(${eventNameArraySql})
         )
         SELECT
-          (SELECT COUNT(*)::int FROM project_sessions) AS scanned_session_count,
+          (SELECT COUNT(*)::int FROM ${sessions} WHERE ${sessions.projectId} = ${projectId}) AS scanned_session_count,
           COUNT(DISTINCT session_id)::int AS matched_session_count,
           COUNT(*)::int AS matched_event_count,
           COUNT(*) FILTER (
@@ -1505,7 +1517,7 @@ export async function refreshRecentCustomEventRevenue(projectId: string): Promis
             `revenue:refresh-import:${projectId}`,
             '1',
             'EX',
-            REFRESH_IMPORT_MIN_INTERVAL_SECONDS,
+            REVENUE_REFRESH_INTERVAL_SECONDS,
             'NX',
         );
         if (claimed !== 'OK') return false;
@@ -1534,6 +1546,7 @@ type RatesByDate = Map<string, UsdRates>;
 
 /** Converts at the rates of `date`; records the currency when they do not cover it. */
 function usdCentsOn(date: string, cents: number, currency: string, rates: RatesByDate, unconverted?: Set<string>): number {
+    if (currency === 'usd' || cents === 0) return cents;
     const dayRates = rates.get(date);
     const usd = dayRates ? toUsdCents(cents, currency, dayRates) : null;
     if (usd === null) unconverted?.add(currency);
@@ -1623,44 +1636,49 @@ async function getUsdTotalInputs(
     currencies: string[],
     bounds: ReturnType<typeof buildRevenueDateBounds>,
 ) {
-    const [perCurrency, exclusions] = await Promise.all([
-        Promise.all(currencies.map(async (currency) => ({
-            currency,
-            daily: await getDailyRows(projectId, provider, currency, bounds.currentStartKey),
-            previous: await getPreviousGrossByDate(projectId, provider, currency, bounds.previousStartKey, bounds.previousEndKey),
-        }))),
+    const [dailyRows, previousRows, exclusions] = await Promise.all([
+        getDailyRows(projectId, provider, currencies, bounds.currentStartKey),
+        getPreviousGrossByDate(projectId, provider, currencies, bounds.previousStartKey, bounds.previousEndKey),
         getExclusionsByCurrencyAndDate(projectId, provider, currencies),
     ]);
-    const dates = new Set<string>(exclusions.map((row) => row.date));
-    for (const { daily, previous } of perCurrency) {
-        for (const row of daily) dates.add(row.date);
-        for (const row of previous ?? []) dates.add(row.date);
+    const perCurrency = new Map(currencies.map((currency) => [currency, {
+        currency,
+        daily: [] as RevenueDailyRow[],
+        previous: previousRows ? [] as Array<{ date: string; grossAmountCents: number }> : null,
+    }]));
+    const dates = new Set(exclusions.filter((row) => row.currency !== 'usd' && row.netAmountCents !== 0).map((row) => row.date));
+    for (const row of dailyRows) {
+        perCurrency.get(row.currency)?.daily.push(row);
+        if (row.currency !== 'usd' && (row.grossAmountCents || row.refundAmountCents || row.feeAmountCents || row.netAmountCents)) {
+            dates.add(row.date);
+        }
     }
-    return { perCurrency, exclusions, dates };
+    for (const row of previousRows ?? []) {
+        perCurrency.get(row.currency)?.previous?.push(row);
+        if (row.currency !== 'usd' && row.grossAmountCents !== 0) dates.add(row.date);
+    }
+    return { perCurrency: [...perCurrency.values()], exclusions, dates };
 }
 
 export async function getRevenueOverview(
     projectId: string,
-    options: { timeRange?: string; currency?: string | null; canManage: boolean },
+    options: { timeRange?: string; currency?: string | null; canManage: boolean; checkPendingOnly?: boolean },
 ): Promise<RevenueOverview> {
-    const providers = await getProviderStatuses(projectId);
-    const activeProvider = await getActiveProvider(projectId);
+    const [{ providers, customEventConfig }, activeProvider] = await Promise.all([
+        getOverviewProviderState(projectId),
+        getActiveProvider(projectId),
+    ]);
     const activeStatus = activeProvider
         ? providers.find((provider) => provider.provider === activeProvider) ?? defaultProviderStatus(activeProvider)
         : defaultProviderStatus('custom_events');
 
-    let importPending = false;
-    if (activeProvider === 'custom_events') {
-        // Wait briefly so this response already has new purchases; a slower import
-        // finishes in the background and the page reloads once it is done.
-        const refresh = refreshRecentCustomEventRevenue(projectId).then(() => true);
-        importPending = !(await Promise.race([refresh, new Promise<boolean>((resolve) => setTimeout(() => resolve(false), REFRESH_IMPORT_WAIT_MS))]));
-    }
+    const importPending = activeProvider === 'custom_events' && customEventConfig
+        && (activeStatus.status === 'connected' || activeStatus.status === 'error')
+        ? getRecentRevenueRefreshPending(projectId, !options.checkPendingOnly)
+        : Promise.resolve(false);
 
     const bounds = buildRevenueDateBounds(options.timeRange);
     const currencies = await getCurrencySummaries(projectId, activeProvider, bounds.currentStartKey);
-    const customConnection = await getProviderConnection(projectId, 'custom_events');
-    const customEventConfig = normalizeCustomEventConfig(customConnection?.customEventConfig);
     const requestedCurrency = options.currency?.trim().toLowerCase() || null;
     const wantsUsdTotal = requestedCurrency === USD_TOTAL_CURRENCY;
     const configuredCurrency = activeProvider === 'custom_events' ? customEventConfig?.defaultCurrency ?? null : null;
@@ -1704,14 +1722,12 @@ export async function getRevenueOverview(
             unconvertedCurrencies: [...unconverted],
         };
     } else {
-        daily = await getDailyRows(projectId, activeProvider, selectedCurrency, bounds.currentStartKey);
-        previousGrossAmountCents = await getPreviousGrossAmountCents(
-            projectId,
-            activeProvider,
-            selectedCurrency,
-            bounds.previousStartKey,
-            bounds.previousEndKey,
-        );
+        [daily, previousGrossAmountCents] = await Promise.all([
+            getDailyRows(projectId, activeProvider, selectedCurrency ? [selectedCurrency] : [], bounds.currentStartKey),
+            getPreviousGrossAmountCents(
+                projectId, activeProvider, selectedCurrency, bounds.previousStartKey, bounds.previousEndKey,
+            ),
+        ]);
     }
 
     const summary = daily.reduce(
@@ -1744,13 +1760,12 @@ export async function getRevenueOverview(
         },
     );
 
-    const syncPreview = activeProvider === 'custom_events'
-        ? await getCustomEventSyncPreview(projectId, customEventConfig)
-        : null;
     // Book entries keep their own currency; the USD view lists them all.
-    const manualEntries = await getManualRevenueEntries(projectId, activeProvider, usdConversion ? null : selectedCurrency);
-    const exclusionSummary = usdExclusionSummary
-        ?? await getRevenueExclusionSummary(projectId, activeProvider, selectedCurrency);
+    const [manualEntries, exclusionSummary, refreshPending] = await Promise.all([
+        getManualRevenueEntries(projectId, activeProvider, usdConversion ? null : selectedCurrency),
+        usdExclusionSummary ?? getRevenueExclusionSummary(projectId, activeProvider, selectedCurrency),
+        importPending,
+    ]);
     const grossChangePercent = previousGrossAmountCents && previousGrossAmountCents > 0
         ? ((summary.grossAmountCents - previousGrossAmountCents) / previousGrossAmountCents) * 100
         : null;
@@ -1758,14 +1773,14 @@ export async function getRevenueOverview(
     return {
         configured: activeProvider ? activeStatus.configured : providers.some((provider) => provider.configured),
         activeProvider,
-        importPending,
+        importPending: refreshPending,
         providers,
         connection: {
             ...activeStatus,
             canManage: options.canManage,
         },
         customEventConfig,
-        syncPreview,
+        syncPreview: null,
         manualEntries,
         exclusionSummary,
         currencies,
@@ -1778,6 +1793,11 @@ export async function getRevenueOverview(
         },
         daily,
     };
+}
+
+export async function getRevenueEventPreview(projectId: string): Promise<RevenueSyncPreview | null> {
+    const connection = await getProviderConnection(projectId, 'custom_events');
+    return getCustomEventSyncPreview(projectId, normalizeCustomEventConfig(connection?.customEventConfig));
 }
 
 async function getProviderConnection(projectId: string, provider: RevenueProvider) {

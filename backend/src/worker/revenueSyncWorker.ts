@@ -10,7 +10,10 @@ import { pool } from '../db/client.js';
 import { closeRedis, initRedis } from '../db/redis.js';
 import { logger } from '../logger.js';
 import { pingWorker } from '../services/monitoring.js';
+import { createArtifactBullWorker } from '../services/artifactBullQueue.js';
+import { REVENUE_REFRESH_QUEUE, type RevenueRefreshJob } from '../services/revenueRefreshQueue.js';
 import {
+    refreshRecentCustomEventRevenue,
     startRevenueSourceSyncScheduler,
     stopRevenueSourceSyncScheduler,
 } from '../services/revenueSources.js';
@@ -20,6 +23,7 @@ const HEARTBEAT_INTERVAL_MS = 60_000;
 
 let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
 let isShuttingDown = false;
+let refreshWorker: ReturnType<typeof createArtifactBullWorker<RevenueRefreshJob>> | undefined;
 
 function errorMessage(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
@@ -42,6 +46,9 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
         heartbeatInterval = null;
     }
     stopRevenueSourceSyncScheduler();
+    await refreshWorker?.close().catch((err) => {
+        logger.warn({ err }, 'Unable to close the revenue refresh worker');
+    });
 
     await Promise.allSettled([
         closeRedis(),
@@ -55,6 +62,9 @@ async function startRevenueSyncWorker(): Promise<void> {
     await initRedis();
 
     startRevenueSourceSyncScheduler();
+    refreshWorker = createArtifactBullWorker<RevenueRefreshJob>(REVENUE_REFRESH_QUEUE, async (job) => {
+        await refreshRecentCustomEventRevenue(job.data.projectId);
+    }, 1);
     await sendHeartbeat();
     heartbeatInterval = setInterval(() => {
         void sendHeartbeat();
