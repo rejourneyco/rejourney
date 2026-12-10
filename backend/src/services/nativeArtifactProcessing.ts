@@ -28,6 +28,7 @@ export type InspectedJsonArtifact = {
 };
 
 type ReplayNativeBinding = {
+    sampleResearchFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer>;
     compressResearchGzip?: (input: Buffer) => Promise<Buffer>;
     buildResearchZip?: (files: { name: string; buffer: Buffer }[], store: boolean) => Promise<Buffer>;
     computeMobileAttentionTouchScores?: (
@@ -126,4 +127,16 @@ export function buildNativeResearchZip(
 export function compressNativeResearchGzip(input: Buffer): Promise<Buffer> | undefined {
     if (input.length < 128 * 1024 || process.env.RJ_NATIVE_RESEARCH_GZIP === 'false') return undefined;
     return loadBinding()?.compressResearchGzip?.(input);
+}
+
+export function sampleNativeResearchFeatureGrid(
+    pixels: Uint8Array,
+    width: number,
+    height: number,
+    columns: number,
+    rows: number,
+): Promise<Buffer> | undefined {
+    if (pixels.length < 300 * 1024 || process.env.RJ_NATIVE_RESEARCH_GRID === 'false') return undefined;
+    const buffer = Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength);
+    return loadBinding()?.sampleResearchFeatureGrid?.(buffer, width, height, columns, rows);
 }

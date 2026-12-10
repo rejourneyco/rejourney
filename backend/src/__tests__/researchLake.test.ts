@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
@@ -141,7 +142,7 @@ describe('research lake anonymized payload shape', () => {
         expect(__researchLakeTestInternals.containsIdentifierRisk({ device_id: 'device-123' })).toBe(true);
     });
 
-    it('extracts portrait-phone screenshot feature grids without storing raw pixels', () => {
+    it('extracts portrait-phone screenshot feature grids without storing raw pixels', async () => {
         const width = 64;
         const height = 128;
         const data = Buffer.alloc(width * height * 4);
@@ -156,7 +157,7 @@ describe('research lake anonymized payload shape', () => {
         }
 
         const jpegFrame = jpeg.encode({ data, width, height }, 80).data;
-        const features = __researchLakeTestInternals.imageFeatureGrid(jpegFrame);
+        const features = await __researchLakeTestInternals.imageFeatureGrid(jpegFrame);
 
         expect(features).not.toBeNull();
         expect(features?.width).toBe(width);
@@ -171,6 +172,24 @@ describe('research lake anonymized payload shape', () => {
         expect(features?.lumaGrid.every((value) => value >= 0 && value <= 15)).toBe(true);
         expect(features?.edgeGrid.every((value) => value >= 0 && value <= 15)).toBe(true);
         expect(features?.lumaGrid.at(-1)).toBeGreaterThan(0);
+    });
+
+    it('matches the established feature signature for an odd-sized RGB screenshot', async () => {
+        const width = 321;
+        const height = 479;
+        const data = Buffer.alloc(width * height * 4);
+        for (let index = 0; index < width * height; index += 1) {
+            const offset = index * 4;
+            data[offset] = (index * 71) % 256;
+            data[offset + 1] = (index * 37 + Math.floor(index / width)) % 256;
+            data[offset + 2] = (index * 17) % 256;
+            data[offset + 3] = 255;
+        }
+        const { data: frame } = jpeg.encode({ width, height, data }, 82);
+        const features = await __researchLakeTestInternals.imageFeatureGrid(frame);
+        expect(features?.featureGridStatus).toBe('ok');
+        expect(createHash('sha256').update(features!.signature).digest('hex'))
+            .toBe('63130a788084dfac03499b0d7e80e07787f7001d55b0f959b596266570151611');
     });
 
     it('selects one replay grid contract for phones and tablets by orientation', () => {

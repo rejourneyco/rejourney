@@ -1,4 +1,4 @@
-import { buildNativeResearchZip, compressNativeResearchGzip } from './nativeArtifactProcessing.js';
+import { buildNativeResearchZip, compressNativeResearchGzip, sampleNativeResearchFeatureGrid } from './nativeArtifactProcessing.js';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { gzip } from 'node:zlib';
@@ -14,6 +14,7 @@ import { logger } from '../logger.js';
 import { claimOwner, isPrimaryShard } from '../utils/workerShard.js';
 import { prefetchInOrder } from '../utils/prefetchInOrder.js';
 import { ByteBudgetCache } from '../utils/byteBudgetCache.js';
+import { setBoundedMapEntry } from '../utils/boundedMap.js';
 import { withResearchLakeSectionLock } from './researchLakeSectionLock.js';
 import { extractFramesFromArchive, type ExtractedFrame } from './screenshotFrames.js';
 import {
@@ -92,7 +93,7 @@ const RESEARCH_V2_IDLE_ROUND_WAIT_MS = 20_000;
 
 const require = createRequire(import.meta.url);
 const jpeg = require('jpeg-js') as {
-    decode: (buffer: Buffer, options?: { maxMemoryUsageInMB?: number }) => {
+    decode: (buffer: Buffer, options?: { maxMemoryUsageInMB?: number; formatAsRGBA?: boolean }) => {
         width: number;
         height: number;
         data: Uint8Array;
@@ -1904,70 +1905,95 @@ function quantizeColor(r: number, g: number, b: number): number {
     return 6;
 }
 
-function imageFeatureGrid(buffer: Buffer): ScreenshotFeatureGrid | null {
+async function sampleScreenshotCells(
+    decoded: { width: number; height: number; data: Uint8Array },
+    gridSpec: FeatureGridSpec,
+): Promise<{ lumaGrid: number[]; edgeGrid: number[]; colorGrid: number[] }> {
+    const { width, height, data } = decoded;
+    const { columns, rows } = gridSpec;
+    const native = sampleNativeResearchFeatureGrid(data, width, height, columns, rows);
+    if (native) {
+        try {
+            const packed = await native;
+            const cells = columns * rows;
+            if (packed.length === cells * 3) {
+                return {
+                    lumaGrid: Array.from(packed.subarray(0, cells)),
+                    edgeGrid: Array.from(packed.subarray(cells, 2 * cells)),
+                    colorGrid: Array.from(packed.subarray(2 * cells)),
+                };
+            }
+        } catch (err) {
+            logger.warn({ err }, 'Rust screenshot feature sampling failed, using the JavaScript sampler');
+        }
+    }
+    const lumaGrid: number[] = [];
+    const edgeGrid: number[] = [];
+    const colorGrid: number[] = [];
+    for (let gy = 0; gy < gridSpec.rows; gy++) {
+        for (let gx = 0; gx < gridSpec.columns; gx++) {
+            const x0 = Math.min(decoded.width - 1, Math.floor((gx * decoded.width) / gridSpec.columns));
+            const y0 = Math.min(decoded.height - 1, Math.floor((gy * decoded.height) / gridSpec.rows));
+            const x1 = Math.min(
+                decoded.width,
+                Math.max(x0 + 1, Math.floor(((gx + 1) * decoded.width) / gridSpec.columns)),
+            );
+            const y1 = Math.min(
+                decoded.height,
+                Math.max(y0 + 1, Math.floor(((gy + 1) * decoded.height) / gridSpec.rows)),
+            );
+            const stepX = Math.max(1, Math.floor((x1 - x0) / 12));
+            const stepY = Math.max(1, Math.floor((y1 - y0) / 12));
+            let lumaSum = 0;
+            let edgeSum = 0;
+            let rSum = 0;
+            let gSum = 0;
+            let bSum = 0;
+            let samples = 0;
+
+            for (let y = y0; y < y1; y += stepY) {
+                for (let x = x0; x < x1; x += stepX) {
+                    const offset = (y * decoded.width + x) * 3;
+                    const r = decoded.data[offset] ?? 0;
+                    const g = decoded.data[offset + 1] ?? 0;
+                    const b = decoded.data[offset + 2] ?? 0;
+                    const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    lumaSum += luma;
+                    rSum += r;
+                    gSum += g;
+                    bSum += b;
+                    samples++;
+
+                    const rightX = Math.min(decoded.width - 1, x + stepX);
+                    const downY = Math.min(decoded.height - 1, y + stepY);
+                    const rightOffset = (y * decoded.width + rightX) * 3;
+                    const downOffset = (downY * decoded.width + x) * 3;
+                    const rightLuma = 0.2126 * (decoded.data[rightOffset] ?? 0)
+                        + 0.7152 * (decoded.data[rightOffset + 1] ?? 0)
+                        + 0.0722 * (decoded.data[rightOffset + 2] ?? 0);
+                    const downLuma = 0.2126 * (decoded.data[downOffset] ?? 0)
+                        + 0.7152 * (decoded.data[downOffset + 1] ?? 0)
+                        + 0.0722 * (decoded.data[downOffset + 2] ?? 0);
+                    edgeSum += (Math.abs(luma - rightLuma) + Math.abs(luma - downLuma)) / 2;
+                }
+            }
+
+            const divisor = Math.max(1, samples);
+            lumaGrid.push(quantizeByte(lumaSum / divisor));
+            edgeGrid.push(quantizeByte(edgeSum / divisor));
+            colorGrid.push(quantizeColor(rSum / divisor, gSum / divisor, bSum / divisor));
+        }
+    }
+    return { lumaGrid, edgeGrid, colorGrid };
+}
+
+async function imageFeatureGrid(buffer: Buffer): Promise<ScreenshotFeatureGrid | null> {
     try {
-        const decoded = jpeg.decode(buffer, { maxMemoryUsageInMB: JPEG_MAX_MEMORY_MB });
+        const decoded = jpeg.decode(buffer, { maxMemoryUsageInMB: JPEG_MAX_MEMORY_MB, formatAsRGBA: false });
         if (!decoded.width || !decoded.height || decoded.data.length === 0) return null;
 
         const gridSpec = visualGridSpecForDimensions(decoded.width, decoded.height);
-        const lumaGrid: number[] = [];
-        const edgeGrid: number[] = [];
-        const colorGrid: number[] = [];
-        for (let gy = 0; gy < gridSpec.rows; gy++) {
-            for (let gx = 0; gx < gridSpec.columns; gx++) {
-                const x0 = Math.min(decoded.width - 1, Math.floor((gx * decoded.width) / gridSpec.columns));
-                const y0 = Math.min(decoded.height - 1, Math.floor((gy * decoded.height) / gridSpec.rows));
-                const x1 = Math.min(
-                    decoded.width,
-                    Math.max(x0 + 1, Math.floor(((gx + 1) * decoded.width) / gridSpec.columns)),
-                );
-                const y1 = Math.min(
-                    decoded.height,
-                    Math.max(y0 + 1, Math.floor(((gy + 1) * decoded.height) / gridSpec.rows)),
-                );
-                const stepX = Math.max(1, Math.floor((x1 - x0) / 12));
-                const stepY = Math.max(1, Math.floor((y1 - y0) / 12));
-                let lumaSum = 0;
-                let edgeSum = 0;
-                let rSum = 0;
-                let gSum = 0;
-                let bSum = 0;
-                let samples = 0;
-
-                for (let y = y0; y < y1; y += stepY) {
-                    for (let x = x0; x < x1; x += stepX) {
-                        const offset = (y * decoded.width + x) * 4;
-                        const r = decoded.data[offset] ?? 0;
-                        const g = decoded.data[offset + 1] ?? 0;
-                        const b = decoded.data[offset + 2] ?? 0;
-                        const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        lumaSum += luma;
-                        rSum += r;
-                        gSum += g;
-                        bSum += b;
-                        samples++;
-
-                        const rightX = Math.min(decoded.width - 1, x + stepX);
-                        const downY = Math.min(decoded.height - 1, y + stepY);
-                        const rightOffset = (y * decoded.width + rightX) * 4;
-                        const downOffset = (downY * decoded.width + x) * 4;
-                        const rightLuma = 0.2126 * (decoded.data[rightOffset] ?? 0)
-                            + 0.7152 * (decoded.data[rightOffset + 1] ?? 0)
-                            + 0.0722 * (decoded.data[rightOffset + 2] ?? 0);
-                        const downLuma = 0.2126 * (decoded.data[downOffset] ?? 0)
-                            + 0.7152 * (decoded.data[downOffset + 1] ?? 0)
-                            + 0.0722 * (decoded.data[downOffset + 2] ?? 0);
-                        edgeSum += (Math.abs(luma - rightLuma) + Math.abs(luma - downLuma)) / 2;
-                    }
-                }
-
-                const divisor = Math.max(1, samples);
-                lumaGrid.push(quantizeByte(lumaSum / divisor));
-                edgeGrid.push(quantizeByte(edgeSum / divisor));
-                colorGrid.push(quantizeColor(rSum / divisor, gSum / divisor, bSum / divisor));
-            }
-        }
-
+        const { lumaGrid, edgeGrid, colorGrid } = await sampleScreenshotCells(decoded, gridSpec);
         const signature = [
             decoded.width,
             decoded.height,
@@ -2529,6 +2555,7 @@ async function buildScreenshotVisualRows(
     const frames: ResearchUiFrameRow[] = [];
     const skeleton: ResearchUiElementRow[] = [];
     let sessionFrameIndex = 0;
+    const recentFeatures = new Map<string, ScreenshotFeatureGrid | null>();
     let previousLumaGrid: number[] | null = null;
     const sessionStartMs = session.started_at.getTime();
     const sessionEndMs = session.ended_at?.getTime() ?? null;
@@ -2560,11 +2587,16 @@ async function buildScreenshotVisualRows(
         ));
 
         for (const frame of boundedFrames) {
-            const features = imageFeatureGrid(frame.data);
+            const fingerprint = hmacBuffer(`${projectKey}:source-frame`, frame.data, 64);
+            let features = recentFeatures.get(fingerprint);
+            if (features === undefined) {
+                features = await imageFeatureGrid(frame.data);
+                setBoundedMapEntry(recentFeatures, fingerprint, features, 16);
+            }
             const elapsedMsBucket = bucketTimestampElapsedMs(frame.timestamp, session);
             const nearestInteraction = nearestInteractionAt(elapsedMsBucket);
             const screenKey = nearestInteraction?.screen_key ?? fallbackScreenKey(projectKey);
-            const sourceFrameDigestKey = hmacBuffer(`${projectKey}:source-frame`, frame.data, 24);
+            const sourceFrameDigestKey = fingerprint.slice(0, 24);
             const visualSignatureKey = hmac(`${projectKey}:visual:${features?.signature ?? sourceFrameDigestKey}`, 24);
             const frameKey = hmac(`${projectKey}:screenshot-frame:${artifactIndex}:${frame.index}:${frame.timestamp}:${sourceFrameDigestKey}`, 24);
 

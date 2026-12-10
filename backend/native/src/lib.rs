@@ -2,6 +2,7 @@ mod archive;
 mod attention;
 mod clock_scan;
 mod event_summary;
+mod feature_grid;
 mod research_archive;
 
 pub use attention::compute_mobile_attention_touch_scores;
@@ -211,4 +212,49 @@ impl Task for CompressResearchGzip {
 #[napi]
 pub fn compress_research_gzip(input: Buffer) -> AsyncTask<CompressResearchGzip> {
     AsyncTask::new(CompressResearchGzip(input))
+}
+
+pub struct ResearchFeatureGrid {
+    pixels: Buffer,
+    width: u32,
+    height: u32,
+    columns: u32,
+    rows: u32,
+}
+
+impl Task for ResearchFeatureGrid {
+    type Output = Vec<u8>;
+    type JsValue = Buffer;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        feature_grid::sample_rgb(
+            &self.pixels,
+            self.width as usize,
+            self.height as usize,
+            self.columns as usize,
+            self.rows as usize,
+        )
+        .map_err(|error| Error::from_reason(error.to_string()))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(Buffer::from(output))
+    }
+}
+
+#[napi]
+pub fn sample_research_feature_grid(
+    pixels: Buffer,
+    width: u32,
+    height: u32,
+    columns: u32,
+    rows: u32,
+) -> AsyncTask<ResearchFeatureGrid> {
+    AsyncTask::new(ResearchFeatureGrid {
+        pixels,
+        width,
+        height,
+        columns,
+        rows,
+    })
 }
