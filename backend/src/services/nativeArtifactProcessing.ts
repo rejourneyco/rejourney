@@ -17,6 +17,7 @@ export type NativeScreenshotArchive = {
 export type InspectedJsonArtifact = {
     inflated?: Buffer;
     mayHaveFutureTimestamp: boolean;
+    rrwebEventCount?: number;
 };
 
 type ReplayNativeBinding = {
@@ -24,7 +25,8 @@ type ReplayNativeBinding = {
     inspectIngestJsonArtifact?: (
         input: Buffer,
         maxOutputBytes: number,
-        futureTimestampThreshold?: number,
+        futureTimestampThreshold: number,
+        verifyRrweb: boolean,
     ) => Promise<InspectedJsonArtifact>;
 };
 
@@ -56,8 +58,9 @@ export function extractNativeScreenshotArchive(
 export function inspectNativeIngestJsonArtifact(
     input: Buffer,
     maxOutputBytes: number,
-    futureTimestampThreshold?: number,
+    futureTimestampThreshold: number,
+    verifyRrweb = false,
 ): Promise<InspectedJsonArtifact> | undefined {
     if (process.env.RJ_NATIVE_EVENT_CLOCK_SCAN === 'false') return undefined;
-    return loadBinding()?.inspectIngestJsonArtifact?.(input, maxOutputBytes, futureTimestampThreshold);
+    return loadBinding()?.inspectIngestJsonArtifact?.(input, maxOutputBytes, futureTimestampThreshold, verifyRrweb);
 }

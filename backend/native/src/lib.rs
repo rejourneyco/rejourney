@@ -1,5 +1,6 @@
 mod archive;
 mod clock_scan;
+mod rrweb;
 
 use napi::{
     Env, Error, Result, Task,
@@ -67,12 +68,14 @@ pub fn extract_screenshot_archive(
 pub struct InspectedJsonArtifact {
     pub inflated: Option<Buffer>,
     pub may_have_future_timestamp: bool,
+    pub rrweb_event_count: Option<u32>,
 }
 
 pub struct InspectJsonArtifact {
     input: Buffer,
     maximum_output: u32,
     future_threshold: Option<f64>,
+    verify_rrweb: bool,
 }
 
 impl Task for InspectJsonArtifact {
@@ -86,15 +89,23 @@ impl Task for InspectJsonArtifact {
             .then(|| archive::inflate_gzip(&self.input, self.maximum_output))
             .transpose()
             .map_err(|error| Error::from_reason(error.to_string()))?;
-        let may_have_future_timestamp = self.future_threshold.is_some_and(|threshold| {
-            clock_scan::may_contain_future_timestamp(
-                inflated.as_deref().unwrap_or(&self.input),
-                threshold,
-            )
-        });
+        let bytes = inflated.as_deref().unwrap_or(&self.input);
+        let may_have_future_timestamp = self
+            .future_threshold
+            .is_some_and(|threshold| clock_scan::may_contain_future_timestamp(bytes, threshold));
+        let rrweb_event_count = if self.verify_rrweb && !may_have_future_timestamp {
+            rrweb::event_count(bytes)
+        } else {
+            None
+        };
         Ok(InspectedJsonArtifact {
-            inflated: inflated.map(Buffer::from),
+            inflated: if rrweb_event_count.is_none() {
+                inflated.map(Buffer::from)
+            } else {
+                None
+            },
             may_have_future_timestamp,
+            rrweb_event_count,
         })
     }
 
@@ -108,10 +119,12 @@ pub fn inspect_ingest_json_artifact(
     input: Buffer,
     maximum_output: u32,
     future_threshold: Option<f64>,
+    verify_rrweb: bool,
 ) -> AsyncTask<InspectJsonArtifact> {
     AsyncTask::new(InspectJsonArtifact {
         input,
         maximum_output,
         future_threshold,
+        verify_rrweb,
     })
 }

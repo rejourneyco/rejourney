@@ -217,6 +217,24 @@ describe('artifactPayloadClockNormalization', () => {
         }
     });
 
+    it('keeps large canonical replay verification and legacy timestamp compatibility', async () => {
+        const timestamp = SERVER_NOW.getTime() - 1200;
+        const base = { kind: 'rrweb', projectId: 'project', s3Key: 'rrweb.json.gz', session: { startedAt: SERVER_NOW }, verifyRrweb: true };
+        const events = Array.from({ length: 30 }, () => ({ timestamp, data: { text: 'data'.repeat(400) } }));
+        const canonical = await normalizeArtifactPayloadClockFieldsInStorage({
+            ...base, data: gzipSync(JSON.stringify({ format: 'rrweb', events })),
+        });
+        expect(canonical.normalized).toBe(false);
+        expect(canonical.verifiedRrwebEventCount ?? (canonical.parsed as { events: unknown[] }).events.length).toBe(events.length);
+
+        const legacyEvents = events.map((event) => ({ ...event, timestamp: String(event.timestamp) }));
+        const legacy = await normalizeArtifactPayloadClockFieldsInStorage({
+            ...base, data: gzipSync(JSON.stringify(legacyEvents)),
+        });
+        expect(legacy.verifiedRrwebEventCount).toBeUndefined();
+        expect(legacy.parsed).toEqual(legacyEvents);
+    });
+
     it('rewrites normalized payloads back to gzipped S3 objects when the key is gzipped', async () => {
         uploadToS3ForArtifactMock.mockClear();
         const payload = {

@@ -240,12 +240,13 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
             data,
             endpointId: context.artifact.endpointId,
             kind: 'rrweb',
+            verifyRrweb: true,
             log: context.log,
             projectId: context.projectId,
             s3Key: context.s3Key,
             session: context.session,
         });
-        const eventCount = validateRrwebArtifactPayload(
+        const eventCount = normalized.verifiedRrwebEventCount ?? validateRrwebArtifactPayload(
             normalized.data,
             context.s3Key,
             normalized.parsed ?? undefined,
