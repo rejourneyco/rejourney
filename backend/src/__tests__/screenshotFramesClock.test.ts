@@ -130,7 +130,7 @@ describe('screenshot frame clock normalization', () => {
 
     it('reuses frames when verifying a normalized legacy archive from storage', async () => {
         const archive = tarGzipFile(`${rawSessionStartMs}_1_500.jpeg`, jpeg);
-        vi.mocked(uploadToS3ForArtifact).mockResolvedValueOnce({ success: true });
+        vi.mocked(uploadToS3ForArtifact).mockResolvedValueOnce({ success: true, endpointId: 'endpoint' });
         const normalized = await normalizeScreenshotArchiveClockFieldsInStorage({
             data: archive,
             projectId: 'project',
