@@ -1045,10 +1045,11 @@ export async function downloadFromS3(
     key: string
 ): Promise<Buffer | null> {
     const buffer = await downloadRawFromS3(endpointId, key);
-    if (!buffer) {
-        return null;
-    }
+    return buffer ? decodeDownloadedArtifact(buffer, key) : null;
+}
 
+/** Apply the same decoding rules after a caller has inspected raw storage bytes. */
+export async function decodeDownloadedArtifact(buffer: Buffer, key: string): Promise<Buffer> {
     if (key.endsWith('.gz')) {
         try {
             return await decodeArtifactBytes(buffer);

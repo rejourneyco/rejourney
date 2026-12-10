@@ -1,12 +1,13 @@
 import { eq, sql } from 'drizzle-orm';
 import { gunzipSync } from 'zlib';
 import { db, recordingArtifacts, sessions } from '../db/client.js';
-import { downloadFromS3ForArtifact } from '../db/s3.js';
+import { decodeDownloadedArtifact, downloadFromS3ForArtifact, downloadRawFromS3ForArtifact } from '../db/s3.js';
 import { logger } from '../logger.js';
 import { ensureHierarchyArtifactCompressed } from './hierarchyArtifactCompression.js';
 import { summarizeEventsArtifact } from './ingestEventArtifactProcessor.js';
 import { processAnrsArtifact, processCrashesArtifact } from './ingestFaultArtifactProcessors.js';
 import { processRecoveredReplayArtifact } from './ingestReplayArtifactProcessor.js';
+import { summarizeNativeBinaryScreenshotArchive } from './nativeArtifactProcessing.js';
 import { normalizeScreenshotArchiveClockFieldsInStorage } from './screenshotFrames.js';
 import { runArtifactCompletionEffects } from './artifactCompletionEffects.js';
 import { canOpenReplayFromSessionFields } from './replayAvailability.js';
@@ -110,7 +111,7 @@ function validateRrwebArtifactPayload(
 
 export const artifactProcessors: Record<string, ArtifactProcessor> = {
     events: async (context) => {
-        const data = await downloadFromS3ForArtifact(context.projectId, context.s3Key, context.artifact.endpointId);
+        const data = await downloadRawFromS3ForArtifact(context.projectId, context.s3Key, context.artifact.endpointId);
         if (!data) throw new Error('Artifact payload missing from S3 for events');
         const normalized = await normalizeArtifactPayloadClockFieldsInStorage({
             artifactId: context.job.artifactId,
@@ -126,7 +127,7 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
         const summary = normalized.numericEventSummary ?? summarizeEventsArtifact(normalized.data, normalized.parsed ?? undefined);
         return {
             ...summary,
-            sizeBytes: normalized.uploadedSizeBytes ?? normalized.data.length,
+            sizeBytes: normalized.uploadedSizeBytes ?? (context.s3Key.endsWith('.gz') ? normalized.decodedSizeBytes ?? data.length : data.length),
         };
     },
     crashes: async (context) => {
@@ -179,9 +180,12 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
         return { sizeBytes: normalized.uploadedSizeBytes ?? normalized.data.length };
     },
     screenshots: async (context) => {
-        const data = await downloadFromS3ForArtifact(context.projectId, context.s3Key, context.artifact.endpointId);
-        if (!data) throw new Error('Artifact payload missing from S3 for screenshots');
-        const normalized = await normalizeScreenshotArchiveClockFieldsInStorage({
+        const stored = await downloadRawFromS3ForArtifact(context.projectId, context.s3Key, context.artifact.endpointId);
+        if (!stored) throw new Error('Artifact payload missing from S3 for screenshots');
+        const summary = await summarizeNativeBinaryScreenshotArchive(stored)?.catch(() => null);
+        // Keep the full archive path for legacy TAR normalization and unusual binary bundles.
+        const data = summary ? stored : await decodeDownloadedArtifact(stored, context.s3Key);
+        const normalized = summary ? undefined : await normalizeScreenshotArchiveClockFieldsInStorage({
             artifactId: context.job.artifactId,
             data,
             endpointId: context.artifact.endpointId,
@@ -192,14 +196,16 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
         });
         await processRecoveredReplayArtifact({
             artifactId: context.job.artifactId,
-            data: normalized.data,
+            data: normalized?.data ?? data,
             expectedFrameCount: context.artifact.frameCount,
             job: context.job,
             log: context.log,
-            screenshotFrames: normalized.frames,
+            screenshotFrames: normalized?.frames,
+            screenshotSummary: summary,
             sessionStartTime: context.session.startedAt.getTime(),
         });
-        return { sizeBytes: normalized.uploadedSizeBytes ?? data.length };
+        const sourceSizeBytes = context.s3Key.endsWith('.gz') ? summary?.decodedBytes ?? data.length : data.length;
+        return { sizeBytes: normalized?.uploadedSizeBytes ?? sourceSizeBytes };
     },
     hierarchy: async (context) => {
         const repairResult = await ensureHierarchyArtifactCompressed({
@@ -236,7 +242,7 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
         return { sizeBytes };
     },
     rrweb: async (context) => {
-        const data = await downloadFromS3ForArtifact(context.projectId, context.s3Key, context.artifact.endpointId);
+        const data = await downloadRawFromS3ForArtifact(context.projectId, context.s3Key, context.artifact.endpointId);
         if (!data) throw new Error('Artifact payload missing from S3 for rrweb');
         const normalized = await normalizeArtifactPayloadClockFieldsInStorage({
             artifactId: context.job.artifactId,
@@ -255,7 +261,7 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
             normalized.parsed ?? undefined,
         );
         context.log.info({ eventCount }, 'RRWeb artifact verified');
-        return { sizeBytes: normalized.uploadedSizeBytes ?? normalized.data.length };
+        return { sizeBytes: normalized.uploadedSizeBytes ?? (context.s3Key.endsWith('.gz') ? normalized.decodedSizeBytes ?? data.length : data.length) };
     },
 };
 

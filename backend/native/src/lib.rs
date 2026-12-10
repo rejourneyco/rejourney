@@ -72,6 +72,49 @@ pub fn extract_screenshot_archive(
 }
 
 #[napi(object)]
+pub struct BinaryScreenshotSummary {
+    pub frame_count: u32,
+    pub first_offset: f64,
+    pub last_offset: f64,
+    pub decoded_bytes: u32,
+}
+
+pub struct SummarizeBinaryScreenshotArchive {
+    input: Buffer,
+    limit: u32,
+}
+
+impl Task for SummarizeBinaryScreenshotArchive {
+    type Output = Option<BinaryScreenshotSummary>;
+    type JsValue = Option<BinaryScreenshotSummary>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        Ok(
+            archive::summarize_binary(&self.input, self.limit).map(|summary| {
+                BinaryScreenshotSummary {
+                    frame_count: summary.count,
+                    first_offset: summary.first_offset,
+                    last_offset: summary.last_offset,
+                    decoded_bytes: summary.decoded_bytes,
+                }
+            }),
+        )
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi]
+pub fn summarize_binary_screenshot_archive(
+    input: Buffer,
+    limit: u32,
+) -> AsyncTask<SummarizeBinaryScreenshotArchive> {
+    AsyncTask::new(SummarizeBinaryScreenshotArchive { input, limit })
+}
+
+#[napi(object)]
 pub struct NumericEventSummary {
     pub event_count: u32,
     pub start_time: Option<f64>,
@@ -87,6 +130,7 @@ pub struct HierarchySummary {
 #[napi(object)]
 pub struct InspectedJsonArtifact {
     pub inflated: Option<Buffer>,
+    pub decoded_bytes: u32,
     pub may_have_future_timestamp: bool,
     pub rrweb_event_count: Option<u32>,
     pub event_summary: Option<NumericEventSummary>,
@@ -142,7 +186,10 @@ impl Task for InspectJsonArtifact {
         } else {
             None
         };
+        let decoded_bytes = u32::try_from(bytes.len())
+            .map_err(|_| Error::from_reason("Artifact exceeds native inspection size"))?;
         Ok(InspectedJsonArtifact {
+            decoded_bytes,
             inflated: if rrweb_event_count.is_none()
                 && event_summary.is_none()
                 && hierarchy_summary.is_none()

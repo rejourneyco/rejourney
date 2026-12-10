@@ -41,6 +41,7 @@ const {
     processRecoveredReplayArtifactMock,
     normalizeScreenshotArchiveClockFieldsInStorageMock,
     summarizeEventsArtifactMock,
+    summarizeNativeBinaryScreenshotArchiveMock,
     uploadToS3ForArtifactMock,
 } = vi.hoisted(() => ({
     downloadFromS3ForArtifactMock: vi.fn(async () => Buffer.from('{"ok":true}')),
@@ -65,6 +66,7 @@ const {
         sizeBytes: data.length,
         startTime: null,
     })),
+    summarizeNativeBinaryScreenshotArchiveMock: vi.fn<(input: Buffer) => Promise<import('../services/nativeArtifactProcessing.js').BinaryScreenshotSummary | null>>(async () => null),
     uploadToS3ForArtifactMock: vi.fn<ArtifactUploadMock>(async () => ({ success: true, endpointId: 'endpoint-1' })),
 }));
 
@@ -78,6 +80,8 @@ vi.mock('../db/client.js', () => ({
 
 vi.mock('../db/s3.js', () => ({
     downloadFromS3ForArtifact: downloadFromS3ForArtifactMock,
+    downloadRawFromS3ForArtifact: downloadFromS3ForArtifactMock,
+    decodeDownloadedArtifact: vi.fn(async (data: Buffer) => data),
     getObjectSizeBytesForArtifact: getObjectSizeBytesForArtifactMock,
     uploadToS3ForArtifact: uploadToS3ForArtifactMock,
 }));
@@ -98,6 +102,11 @@ vi.mock('../services/ingestFaultArtifactProcessors.js', () => ({
 
 vi.mock('../services/ingestReplayArtifactProcessor.js', () => ({
     processRecoveredReplayArtifact: processRecoveredReplayArtifactMock,
+}));
+
+vi.mock('../services/nativeArtifactProcessing.js', async (importOriginal) => ({
+    ...await importOriginal<typeof import('../services/nativeArtifactProcessing.js')>(),
+    summarizeNativeBinaryScreenshotArchive: summarizeNativeBinaryScreenshotArchiveMock,
 }));
 
 vi.mock('../services/screenshotFrames.js', () => ({
@@ -204,6 +213,21 @@ describe('artifactJobProcessor routing', () => {
         expect(ensureHierarchyArtifactCompressedMock).not.toHaveBeenCalled();
     });
 
+    it('verifies a current binary archive without normalizing or materializing frames', async () => {
+        const data = Buffer.from('stored screenshot archive');
+        const screenshotSummary = { frameCount: 7, firstOffset: 12, lastOffset: 2000, decodedBytes: 440 };
+        downloadFromS3ForArtifactMock.mockResolvedValue(data);
+        summarizeNativeBinaryScreenshotArchiveMock.mockResolvedValueOnce(screenshotSummary);
+        const result = await runArtifactProcessorByKind('screenshots', {
+            ...baseContext,
+            job: { ...baseContext.job, kind: 'screenshots' },
+            s3Key: 'artifacts/screenshots.bin.gz',
+        } as any);
+        expect(normalizeScreenshotArchiveClockFieldsInStorageMock).not.toHaveBeenCalled();
+        expect(processRecoveredReplayArtifactMock).toHaveBeenCalledWith(expect.objectContaining({ data, screenshotSummary }));
+        expect(result.sizeBytes).toBe(screenshotSummary.decodedBytes);
+    });
+
     it('routes hierarchy to hierarchy repair plus replay processing', async () => {
         await runArtifactProcessorByKind('hierarchy', { ...baseContext, job: { ...baseContext.job, kind: 'hierarchy' } } as any);
 
@@ -242,17 +266,19 @@ describe('artifactJobProcessor routing', () => {
     });
 
     it('validates gzipped rrweb artifacts before marking them ready', async () => {
-        downloadFromS3ForArtifactMock.mockResolvedValue(gzipSync(JSON.stringify({
+        const decoded = Buffer.from(JSON.stringify({
             format: 'rrweb',
             events: [{ type: 2, timestamp: 1_771_000_000_000 }],
-        })));
+        }));
+        downloadFromS3ForArtifactMock.mockResolvedValue(gzipSync(decoded));
 
-        await runArtifactProcessorByKind('rrweb', {
+        const result = await runArtifactProcessorByKind('rrweb', {
             ...baseContext,
             job: { ...baseContext.job, kind: 'rrweb' },
             s3Key: 'artifacts/1771000000000.rrweb.json.gz',
         } as any);
 
+        expect(result.sizeBytes).toBe(decoded.length);
         expect(downloadFromS3ForArtifactMock).toHaveBeenCalledTimes(1);
         expect(processRecoveredReplayArtifactMock).not.toHaveBeenCalled();
     });

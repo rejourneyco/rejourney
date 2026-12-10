@@ -96,6 +96,8 @@ vi.mock('../db/client.js', () => ({
 
 vi.mock('../db/s3.js', () => ({
     downloadFromS3ForArtifact: downloadFromS3ForArtifactMock,
+    downloadRawFromS3ForArtifact: downloadFromS3ForArtifactMock,
+    decodeDownloadedArtifact: vi.fn(async (data: Buffer) => data),
 }));
 
 vi.mock('../logger.js', () => ({

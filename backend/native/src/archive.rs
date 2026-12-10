@@ -1,5 +1,5 @@
-use flate2::bufread::GzDecoder;
-use std::io::{self, Read};
+use flate2::bufread::{GzDecoder, MultiGzDecoder};
+use std::io::{self, BufRead, BufReader, Read};
 
 const MAX_JPEG_BYTES: usize = 10 * 1024 * 1024;
 const FRAME_HEADER_BYTES: usize = 12;
@@ -47,12 +47,81 @@ fn looks_binary(bytes: &[u8]) -> bool {
             .contains(&(u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize))
 }
 
+fn binary_frame_metadata(header: &[u8; FRAME_HEADER_BYTES]) -> (f64, usize) {
+    let timestamp = u64::from_be_bytes(*header.first_chunk().unwrap()) as f64;
+    let size = u32::from_be_bytes(*header.last_chunk().unwrap()) as usize;
+    (timestamp, size)
+}
+
+pub(super) struct BinarySummary {
+    pub count: u32,
+    pub first_offset: f64,
+    pub last_offset: f64,
+    pub decoded_bytes: u32,
+}
+
+fn scan_binary_frames(mut reader: impl BufRead, limit: u32) -> Option<BinarySummary> {
+    let mut summary = BinarySummary {
+        count: 0,
+        first_offset: f64::INFINITY,
+        last_offset: f64::NEG_INFINITY,
+        decoded_bytes: 0,
+    };
+    while !reader.fill_buf().ok()?.is_empty() {
+        if summary.count as usize == MAX_ARCHIVE_ENTRIES {
+            return None;
+        }
+        let mut header = [0; FRAME_HEADER_BYTES];
+        reader.read_exact(&mut header).ok()?;
+        let (timestamp, size) = binary_frame_metadata(&header);
+        // Allow the full parser to handle legacy, ambiguous and truncated files.
+        if !(4..=MAX_JPEG_BYTES).contains(&size) {
+            return None;
+        }
+        let decoded_bytes = summary
+            .decoded_bytes
+            .checked_add((FRAME_HEADER_BYTES + size) as u32)?;
+        if decoded_bytes > limit {
+            return None;
+        }
+        let mut magic = [0; 3];
+        reader.read_exact(&mut magic).ok()?;
+        if magic != [0xff, 0xd8, 0xff] {
+            return None;
+        }
+        let mut remaining = size - magic.len();
+        while remaining > 0 {
+            let consumed = reader.fill_buf().ok()?.len().min(remaining);
+            if consumed == 0 {
+                return None;
+            }
+            reader.consume(consumed);
+            remaining -= consumed;
+        }
+        summary.count += 1;
+        summary.first_offset = summary.first_offset.min(timestamp);
+        summary.last_offset = summary.last_offset.max(timestamp);
+        summary.decoded_bytes = decoded_bytes;
+    }
+    (summary.count != 0).then_some(summary)
+}
+
+/// Verify the current binary format with a fixed-size buffer. No JPEG bytes
+/// are retained past the next block, and reading to EOF validates gzip CRCs.
+pub(super) fn summarize_binary(input: &[u8], limit: u32) -> Option<BinarySummary> {
+    if input.starts_with(&[0x1f, 0x8b]) {
+        let reader = MultiGzDecoder::new(input).take(u64::from(limit) + 1);
+        return scan_binary_frames(BufReader::with_capacity(64 * 1024, reader), limit);
+    }
+    scan_binary_frames(input, limit)
+}
+
 fn binary_entries(bytes: &[u8]) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let mut offset = 0;
-    while let Some(header) = bytes.get(offset..offset + FRAME_HEADER_BYTES) {
+    while let Some(header) = bytes.get(offset..).and_then(|rest| rest.first_chunk()) {
         let start = offset + FRAME_HEADER_BYTES;
-        let size = u32::from_be_bytes(header[8..].try_into().unwrap()) as usize;
+        let (timestamp, size) = binary_frame_metadata(header);
         if size == 0 || size > MAX_JPEG_BYTES {
             break;
         }
@@ -70,7 +139,7 @@ fn binary_entries(bytes: &[u8]) -> io::Result<Vec<Entry>> {
         }
         entries.push(Entry {
             name: None,
-            timestamp_offset: Some(u64::from_be_bytes(header[..8].try_into().unwrap()) as f64),
+            timestamp_offset: Some(timestamp),
             start: start as u32,
             end: end as u32,
         });
@@ -191,5 +260,32 @@ mod tests {
             &input[entry.start as usize..entry.end as usize],
             &[0xff, 0xd8, 0xff, 4, 5]
         );
+    }
+
+    #[test]
+    fn streams_current_binary_bundles_and_defers_ambiguous_ones() {
+        let mut raw = Vec::new();
+        for timestamp in [410_u64, 7, 160] {
+            raw.extend(timestamp.to_be_bytes());
+            raw.extend(8_u32.to_be_bytes());
+            raw.extend([0xff, 0xd8, 0xff, 4, 5, 6, 7, 8]);
+        }
+        let size = raw.len() as u32;
+        let mut concatenated = gzip(&raw[..27]);
+        concatenated.extend(gzip(&raw[27..]));
+        for input in [&raw, &gzip(&raw), &concatenated] {
+            let summary = summarize_binary(input, size).unwrap();
+            assert_eq!(summary.count, 3);
+            assert_eq!(summary.first_offset, 7.0);
+            assert_eq!(summary.last_offset, 410.0);
+            assert_eq!(summary.decoded_bytes, size);
+            assert!(summarize_binary(input, size - 1).is_none());
+        }
+        assert!(summarize_binary(&raw[..raw.len() - 1], size).is_none());
+        let mut corrupt = gzip(&raw);
+        let crc_offset = corrupt.len() - 8;
+        corrupt[crc_offset] ^= 1;
+        assert!(summarize_binary(&corrupt, size).is_none());
+        assert!(summarize_binary(&[0; 512], 512).is_none());
     }
 }

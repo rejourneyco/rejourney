@@ -16,6 +16,13 @@ export type NativeScreenshotArchive = {
     entries: ArchiveEntry[];
 };
 
+export type BinaryScreenshotSummary = {
+    frameCount: number;
+    firstOffset: number;
+    lastOffset: number;
+    decodedBytes: number;
+};
+
 export type NativeIngestVerification = 'rrweb' | 'events' | 'hierarchy';
 export type HierarchySummary = { nodeCount: number; rootType: string };
 
@@ -23,6 +30,7 @@ const INGEST_VERIFICATION = { rrweb: 1, events: 2, hierarchy: 3 } as const;
 
 export type InspectedJsonArtifact = {
     inflated?: Buffer;
+    decodedBytes?: number;
     mayHaveFutureTimestamp: boolean;
     rrwebEventCount?: number;
     hierarchySummary?: HierarchySummary;
@@ -46,6 +54,7 @@ type ReplayNativeBinding = {
         radius: number,
     ) => Promise<Float64Array>;
     extractScreenshotArchive(input: Buffer, maxOutputBytes: number): Promise<NativeScreenshotArchive>;
+    summarizeBinaryScreenshotArchive?: (input: Buffer, maxOutputBytes: number) => Promise<BinaryScreenshotSummary | null>;
     inspectIngestJsonArtifact?: (
         input: Buffer,
         maxOutputBytes: number,
@@ -92,6 +101,11 @@ export function inspectNativeIngestJsonArtifact(
 
 const gunzipAsync = promisify(gunzip);
 const NATIVE_ARTIFACT_OUTPUT_LIMIT = 256 * 1024 * 1024;
+
+export function summarizeNativeBinaryScreenshotArchive(input: Buffer): Promise<BinaryScreenshotSummary | null> | undefined {
+    if (process.env.RJ_NATIVE_REPLAY_ARCHIVE === 'false') return undefined;
+    return loadBinding()?.summarizeBinaryScreenshotArchive?.(input, NATIVE_ARTIFACT_OUTPUT_LIMIT);
+}
 
 /** Decode gzip off the request thread and accept legacy uncompressed objects. */
 export async function decodeArtifactBytes(data: Buffer): Promise<Buffer> {

@@ -1,4 +1,4 @@
-import type { HierarchySummary } from './nativeArtifactProcessing.js';
+import type { BinaryScreenshotSummary, HierarchySummary } from './nativeArtifactProcessing.js';
 import { extractFramesFromArchive, type ExtractedFrame } from './screenshotFrames.js';
 
 type ReplayArtifactVerificationParams = {
@@ -6,6 +6,7 @@ type ReplayArtifactVerificationParams = {
     data: Buffer;
     expectedFrameCount?: number | null;
     screenshotFrames?: readonly ExtractedFrame[];
+    screenshotSummary?: BinaryScreenshotSummary | null;
     job: any;
     log: any;
     parsedPayload?: unknown;
@@ -51,25 +52,27 @@ export async function processRecoveredReplayArtifact(params: ReplayArtifactVerif
     const { artifactId, data, expectedFrameCount, job, log, parsedPayload, sessionStartTime } = params;
 
     if (job.kind === 'screenshots') {
-        const frames = params.screenshotFrames ?? await extractFramesFromArchive(data, sessionStartTime);
-        if (frames.length === 0) {
+        const summary = params.screenshotSummary;
+        const frames = summary ? undefined : params.screenshotFrames ?? await extractFramesFromArchive(data, sessionStartTime);
+        const frameCount = summary?.frameCount ?? frames?.length ?? 0;
+        if (frameCount === 0) {
             throw new Error('Replay screenshot artifact contained no decodable frames');
         }
 
-        if (expectedFrameCount != null && expectedFrameCount > 0 && expectedFrameCount !== frames.length) {
+        if (expectedFrameCount != null && expectedFrameCount > 0 && expectedFrameCount !== frameCount) {
             log.warn({
                 artifactId,
                 expectedFrameCount,
-                extractedFrameCount: frames.length,
+                extractedFrameCount: frameCount,
                 sessionId: job.sessionId,
             }, 'Replay screenshot artifact frame count mismatch');
         }
 
         log.info({
             artifactId,
-            extractedFrameCount: frames.length,
-            firstTimestamp: frames[0]?.timestamp ?? null,
-            lastTimestamp: frames[frames.length - 1]?.timestamp ?? null,
+            extractedFrameCount: frameCount,
+            firstTimestamp: summary ? sessionStartTime + summary.firstOffset : frames?.[0]?.timestamp ?? null,
+            lastTimestamp: summary ? sessionStartTime + summary.lastOffset : frames?.at(-1)?.timestamp ?? null,
             sessionId: job.sessionId,
         }, 'Replay screenshot artifact verified');
         return;

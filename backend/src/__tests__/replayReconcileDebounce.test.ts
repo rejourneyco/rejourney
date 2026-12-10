@@ -72,7 +72,11 @@ vi.mock('../db/client.js', () => ({
     sessions: { id: 'sessions.id' },
 }));
 
-vi.mock('../db/s3.js', () => ({ downloadFromS3ForArtifact: vi.fn(async () => Buffer.from('x')) }));
+vi.mock('../db/s3.js', () => ({
+    downloadFromS3ForArtifact: vi.fn(async () => Buffer.from('x')),
+    downloadRawFromS3ForArtifact: vi.fn(async () => Buffer.from('x')),
+    decodeDownloadedArtifact: vi.fn(async (data: Buffer) => data),
+}));
 
 vi.mock('../logger.js', () => {
     const log: any = { child: () => log, debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() };

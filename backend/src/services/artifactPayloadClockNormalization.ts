@@ -92,6 +92,7 @@ export type ArtifactPayloadClockNormalizationResult = {
     normalizedFieldCount: number;
     parsed: unknown | null;
     uploadedSizeBytes: number | null;
+    decodedSizeBytes?: number;
     verifiedRrwebEventCount?: number;
     hierarchySummary?: HierarchySummary;
     numericEventSummary?: { eventCount: number; startTime: number | null; endTime: number | null };
@@ -305,12 +306,14 @@ async function normalizeStoredPayload(params: ClockNormalizationInput, inspectFo
         if (native) {
             try {
                 const inspected = await native;
-                if (inspectFor === 'rrweb' && inspected.rrwebEventCount !== undefined) {
-                    return { ...unchangedPayload(data, null), verifiedRrwebEventCount: inspected.rrwebEventCount };
+                const decodedSizeBytes = inspected.decodedBytes ?? inspected.inflated?.length ?? (compressed ? undefined : data.length);
+                if (decodedSizeBytes !== undefined && inspectFor === 'rrweb' && inspected.rrwebEventCount !== undefined) {
+                    return { ...unchangedPayload(data, null), decodedSizeBytes, verifiedRrwebEventCount: inspected.rrwebEventCount };
                 }
-                if (inspectFor === 'events' && inspected.eventSummary) {
+                if (decodedSizeBytes !== undefined && inspectFor === 'events' && inspected.eventSummary) {
                     return {
                         ...unchangedPayload(data, null),
+                        decodedSizeBytes,
                         numericEventSummary: {
                             eventCount: inspected.eventSummary.eventCount,
                             startTime: inspected.eventSummary.startTime ?? null,
@@ -321,7 +324,7 @@ async function normalizeStoredPayload(params: ClockNormalizationInput, inspectFo
                 if (inspectFor === 'hierarchy' && inspected.hierarchySummary) {
                     return { ...unchangedPayload(data, null), hierarchySummary: inspected.hierarchySummary };
                 }
-                raw = inspected.inflated ?? data;
+                raw = inspected.inflated ?? (compressed ? undefined : data);
                 mayHaveFutureTimestamp = inspected.mayHaveFutureTimestamp;
             } catch {
                 // Use the platform decoder for legacy artifacts outside the
@@ -334,9 +337,9 @@ async function normalizeStoredPayload(params: ClockNormalizationInput, inspectFo
         raw ??= compressed ? await gunzipAsync(data) : data;
         parsed = JSON.parse(raw.toString('utf8'));
     } catch {
-        return unchangedPayload(data, null);
+        return { ...unchangedPayload(data, null), decodedSizeBytes: raw?.length };
     }
-    return normalizeParsedPayload(input, parsed, mayHaveFutureTimestamp);
+    return { ...normalizeParsedPayload(input, parsed, mayHaveFutureTimestamp), decodedSizeBytes: raw.length };
 }
 
 export async function normalizeArtifactPayloadClockFieldsInStorage(params: {
