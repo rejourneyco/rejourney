@@ -37,7 +37,7 @@ import {
 import { getRedis } from '../db/redis.js';
 import { acquireLock, type HeldLock } from './distributedLock.js';
 import { logger } from '../logger.js';
-import { extractNativeScreenshotArchive } from './nativeReplayArchive.js';
+import { extractNativeScreenshotArchive } from './nativeArtifactProcessing.js';
 
 // ============================================================================
 // Types

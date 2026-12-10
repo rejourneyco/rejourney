@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { gunzipSync } from 'zlib';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import {
     MAX_FUTURE_CLIENT_CLOCK_SKEW_MS,
     SESSION_CLOCK_METADATA_KEY,
@@ -188,6 +188,33 @@ describe('artifactPayloadClockNormalization', () => {
         expect(parsed.events[0].payload.startTimestamp).toBe(SERVER_NOW.getTime());
         expect(parsed.events[0].timestamp).toBe(SERVER_NOW.getTime() + 500);
         expect(parsed.events[0].payload.endTimestamp).toBe(SERVER_NOW.getTime() + 2500);
+    });
+
+    it.each([false, true])('preserves clock behavior for large compressed payloads with future values %s', async (future) => {
+        uploadToS3ForArtifactMock.mockClear();
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(SERVER_NOW);
+        try {
+            const time = future ? RAW_SESSION_STARTED_AT_MS : SERVER_NOW.getTime();
+            const event = '{"\\u0074imestamp":' + (time / 1e6) + 'e6,"label":"escaped \\"9000000000000"}';
+            const data = gzipSync(Buffer.from('{"events":[' + Array(1400).fill(event).join(',') + ']}'));
+            const session = { startedAt: SERVER_NOW };
+            const sync = normalizeArtifactPayloadClockFields({ data, session, serverNow: SERVER_NOW });
+            const result = await normalizeArtifactPayloadClockFieldsInStorage({
+                data,
+                kind: 'events',
+                projectId: 'project',
+                s3Key: 'events.json.gz',
+                session,
+            });
+
+            expect(result.normalized).toBe(future);
+            expect(result.parsed).toEqual(sync.parsed);
+            expect(result.normalizedFieldCount).toBe(sync.normalizedFieldCount);
+            expect(uploadToS3ForArtifactMock).toHaveBeenCalledTimes(future ? 1 : 0);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('rewrites normalized payloads back to gzipped S3 objects when the key is gzipped', async () => {

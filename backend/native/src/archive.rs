@@ -19,7 +19,7 @@ pub(crate) struct Archive {
     pub entries: Vec<Entry>,
 }
 
-fn inflate_gzip(mut input: &[u8], limit: u32) -> io::Result<Vec<u8>> {
+pub(crate) fn inflate_gzip(mut input: &[u8], limit: u32) -> io::Result<Vec<u8>> {
     let mut output = Vec::with_capacity(input.len().min(limit as usize));
     let limit = u64::from(limit);
     loop {
@@ -29,7 +29,7 @@ fn inflate_gzip(mut input: &[u8], limit: u32) -> io::Result<Vec<u8>> {
         decoder.by_ref().take(room).read_to_end(&mut output)?;
         if output.len() as u64 > limit {
             return Err(io::Error::other(
-                "Screenshot archive exceeds native output budget",
+                "Compressed data exceeds native output budget",
             ));
         }
         input = decoder.into_inner();
@@ -131,7 +131,7 @@ pub(crate) fn decode(input: &[u8], limit: u32) -> io::Result<Archive> {
     let bytes = inflated.as_deref().unwrap_or(input);
     if bytes.len() > limit as usize {
         return Err(io::Error::other(
-            "Screenshot archive exceeds native output budget",
+            "Compressed data exceeds native output budget",
         ));
     }
     let mut binary = looks_binary(bytes);

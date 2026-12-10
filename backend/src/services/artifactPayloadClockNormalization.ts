@@ -1,4 +1,6 @@
-import { gzipSync, gunzipSync } from 'zlib';
+import { gzip, gunzip, gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { inspectNativeIngestJsonArtifact } from './nativeArtifactProcessing.js';
 import { uploadToS3ForArtifact } from '../db/s3.js';
 import {
     MAX_FUTURE_CLIENT_CLOCK_SKEW_MS,
@@ -79,6 +81,10 @@ const EXPLICIT_EPOCH_MS_FIELD_NAMES = new Set([
 const RELATIVE_TIME_FIELD_RE = /(duration|elapsed|offset|latency|timeout|interval|ttl|age|uptime|runtime|backgroundtime|waittime|rendertime|processingtime|responsetime|loadtime)/i;
 const EPOCH_MS_FIELD_RE = /(?:^|[_-])(?:timestamp|time|date)s?(?:ms)?$|(?:^|[_-])(?:started|ended|created|updated|saved|captured|observed|reported|occurred|detected|received|sent|firstseen|lastseen|lastoccurred)at(?:ms)?$/i;
 const MIN_EPOCH_MS = 10_000_000_000;
+const NATIVE_CLOCK_SCAN_MIN_BYTES = 32 * 1024;
+const NATIVE_JSON_OUTPUT_LIMIT = 256 * 1024 * 1024;
+const gunzipAsync = promisify(gunzip);
+const gzipAsync = promisify(gzip);
 
 export type ArtifactPayloadClockNormalizationResult = {
     data: Buffer;
@@ -199,24 +205,31 @@ function cloneWithNormalizedTimes(params: {
     return { normalizedFieldCount: 0, value: params.value };
 }
 
-export function normalizeArtifactPayloadClockFields(params: {
+type ClockNormalizationInput = {
     data: Buffer;
     serverNow?: Date;
     session: { metadata?: unknown; startedAt?: Date | string | null };
-}): ArtifactPayloadClockNormalizationResult {
+};
+
+function unchangedPayload(data: Buffer, parsed: unknown): ArtifactPayloadClockNormalizationResult {
+    return { data, normalized: false, normalizedFieldCount: 0, parsed, uploadedSizeBytes: null };
+}
+
+export function normalizeArtifactPayloadClockFields(params: ClockNormalizationInput): ArtifactPayloadClockNormalizationResult {
     let parsed: unknown;
     try {
         parsed = parseJsonBuffer(params.data);
     } catch {
-        return {
-            data: params.data,
-            normalized: false,
-            normalizedFieldCount: 0,
-            parsed: null,
-            uploadedSizeBytes: null,
-        };
+        return unchangedPayload(params.data, null);
     }
+    return normalizeParsedPayload(params, parsed);
+}
 
+function normalizeParsedPayload(
+    params: ClockNormalizationInput,
+    parsed: unknown,
+    mayHaveFutureTimestamp = true,
+): ArtifactPayloadClockNormalizationResult {
     const serverNow = params.serverNow ?? new Date();
     const hasStoredSessionClock = Boolean(extractSessionClockMetadata(params.session)?.clamped);
     const serverNowMs = serverNow.getTime();
@@ -226,7 +239,7 @@ export function normalizeArtifactPayloadClockFields(params: {
     const hasFutureSessionStart = Number.isFinite(serverNowMs)
         && Number.isFinite(sessionStartedAtMs)
         && sessionStartedAtMs > serverNowMs + MAX_FUTURE_CLIENT_CLOCK_SKEW_MS;
-    const earliestFutureEpochMs = Number.isFinite(serverNowMs) && !hasStoredSessionClock
+    const earliestFutureEpochMs = mayHaveFutureTimestamp && Number.isFinite(serverNowMs) && !hasStoredSessionClock
         ? findEarliestFutureEpochMs(
             parsed,
             null,
@@ -239,13 +252,7 @@ export function normalizeArtifactPayloadClockFields(params: {
     // timestamp. Return after one read-only traversal instead of cloning the
     // complete artifact object graph.
     if (!hasStoredSessionClock && !hasFutureSessionStart && earliestFutureEpochMs === null) {
-        return {
-            data: params.data,
-            normalized: false,
-            normalizedFieldCount: 0,
-            parsed,
-            uploadedSizeBytes: null,
-        };
+        return unchangedPayload(params.data, parsed);
     }
 
     const dynamicCorrectionMs = earliestFutureEpochMs === null
@@ -261,13 +268,7 @@ export function normalizeArtifactPayloadClockFields(params: {
     });
 
     if (normalized.normalizedFieldCount === 0) {
-        return {
-            data: params.data,
-            normalized: false,
-            normalizedFieldCount: 0,
-            parsed,
-            uploadedSizeBytes: null,
-        };
+        return unchangedPayload(params.data, parsed);
     }
 
     const data = Buffer.from(JSON.stringify(normalized.value), 'utf8');
@@ -280,6 +281,42 @@ export function normalizeArtifactPayloadClockFields(params: {
     };
 }
 
+async function normalizeStoredPayload(params: ClockNormalizationInput): Promise<ArtifactPayloadClockNormalizationResult> {
+    const { data } = params;
+    const compressed = isGzipBuffer(data);
+    // A compressed payload can be much larger than its object size. The gzip
+    // trailer is a routing hint only, since it describes the final member.
+    const expandedSizeHint = compressed && data.length >= 18
+        ? data.readUInt32LE(data.length - 4)
+        : 0;
+    const serverNow = params.serverNow ?? new Date();
+    const input = { ...params, serverNow };
+    let raw: Buffer | undefined;
+    let mayHaveFutureTimestamp = true;
+    if (Math.max(data.length, expandedSizeHint) >= NATIVE_CLOCK_SCAN_MIN_BYTES) {
+        const threshold = serverNow.getTime() + MAX_FUTURE_CLIENT_CLOCK_SKEW_MS;
+        const native = inspectNativeIngestJsonArtifact(data, NATIVE_JSON_OUTPUT_LIMIT, threshold);
+        if (native) {
+            try {
+                const inspected = await native;
+                raw = inspected.inflated ?? data;
+                mayHaveFutureTimestamp = inspected.mayHaveFutureTimestamp;
+            } catch {
+                // Use the platform decoder for legacy artifacts outside the
+                // native work budget and retain its gzip compatibility.
+            }
+        }
+    }
+    let parsed: unknown;
+    try {
+        raw ??= compressed ? await gunzipAsync(data) : data;
+        parsed = JSON.parse(raw.toString('utf8'));
+    } catch {
+        return unchangedPayload(data, null);
+    }
+    return normalizeParsedPayload(input, parsed, mayHaveFutureTimestamp);
+}
+
 export async function normalizeArtifactPayloadClockFieldsInStorage(params: {
     artifactId?: string | null;
     data: Buffer;
@@ -290,7 +327,7 @@ export async function normalizeArtifactPayloadClockFieldsInStorage(params: {
     s3Key: string;
     session: { id?: string | null; metadata?: unknown; startedAt?: Date | string | null };
 }): Promise<ArtifactPayloadClockNormalizationResult> {
-    const normalized = normalizeArtifactPayloadClockFields({
+    const normalized = await normalizeStoredPayload({
         data: params.data,
         session: params.session,
     });
@@ -298,7 +335,7 @@ export async function normalizeArtifactPayloadClockFieldsInStorage(params: {
     if (!normalized.normalized) return normalized;
 
     const uploadBody = params.s3Key.endsWith('.gz')
-        ? gzipSync(normalized.data, { level: 9 })
+        ? await gzipAsync(normalized.data, { level: 9 })
         : normalized.data;
     const contentType = params.s3Key.endsWith('.gz')
         ? 'application/gzip'

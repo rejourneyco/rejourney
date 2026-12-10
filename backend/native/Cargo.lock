@@ -250,6 +250,7 @@ name = "rejourney-replay-native"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "memchr",
  "napi",
  "napi-build",
  "napi-derive",
