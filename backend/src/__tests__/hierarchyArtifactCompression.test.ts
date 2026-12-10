@@ -32,9 +32,9 @@ describe('hierarchyArtifactCompression', () => {
         await expect(decodeHierarchyArtifactBuffer('hierarchy/123.json.gz', corrupt)).resolves.toBe(corrupt);
     });
 
-    it('recompresses raw hierarchy JSON stored under a .json.gz key', () => {
+    it('recompresses raw hierarchy JSON stored under a .json.gz key', async () => {
         const raw = Buffer.from('{"timestamp":1,"root":{"type":"View"}}', 'utf8');
-        const result = normalizeHierarchyArtifactBuffer('tenant/team/project/sessions/id/hierarchy/123.json.gz', raw);
+        const result = await normalizeHierarchyArtifactBuffer('tenant/team/project/sessions/id/hierarchy/123.json.gz', raw);
 
         expect(result.repaired).toBe(true);
         expect(result.reason).toBe('recompressed_raw_json');
@@ -42,27 +42,27 @@ describe('hierarchyArtifactCompression', () => {
         expect(gunzipSync(result.normalizedBuffer).toString('utf8')).toBe(raw.toString('utf8'));
     });
 
-    it('keeps already-gzipped hierarchy payloads unchanged', () => {
+    it('keeps already-gzipped hierarchy payloads unchanged', async () => {
         const gzipped = gzipSync(Buffer.from('{"timestamp":2}', 'utf8'));
-        const result = normalizeHierarchyArtifactBuffer('tenant/team/project/sessions/id/hierarchy/124.json.gz', gzipped);
+        const result = await normalizeHierarchyArtifactBuffer('tenant/team/project/sessions/id/hierarchy/124.json.gz', gzipped);
 
         expect(result.repaired).toBe(false);
         expect(result.reason).toBe('already_gzipped');
         expect(result.normalizedBuffer).toEqual(gzipped);
     });
 
-    it('does not touch non-target keys', () => {
+    it('does not touch non-target keys', async () => {
         const raw = Buffer.from('{"timestamp":3}', 'utf8');
-        const result = normalizeHierarchyArtifactBuffer('tenant/team/project/sessions/id/hierarchy/125.json', raw);
+        const result = await normalizeHierarchyArtifactBuffer('tenant/team/project/sessions/id/hierarchy/125.json', raw);
 
         expect(result.repaired).toBe(false);
         expect(result.reason).toBe('not_target');
         expect(result.normalizedBuffer).toEqual(raw);
     });
 
-    it('refuses to repair invalid raw payloads', () => {
+    it('refuses to repair invalid raw payloads', async () => {
         const invalid = Buffer.from('not-json', 'utf8');
-        const result = normalizeHierarchyArtifactBuffer('tenant/team/project/sessions/id/hierarchy/126.json.gz', invalid);
+        const result = await normalizeHierarchyArtifactBuffer('tenant/team/project/sessions/id/hierarchy/126.json.gz', invalid);
 
         expect(result.repaired).toBe(false);
         expect(result.reason).toBe('invalid_raw_payload');

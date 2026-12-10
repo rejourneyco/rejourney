@@ -21,7 +21,7 @@ const model = vi.hoisted(() => ({
     quotaIncrements: 0,
     selectCalls: 0,
     queue: new Map<string, { data: { sessionId: string }; delay: number }>(),
-    completionEffects: [] as Array<{ kind: string; replayAvailable: boolean; sessionId: string }>,
+    completionEffects: [] as Array<{ kind: string; prewarmScreenshots?: boolean; sessionId: string }>,
 }));
 
 function selectBuilder(result: any[]) {
@@ -200,13 +200,13 @@ describe('replay reconcile debounce', () => {
         expect([...model.queue.values()][0]).toEqual({ data: { sessionId: 'session-1' }, delay: 15_000 });
         // Every artifact still dropped the cached replay manifests immediately.
         expect(model.completionEffects).toHaveLength(12);
-        expect(model.completionEffects.every((effect) => effect.kind === 'screenshots' && effect.replayAvailable)).toBe(true);
+        expect(model.completionEffects.every((effect) => effect.kind === 'screenshots' && !effect.prewarmScreenshots)).toBe(true);
 
         expect(await drainSessionEffectsQueue()).toBe(1);
 
         expect(model.reconcileCalls).toBe(1);
         expect(model.quotaIncrements).toBe(0);
-        expect(model.completionEffects.at(-1)).toEqual({ kind: 'events', replayAvailable: true, sessionId: 'session-1' });
+        expect(model.completionEffects.at(-1)).toEqual({ kind: 'events', sessionId: 'session-1' });
     });
 
     it('counts replay quota exactly once for a new session: first artifact immediately, the rest coalesced', async () => {
@@ -218,7 +218,7 @@ describe('replay reconcile debounce', () => {
         // The first screenshot made replay available right away (no added delay)...
         expect(model.reconcileCalls).toBe(1);
         expect(model.quotaIncrements).toBe(1);
-        expect(model.completionEffects[0]).toEqual({ kind: 'screenshots', replayAvailable: true, sessionId: 'session-1' });
+        expect(model.completionEffects[0]).toEqual({ kind: 'screenshots', prewarmScreenshots: true, sessionId: 'session-1' });
         // ...and the other eleven share one queued reconcile.
         expect(model.queue.size).toBe(1);
 

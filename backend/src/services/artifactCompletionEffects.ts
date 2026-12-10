@@ -49,12 +49,12 @@ function maybePrewarmReplayFrames(sessionId: string): void {
 
 export async function runArtifactCompletionEffects(options: {
     kind: string | null | undefined;
-    replayAvailable: boolean;
+    prewarmScreenshots?: boolean;
     sessionId: string;
 }): Promise<void> {
     await invalidateSessionDetailCaches(options.sessionId);
 
-    if (options.kind === 'screenshots' && options.replayAvailable) {
+    if (options.kind === 'screenshots' && options.prewarmScreenshots) {
         maybePrewarmReplayFrames(options.sessionId);
     }
 }

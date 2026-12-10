@@ -1,4 +1,4 @@
-import { decodeReplayJsonBytes } from '../services/nativeArtifactProcessing.js';
+import { decodeArtifactBytes } from '../services/nativeArtifactProcessing.js';
 import { normalizeHeatmapScreenName } from './heatmapScreens.js';
 import { isGameplayTelemetryEvent } from './gameplayIntervals.js';
 
@@ -135,7 +135,7 @@ export async function extractMobileEventsFromArtifact(data: Buffer, _s3ObjectKey
     events: any[];
     deviceInfo: Record<string, unknown> | null;
 }> {
-    const parsed = JSON.parse((await decodeReplayJsonBytes(data)).toString('utf8'));
+    const parsed = JSON.parse((await decodeArtifactBytes(data)).toString('utf8'));
     if (Array.isArray(parsed)) return { events: parsed, deviceInfo: null };
 
     const events = Array.isArray(parsed?.events) ? parsed.events : [];
@@ -150,7 +150,7 @@ export async function extractMobileHierarchySnapshotsFromArtifact(
     _s3ObjectKey?: string | null,
     fallbackTimestamp?: number | null,
 ): Promise<MobileHierarchySnapshot[]> {
-    const parsed = JSON.parse((await decodeReplayJsonBytes(data)).toString('utf8'));
+    const parsed = JSON.parse((await decodeArtifactBytes(data)).toString('utf8'));
     const snapshots: unknown[] = Array.isArray(parsed?.snapshots)
         ? parsed.snapshots
         : Array.isArray(parsed)

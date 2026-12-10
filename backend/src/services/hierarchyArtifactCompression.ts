@@ -1,12 +1,13 @@
 import { promisify } from 'node:util';
-import { gzipSync, gunzip } from 'node:zlib';
+import { gzip } from 'node:zlib';
 import {
     downloadRawFromS3ForArtifact,
     uploadToS3ForArtifact,
 } from '../db/s3.js';
 import { logger } from '../logger.js';
+import { decodeArtifactBytes } from './nativeArtifactProcessing.js';
 
-const gunzipAsync = promisify(gunzip);
+const gzipAsync = promisify(gzip);
 
 export interface HierarchyArtifactNormalizationResult {
     repaired: boolean;
@@ -26,10 +27,10 @@ export function isGzipBuffer(buffer: Buffer | Uint8Array): boolean {
     return buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b;
 }
 
-export function normalizeHierarchyArtifactBuffer(
+export async function normalizeHierarchyArtifactBuffer(
     s3Key: string,
     buffer: Buffer
-): HierarchyArtifactNormalizationResult {
+): Promise<HierarchyArtifactNormalizationResult> {
     if (!s3Key.endsWith('.json.gz')) {
         return {
             repaired: false,
@@ -61,7 +62,7 @@ export function normalizeHierarchyArtifactBuffer(
 
     return {
         repaired: true,
-        normalizedBuffer: gzipSync(buffer, { level: 9 }),
+        normalizedBuffer: await gzipAsync(buffer, { level: 9 }),
         contentType: 'application/gzip',
         reason: 'recompressed_raw_json',
     };
@@ -76,7 +77,7 @@ export async function decodeHierarchyArtifactBuffer(s3Key: string, buffer: Buffe
     if (!s3Key.endsWith('.gz') || !isGzipBuffer(buffer)) return buffer;
 
     try {
-        return await gunzipAsync(buffer);
+        return await decodeArtifactBytes(buffer);
     } catch {
         // Preserve the existing download helper's compatibility behavior for
         // mislabeled/corrupt gzip objects; validation will reject invalid JSON.
@@ -103,7 +104,7 @@ export async function ensureHierarchyArtifactCompressed(params: {
         };
     }
 
-    const normalized = normalizeHierarchyArtifactBuffer(s3Key, rawBuffer);
+    const normalized = await normalizeHierarchyArtifactBuffer(s3Key, rawBuffer);
     if (!normalized.repaired) {
         if (normalized.reason === 'invalid_raw_payload') {
             logger.warn({

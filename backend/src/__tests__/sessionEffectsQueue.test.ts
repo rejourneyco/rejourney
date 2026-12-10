@@ -114,7 +114,6 @@ describe('sessionEffectsQueue', () => {
         expect(reconcileSessionStateMock).toHaveBeenCalledWith('session-1');
         expect(runArtifactCompletionEffectsMock).toHaveBeenCalledWith({
             kind: 'events',
-            replayAvailable: true,
             sessionId: 'session-1',
         });
     });

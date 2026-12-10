@@ -216,7 +216,7 @@ describe('processArtifactJobFromBullMQ completion effects', () => {
         expect(reconcileSessionStateMock).toHaveBeenCalledWith('session-1');
         expect(runArtifactCompletionEffectsMock).toHaveBeenCalledWith({
             kind: 'screenshots',
-            replayAvailable: true,
+            prewarmScreenshots: true,
             sessionId: 'session-1',
         });
     });
@@ -247,7 +247,7 @@ describe('processArtifactJobFromBullMQ completion effects', () => {
         expect(reconcileSessionStateMock).toHaveBeenCalledWith('session-1');
         expect(runArtifactCompletionEffectsMock).toHaveBeenCalledWith({
             kind: 'rrweb',
-            replayAvailable: true,
+            prewarmScreenshots: false,
             sessionId: 'session-1',
         });
     });
@@ -268,12 +268,10 @@ describe('processArtifactJobFromBullMQ completion effects', () => {
         expect(enqueueSessionEffectsJobMock).toHaveBeenCalledTimes(1);
         expect(enqueueSessionEffectsJobMock).toHaveBeenCalledWith('session-1');
         expect(reconcileSessionStateMock).not.toHaveBeenCalled();
-        // Cache invalidation and screenshot prewarm still happen now, in this worker,
-        // using the stored replay visibility instead of a fresh reconcile result.
+        // Invalidate now and let the viewer schedule the next prewarm.
         expect(runArtifactCompletionEffectsMock).toHaveBeenCalledTimes(1);
         expect(runArtifactCompletionEffectsMock).toHaveBeenCalledWith({
             kind: 'screenshots',
-            replayAvailable: true,
             sessionId: 'session-1',
         });
     });
@@ -287,7 +285,6 @@ describe('processArtifactJobFromBullMQ completion effects', () => {
         expect(reconcileSessionStateMock).not.toHaveBeenCalled();
         expect(runArtifactCompletionEffectsMock).toHaveBeenCalledWith({
             kind: 'hierarchy',
-            replayAvailable: false,
             sessionId: 'session-1',
         });
     });
@@ -305,7 +302,6 @@ describe('processArtifactJobFromBullMQ completion effects', () => {
         expect(reconcileSessionStateMock).not.toHaveBeenCalled();
         expect(runArtifactCompletionEffectsMock).toHaveBeenCalledWith({
             kind: 'screenshots',
-            replayAvailable: false,
             sessionId: 'session-1',
         });
     });
@@ -333,7 +329,7 @@ describe('processArtifactJobFromBullMQ completion effects', () => {
         expect(runArtifactCompletionEffectsMock).toHaveBeenCalledTimes(1);
         expect(runArtifactCompletionEffectsMock).toHaveBeenCalledWith({
             kind: 'screenshots',
-            replayAvailable: true,
+            prewarmScreenshots: false,
             sessionId: 'session-1',
         });
     });

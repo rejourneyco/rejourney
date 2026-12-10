@@ -1,4 +1,4 @@
-import { decodeReplayJsonBytes } from '../services/nativeArtifactProcessing.js';
+import { decodeArtifactBytes } from '../services/nativeArtifactProcessing.js';
 import { normalizeHeatmapScreenName } from './heatmapScreens.js';
 
 const EVENT_TYPE_INCREMENTAL = 3;
@@ -126,7 +126,7 @@ export async function extractRrwebEventsFromArtifact(data: Buffer, _s3ObjectKey?
     page: Record<string, unknown> | null;
     viewport: Record<string, unknown> | null;
 }> {
-    const parsed = JSON.parse((await decodeReplayJsonBytes(data)).toString('utf8'));
+    const parsed = JSON.parse((await decodeArtifactBytes(data)).toString('utf8'));
     const events = Array.isArray(parsed)
         ? parsed
         : (Array.isArray(parsed?.events) ? parsed.events : []);

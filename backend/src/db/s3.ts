@@ -26,6 +26,7 @@ import { config } from '../config.js';
 import { logger } from '../logger.js';
 import { setBoundedMapEntry } from '../utils/boundedMap.js';
 import { safeDecrypt } from '../services/crypto.js';
+import { decodeArtifactBytes } from '../services/nativeArtifactProcessing.js';
 import { resolvePublicStorageEndpointForSignedUrls } from '../utils/storageEndpoint.js';
 import { isAbortLikeError } from '../utils/abortLikeError.js';
 
@@ -1048,20 +1049,12 @@ export async function downloadFromS3(
         return null;
     }
 
-    // Decompress if gzipped
     if (key.endsWith('.gz')) {
-        const zlib = await import('zlib');
-        return new Promise((resolve) => {
-            zlib.gunzip(buffer, (err, result) => {
-                if (err) {
-                    // Not actually gzipped - return raw
-                    logger.warn({ err, key }, 'Failed to decompress, returning raw data');
-                    resolve(buffer);
-                } else {
-                    resolve(result);
-                }
-            });
-        });
+        try {
+            return await decodeArtifactBytes(buffer);
+        } catch (err) {
+            logger.warn({ err, key }, 'Failed to decompress, returning raw data');
+        }
     }
 
     return buffer;

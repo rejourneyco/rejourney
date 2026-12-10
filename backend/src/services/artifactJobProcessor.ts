@@ -310,9 +310,9 @@ export function shouldReconcileReplayArtifactImmediately(
  *
  * Deferred path: enqueue the debounced session-effects job (one reconcile per
  * session per bucket) and still run the cheap local completion effects now, so
- * cached replay manifests are dropped as soon as the artifact is ready and
- * screenshot prewarm stays in this worker. If the queue cannot be reached, fall
- * back to the immediate reconcile so no artifact depends on the queue alone.
+ * cached replay manifests are dropped as soon as the artifact is ready. Only
+ * the first playable screenshot triggers a worker prewarm. Viewers refresh later
+ * segments on demand. If enqueue fails, reconcile immediately.
  */
 async function runReplayArtifactSessionEffects(
     kind: string,
@@ -320,7 +320,8 @@ async function runReplayArtifactSessionEffects(
     replayState: SessionReplayState,
     log: any,
 ): Promise<{ sessionEffects: 'deferred' | 'immediate'; sessionEffectsQueued?: boolean }> {
-    if (isReplayArtifactKind(kind) && !shouldReconcileReplayArtifactImmediately(kind, replayState)) {
+    const reconcileImmediately = shouldReconcileReplayArtifactImmediately(kind, replayState);
+    if (isReplayArtifactKind(kind) && !reconcileImmediately) {
         let sessionEffectsQueued: boolean | null = null;
         try {
             sessionEffectsQueued = await enqueueSessionEffectsJob(sessionId);
@@ -333,7 +334,6 @@ async function runReplayArtifactSessionEffects(
         if (sessionEffectsQueued !== null) {
             await runArtifactCompletionEffects({
                 kind,
-                replayAvailable: canOpenReplayFromSessionFields(replayState),
                 sessionId,
             });
             return { sessionEffects: 'deferred', sessionEffectsQueued };
@@ -343,7 +343,7 @@ async function runReplayArtifactSessionEffects(
     const reconcileResult = await reconcileSessionState(sessionId);
     await runArtifactCompletionEffects({
         kind,
-        replayAvailable: canOpenReplayFromSessionFields(reconcileResult),
+        prewarmScreenshots: kind === 'screenshots' && reconcileImmediately && canOpenReplayFromSessionFields(reconcileResult),
         sessionId,
     });
     return { sessionEffects: 'immediate' };

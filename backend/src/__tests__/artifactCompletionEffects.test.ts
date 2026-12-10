@@ -31,7 +31,7 @@ describe('artifactCompletionEffects', () => {
     it('invalidates caches and prewarms after a replay screenshot becomes available', async () => {
         await runArtifactCompletionEffects({
             kind: 'screenshots',
-            replayAvailable: true,
+            prewarmScreenshots: true,
             sessionId: 'session-123',
         });
 
@@ -56,10 +56,9 @@ describe('artifactCompletionEffects', () => {
         expect(prewarmSessionScreenshotFramesMock).toHaveBeenCalledWith('session-123');
     });
 
-    it('does not trigger replay prewarm for non-replay artifacts', async () => {
+    it('invalidates later screenshots and leaves their rebuild to viewers', async () => {
         await runArtifactCompletionEffects({
-            kind: 'events',
-            replayAvailable: false,
+            kind: 'screenshots',
             sessionId: 'session-456',
         });
 

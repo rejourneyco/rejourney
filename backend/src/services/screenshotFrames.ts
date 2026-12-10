@@ -1222,11 +1222,9 @@ export async function getScreenshotFrameCount(sessionId: string): Promise<number
  * Used by ingest worker so replay open path avoids cold extraction work.
  */
 export async function prewarmSessionScreenshotFrames(sessionId: string): Promise<boolean> {
+    if (frameBuildInFlight.has(sessionId)) return true;
+    frameBuildInFlight.add(sessionId);
     try {
-        if (frameBuildInFlight.has(sessionId)) {
-            return true;
-        }
-        frameBuildInFlight.add(sessionId);
         const result = await getSessionScreenshotFrames(sessionId, {
             skipCache: false,
             urlMode: 'none',
