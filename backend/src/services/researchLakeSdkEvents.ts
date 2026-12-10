@@ -17,7 +17,7 @@
  * download and hash functions so the same code serves the export workers, the
  * timeline driver, and unit tests.
  */
-import { mapWithConcurrency } from '../utils/mapWithConcurrency.js';
+import { prefetchInOrder } from '../utils/prefetchInOrder.js';
 import { parseMaybeGzippedJson } from '../utils/gzipJson.js';
 import {
     getFirstTouchPointFromTelemetryEvent,
@@ -206,8 +206,6 @@ export type SdkEventTimelineParams = {
 };
 
 type ParsedArtifact = {
-    artifact: SdkEventArtifact;
-    index: number;
     events: unknown[];
     screenWidth: number | null;
     screenHeight: number | null;
@@ -430,8 +428,11 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
         return unavailableSdkEventTimeline(params.artifacts, 'artifact_count_exceeded');
     }
 
-    const parsed = await mapWithConcurrency(eventArtifacts, params.artifactConcurrency ?? 6, async (artifact, index): Promise<ParsedArtifact> => {
-        const base: ParsedArtifact = { artifact, index, events: [], screenWidth: null, screenHeight: null, status: 'missing' };
+    const concurrency = Math.max(1, Math.trunc(params.artifactConcurrency ?? 6) || 1);
+    // Consume decoded artifacts in order so raw telemetry is released as soon
+    // as its sanitized rows are built.
+    const parsed = prefetchInOrder(eventArtifacts, concurrency, async (artifact): Promise<ParsedArtifact> => {
+        const base: ParsedArtifact = { events: [], screenWidth: null, screenHeight: null, status: 'missing' };
         const declared = finiteNumber(artifact.declared_size_bytes) ?? finiteNumber(artifact.size_bytes);
         if (declared !== null && declared > SDK_EVENT_ARTIFACT_MAX_COMPRESSED_BYTES) return { ...base, status: 'oversized' };
         let data: Buffer | null = null;
@@ -458,6 +459,7 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
 
     const typeCounts: Record<string, number> = {};
     const rows: SdkEventRow[] = [];
+    let readCount = 0;
     let missing = 0;
     let oversized = 0;
     let unrecognized = 0;
@@ -471,19 +473,20 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
     type Pending = { row: SdkEventRow; deviceTs: number | null; marker: GameplayMarker | null; taggedGameplayId: string | null };
     const pending: Pending[] = [];
 
-    for (const entry of parsed) {
+    for await (const { item: artifact, index, value: entry } of parsed) {
         if (entry.status === 'missing') { missing += 1; continue; }
         if (entry.status === 'oversized') { oversized += 1; missing += 1; continue; }
+        readCount += 1;
         carriedWidth = entry.screenWidth ?? carriedWidth;
         carriedHeight = entry.screenHeight ?? carriedHeight;
-        const artifactKey = params.hash(`${params.projectKey}:artifact:${entry.artifact.id}`, 20);
+        const artifactKey = params.hash(`${params.projectKey}:artifact:${artifact.id}`, 20);
         entry.events.forEach((rawEvent, ordinal) => {
             const event = objectValue(rawEvent);
             if (!event) return;
             const classified = classifyType(event);
             if (classified === 'skip') return;
             if (classified === 'unrecognized') { unrecognized += 1; return; }
-            const row = emptyRow(0, classified, entry.index, artifactKey, ordinal);
+            const row = emptyRow(0, classified, index, artifactKey, ordinal);
             const deviceTs = deviceTimestampMs(event);
             if (deviceTs !== null) {
                 row.elapsed_ms = deviceTs - startedAtMs;
@@ -634,7 +637,6 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
     }
     const gameplayIntervals = gameplayIntervalRows(intervals, params.projectKey, params.hash);
 
-    const readCount = parsed.filter((entry) => entry.status === 'read').length;
     const status: SdkEventTimelineStatus = eventArtifacts.length === 0 || readCount === 0
         ? 'unavailable'
         : missing > 0 ? 'partial' : 'observed';

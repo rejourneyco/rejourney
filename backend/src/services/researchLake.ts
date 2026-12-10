@@ -301,16 +301,25 @@ type ResearchUiElementRow = Record<string, unknown> & {
     role: string;
 };
 
-type ScreenshotFeatureGrid = {
+// Keep byte-sized cells from the native decoder through export. JSONL consumers
+// still receive arrays of numbers, and conversion only retains one row at a time.
+class ScreenshotGrid extends Uint8Array {
+    toJSON(): number[] {
+        const values = new Array<number>(this.length);
+        for (let index = 0; index < this.length; index++) values[index] = this[index];
+        return values;
+    }
+}
+
+type ScreenshotCells = { lumaGrid: ScreenshotGrid; edgeGrid: ScreenshotGrid; colorGrid: ScreenshotGrid };
+
+type ScreenshotFeatureGrid = ScreenshotCells & {
     width: number;
     height: number;
     gridColumns: number;
     gridRows: number;
     orientation: ScreenOrientation;
     formFactor: ScreenFormFactor;
-    lumaGrid: number[];
-    edgeGrid: number[];
-    colorGrid: number[];
     signature: string;
     featureGridStatus: 'ok' | 'decode_failed';
 };
@@ -1905,20 +1914,20 @@ function quantizeColor(r: number, g: number, b: number): number {
     return 6;
 }
 
-function unpackScreenshotCells(packed: Buffer | null, { columns, rows }: FeatureGridSpec) {
+function unpackScreenshotCells(packed: Buffer | null, { columns, rows }: FeatureGridSpec): ScreenshotCells | null {
     const cells = columns * rows;
-    if (!packed || packed.length !== cells * 3) return null;
+    if (!packed || packed.length !== cells * 3 || !(packed.buffer instanceof ArrayBuffer)) return null;
     return {
-        lumaGrid: Array.from(packed.subarray(0, cells)),
-        edgeGrid: Array.from(packed.subarray(cells, 2 * cells)),
-        colorGrid: Array.from(packed.subarray(2 * cells)),
+        lumaGrid: new ScreenshotGrid(packed.buffer, packed.byteOffset, cells),
+        edgeGrid: new ScreenshotGrid(packed.buffer, packed.byteOffset + cells, cells),
+        colorGrid: new ScreenshotGrid(packed.buffer, packed.byteOffset + 2 * cells, cells),
     };
 }
 
 async function sampleScreenshotCells(
     decoded: { width: number; height: number; data: Uint8Array },
     gridSpec: FeatureGridSpec,
-): Promise<{ lumaGrid: number[]; edgeGrid: number[]; colorGrid: number[] }> {
+): Promise<ScreenshotCells> {
     const { width, height, data } = decoded;
     const { columns, rows } = gridSpec;
     const native = sampleNativeResearchFeatureGrid(data, width, height, columns, rows);
@@ -1930,9 +1939,10 @@ async function sampleScreenshotCells(
             logger.warn({ err }, 'Rust screenshot feature sampling failed, using the JavaScript sampler');
         }
     }
-    const lumaGrid: number[] = [];
-    const edgeGrid: number[] = [];
-    const colorGrid: number[] = [];
+    const cells = rows * columns;
+    const lumaGrid = new ScreenshotGrid(cells);
+    const edgeGrid = new ScreenshotGrid(cells);
+    const colorGrid = new ScreenshotGrid(cells);
     for (let gy = 0; gy < gridSpec.rows; gy++) {
         for (let gx = 0; gx < gridSpec.columns; gx++) {
             const x0 = Math.min(decoded.width - 1, Math.floor((gx * decoded.width) / gridSpec.columns));
@@ -1982,9 +1992,10 @@ async function sampleScreenshotCells(
             }
 
             const divisor = Math.max(1, samples);
-            lumaGrid.push(quantizeByte(lumaSum / divisor));
-            edgeGrid.push(quantizeByte(edgeSum / divisor));
-            colorGrid.push(quantizeColor(rSum / divisor, gSum / divisor, bSum / divisor));
+            const cell = gy * columns + gx;
+            lumaGrid[cell] = quantizeByte(lumaSum / divisor);
+            edgeGrid[cell] = quantizeByte(edgeSum / divisor);
+            colorGrid[cell] = quantizeColor(rSum / divisor, gSum / divisor, bSum / divisor);
         }
     }
     return { lumaGrid, edgeGrid, colorGrid };
@@ -2043,9 +2054,9 @@ async function imageFeatureGrid(buffer: Buffer): Promise<ScreenshotFeatureGrid |
         if (!dimensions) return null;
         const gridSpec = visualGridSpecForDimensions(dimensions.width, dimensions.height);
         const gridCellCount = gridSpec.columns * gridSpec.rows;
-        const lumaGrid = Array.from({ length: gridCellCount }, () => 0);
-        const edgeGrid = Array.from({ length: gridCellCount }, () => 0);
-        const colorGrid = Array.from({ length: gridCellCount }, () => 0);
+        const lumaGrid = new ScreenshotGrid(gridCellCount);
+        const edgeGrid = new ScreenshotGrid(gridCellCount);
+        const colorGrid = new ScreenshotGrid(gridCellCount);
         return {
             width: dimensions.width,
             height: dimensions.height,
@@ -2062,7 +2073,7 @@ async function imageFeatureGrid(buffer: Buffer): Promise<ScreenshotFeatureGrid |
     }
 }
 
-function gridDelta(a: number[] | null, b: number[]): number | null {
+function gridDelta(a: ScreenshotGrid | null, b: ScreenshotGrid): number | null {
     if (!a || a.length !== b.length) return null;
     const total = b.reduce((sum, value, index) => sum + Math.abs(value - a[index]), 0);
     return Math.round(total / b.length);
@@ -2576,7 +2587,7 @@ async function buildScreenshotVisualRows(
     const skeleton: ResearchUiElementRow[] = [];
     let sessionFrameIndex = 0;
     const recentFeatures = new Map<string, ScreenshotFeatureGrid | null>();
-    let previousLumaGrid: number[] | null = null;
+    let previousLumaGrid: ScreenshotGrid | null = null;
     const sessionStartMs = session.started_at.getTime();
     const sessionEndMs = session.ended_at?.getTime() ?? null;
     const upperBound = sessionEndMs ? sessionEndMs + 5_000 : Infinity;
@@ -3349,7 +3360,7 @@ function containsIdentifierRisk(value: unknown): boolean {
         if (typeof entry === 'string') {
             return riskyValuePatterns.some((pattern) => pattern.test(entry));
         }
-        if (!entry || typeof entry !== 'object') return false;
+        if (!entry || typeof entry !== 'object' || entry instanceof ScreenshotGrid) return false;
         if (Array.isArray(entry)) return entry.some((item) => visit(item));
         return Object.entries(entry as Record<string, unknown>).some(([key, nested]) => (
             riskyKeyNames.has(key.toLowerCase()) || visit(nested)

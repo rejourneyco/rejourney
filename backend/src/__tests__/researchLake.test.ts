@@ -172,6 +172,8 @@ describe('research lake anonymized payload shape', () => {
         expect(features?.lumaGrid.every((value) => value >= 0 && value <= 15)).toBe(true);
         expect(features?.edgeGrid.every((value) => value >= 0 && value <= 15)).toBe(true);
         expect(features?.lumaGrid.at(-1)).toBeGreaterThan(0);
+        const line = __researchLakeTestInternals.jsonlBuffer([{ luma_grid: features!.lumaGrid }]);
+        expect(JSON.parse(line.toString('utf8')).luma_grid).toEqual(Array.from(features!.lumaGrid));
     });
 
     it('matches the established feature signature for an odd-sized RGB screenshot', async () => {

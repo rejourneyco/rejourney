@@ -90,6 +90,28 @@ describe('SDK event timeline builder', () => {
         expect(timeline.summary.sdk_event_type_counts.touch).toBe(2);
     });
 
+    it('consumes sequentially downloaded artifacts before fetching the next one', async () => {
+        let firstProcessed = false;
+        let secondSawFirstProcessed = false;
+        const timeline = await buildSdkEventTimeline({
+            session: { started_at: startedAt },
+            artifacts: [artifact('a', t(0)), artifact('b', t(10))],
+            projectKey: 'projkey',
+            hash: (value, length) => {
+                if (value === 'projkey:artifact:a') firstProcessed = true;
+                return hash(value, length);
+            },
+            positionBuckets,
+            artifactConcurrency: 1,
+            download: async (item) => {
+                if (item.id === 'b') secondSawFirstProcessed = firstProcessed;
+                return envelope([{ type: 'custom', name: item.id, timestamp: t(1) }]);
+            },
+        });
+        expect(secondSawFirstProcessed).toBe(true);
+        expect(timeline.rows.map((row) => row.source_artifact_index)).toEqual([0, 1]);
+    });
+
     it('accepts plain JSON and bare arrays', async () => {
         const plain = await buildFixture({ gzip: false });
         expect(plain.rows).toHaveLength(14);
