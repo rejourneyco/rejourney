@@ -91,9 +91,9 @@ RUN --mount=type=cache,target=/root/.npm \
 # Copy built code from build stage
 COPY --chown=node:node --from=build /app/backend/dist backend/dist
 
-# Native screenshot parsing runs off the Node event loop.
+# Native artifact and archive processing runs off the Node event loop.
 COPY --from=replay-native --chown=node:node /native/target/release/librejourney_replay_native.so backend/native/replay_archive.node
-RUN node -e 'const addon = require("./backend/native/replay_archive.node"); for (const name of ["extractScreenshotArchive", "inspectIngestJsonArtifact", "computeMobileAttentionTouchScores"]) if (typeof addon[name] !== "function") throw new Error("Missing Rust binding: " + name)'
+RUN node -e 'const addon = require("./backend/native/replay_archive.node"); for (const name of ["extractScreenshotArchive", "inspectIngestJsonArtifact", "computeMobileAttentionTouchScores", "buildResearchZip", "compressResearchGzip"]) if (typeof addon[name] !== "function") throw new Error("Missing Rust binding: " + name)'
 
 # Copy required package.json for runtime
 COPY --chown=node:node backend/package.json backend/

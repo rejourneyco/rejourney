@@ -28,6 +28,8 @@ export type InspectedJsonArtifact = {
 };
 
 type ReplayNativeBinding = {
+    compressResearchGzip?: (input: Buffer) => Promise<Buffer>;
+    buildResearchZip?: (files: { name: string; buffer: Buffer }[], store: boolean) => Promise<Buffer>;
     computeMobileAttentionTouchScores?: (
         tiles: Uint32Array,
         touches: Float64Array,
@@ -108,4 +110,20 @@ export function computeNativeMobileAttentionTouchScores(
     radius: number,
 ): Promise<Float64Array> | undefined {
     return loadBinding()?.computeMobileAttentionTouchScores?.(tiles, touches, width, height, radius);
+}
+
+export function buildNativeResearchZip(
+    files: { name: string; buffer: Buffer }[],
+    store: boolean,
+): Promise<Buffer> | undefined {
+    if (process.env.RJ_NATIVE_RESEARCH_ZIP === 'false') return undefined;
+    const bytes = files.reduce((sum, file) => sum + file.buffer.length, 0);
+    if (bytes < 128 * 1024 || bytes > 256 * 1024 * 1024 || files.length > 16_384) return undefined;
+    if (files.some(({ name }) => name.includes('\\') || name.startsWith('/') || name.split('/').includes('..'))) return undefined;
+    return loadBinding()?.buildResearchZip?.(files, store);
+}
+
+export function compressNativeResearchGzip(input: Buffer): Promise<Buffer> | undefined {
+    if (input.length < 128 * 1024 || process.env.RJ_NATIVE_RESEARCH_GZIP === 'false') return undefined;
+    return loadBinding()?.compressResearchGzip?.(input);
 }

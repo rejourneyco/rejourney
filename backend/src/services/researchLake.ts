@@ -1,3 +1,4 @@
+import { buildNativeResearchZip, compressNativeResearchGzip } from './nativeArtifactProcessing.js';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { gzip } from 'node:zlib';
@@ -420,7 +421,16 @@ function jsonlBuffer(rows: unknown[]): Buffer {
     return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
-function gzipBuffer(buffer: Buffer): Promise<Buffer> {
+async function gzipBuffer(buffer: Buffer): Promise<Buffer> {
+    const native = compressNativeResearchGzip(buffer);
+    if (native) {
+        try {
+            return await native;
+        } catch (err) {
+            logger.warn({ err }, 'Rust research gzip writer failed; using the existing gzip writer');
+        }
+    }
+
     return new Promise((resolve, reject) => {
         gzip(buffer, (err, result) => {
             if (err) reject(err);
@@ -429,10 +439,19 @@ function gzipBuffer(buffer: Buffer): Promise<Buffer> {
     });
 }
 
-function createZipArchiveBuffer(
+async function createZipArchiveBuffer(
     files: { name: string; buffer: Buffer }[],
     options: { store?: boolean } = {},
 ): Promise<Buffer> {
+    const native = buildNativeResearchZip(files, options.store === true);
+    if (native) {
+        try {
+            return await native;
+        } catch (err) {
+            logger.warn({ err }, 'Rust research archive writer failed; using the existing ZIP writer');
+        }
+    }
+
     return new Promise((resolve, reject) => {
         // JPEG media is already compressed, so store mode avoids needless CPU.
         // Metadata uses deflate level 6 to balance compression and worker load.

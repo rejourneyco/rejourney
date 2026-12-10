@@ -2,6 +2,7 @@ mod archive;
 mod attention;
 mod clock_scan;
 mod event_summary;
+mod research_archive;
 
 pub use attention::compute_mobile_attention_touch_scores;
 
@@ -153,4 +154,61 @@ pub fn inspect_ingest_json_artifact(
         future_threshold,
         verification,
     })
+}
+
+#[napi(object)]
+pub struct ResearchZipFile {
+    pub name: String,
+    pub buffer: Buffer,
+}
+
+pub struct BuildResearchZip {
+    files: Vec<ResearchZipFile>,
+    store: bool,
+}
+
+impl Task for BuildResearchZip {
+    type Output = Buffer;
+    type JsValue = Buffer;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let files = self
+            .files
+            .iter()
+            .map(|f| (f.name.as_str(), f.buffer.as_ref()));
+        research_archive::create_zip(files, self.store)
+            .map(Buffer::from)
+            .map_err(|err| Error::from_reason(err.to_string()))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi]
+pub fn build_research_zip(files: Vec<ResearchZipFile>, store: bool) -> AsyncTask<BuildResearchZip> {
+    AsyncTask::new(BuildResearchZip { files, store })
+}
+
+pub struct CompressResearchGzip(Buffer);
+
+impl Task for CompressResearchGzip {
+    type Output = Buffer;
+    type JsValue = Buffer;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        research_archive::gzip_bytes(&self.0)
+            .map(Buffer::from)
+            .map_err(|err| Error::from_reason(err.to_string()))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi]
+pub fn compress_research_gzip(input: Buffer) -> AsyncTask<CompressResearchGzip> {
+    AsyncTask::new(CompressResearchGzip(input))
 }

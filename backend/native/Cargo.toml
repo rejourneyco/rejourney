@@ -15,5 +15,7 @@ napi-derive = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
 [build-dependencies]
 napi-build = "2"
