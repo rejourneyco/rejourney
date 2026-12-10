@@ -1,5 +1,7 @@
 import { ApiError } from '../middleware/errorHandler.js';
 
+export const IMMUTABLE_INGEST_SESSION_STATUSES = ['failed', 'deleted'] as const;
+
 /** Minimal session row shape for ingest immutability checks */
 export type SessionIngestGuardRow = {
     status: string;
@@ -13,7 +15,7 @@ export type SessionIngestGuardRow = {
  * retention-purged recording. `ready` is reopenable.
  */
 export function isSessionIngestImmutable(session: SessionIngestGuardRow): boolean {
-    if (session.status === 'failed' || session.status === 'deleted') {
+    if (IMMUTABLE_INGEST_SESSION_STATUSES.some((status) => session.status === status)) {
         return true;
     }
     if (session.recordingDeleted || session.isReplayExpired) {

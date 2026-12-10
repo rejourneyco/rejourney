@@ -1,5 +1,6 @@
-import { sql } from 'drizzle-orm';
-import { sessionMetrics } from '../db/client.js';
+import { and, eq, notInArray, sql } from 'drizzle-orm';
+import { db, sessionMetrics, sessions } from '../db/client.js';
+import { IMMUTABLE_INGEST_SESSION_STATUSES } from './sessionIngestImmutability.js';
 
 export type NormalizedSdkTelemetry = {
     uploadSuccessCount?: number;
@@ -99,4 +100,24 @@ export function buildSdkTelemetryMergeSet(sdk: NormalizedSdkTelemetry): Record<s
     }
 
     return updates;
+}
+
+/** Merge reported replay counters while checking ownership and status in the same write. */
+export async function updateReplayUploadSdkTelemetry(
+    projectId: string,
+    sessionId: string,
+    telemetry: NormalizedSdkTelemetry | null,
+): Promise<void> {
+    if (!telemetry) return;
+    await db.update(sessionMetrics)
+        .set(buildSdkTelemetryMergeSet(telemetry))
+        .from(sessions)
+        .where(and(
+            eq(sessionMetrics.sessionId, sessions.id),
+            eq(sessions.id, sessionId),
+            eq(sessions.projectId, projectId),
+            notInArray(sessions.status, [...IMMUTABLE_INGEST_SESSION_STATUSES]),
+            sql`${sessions.recordingDeleted} IS NOT TRUE`,
+            sql`${sessions.isReplayExpired} IS NOT TRUE`,
+        ));
 }

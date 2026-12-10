@@ -48,7 +48,7 @@ import {
     parseRequestedSizeBytes,
     parseSegmentId,
 } from '../services/ingestProtocol.js';
-import { buildSdkTelemetryMergeSet, normalizeSdkTelemetry } from '../services/ingestSdkTelemetry.js';
+import { buildSdkTelemetryMergeSet, normalizeSdkTelemetry, updateReplayUploadSdkTelemetry } from '../services/ingestSdkTelemetry.js';
 import { getRequestIp } from '../utils/requestIp.js';
 import { getRedisDiagnosticsForLog } from '../db/redis.js';
 import {
@@ -875,20 +875,7 @@ router.post(
             startTime,
         });
 
-        const [session] = await db
-            .select()
-            .from(sessions)
-            .where(and(eq(sessions.id, sessionId), eq(sessions.projectId, projectId)))
-            .limit(1);
-        const sessionOpen = Boolean(session && !isSessionIngestImmutable(session));
-        if (normalizedSdkTelemetry && sessionOpen) {
-            const sdkUpdates = buildSdkTelemetryMergeSet(normalizedSdkTelemetry);
-            if (Object.keys(sdkUpdates).length > 0) {
-                await db.update(sessionMetrics)
-                    .set(sdkUpdates)
-                    .where(eq(sessionMetrics.sessionId, sessionId));
-            }
-        }
+        await updateReplayUploadSdkTelemetry(projectId, sessionId, normalizedSdkTelemetry);
 
         const completion = await completeArtifactUpload({
             projectId,
@@ -911,7 +898,7 @@ router.post(
         log.info({
             actualSizeBytes,
             eventCount,
-            hadSdkTelemetry: Boolean(normalizedSdkTelemetry && sessionOpen),
+            hadSdkTelemetry: Boolean(normalizedSdkTelemetry),
             queued: completion.queued,
             alreadyCompleted: completion.alreadyCompleted,
             ignored: completion.ignored,
@@ -1348,20 +1335,7 @@ router.post(
             startTime,
         });
 
-        const [segSession] = await db
-            .select()
-            .from(sessions)
-            .where(and(eq(sessions.id, sessionId), eq(sessions.projectId, projectId)))
-            .limit(1);
-        const segSessionOpen = Boolean(segSession && !isSessionIngestImmutable(segSession));
-        if (normalizedSdkTelemetry && segSessionOpen) {
-            const sdkUpdates = buildSdkTelemetryMergeSet(normalizedSdkTelemetry);
-            if (Object.keys(sdkUpdates).length > 0) {
-                await db.update(sessionMetrics)
-                    .set(sdkUpdates)
-                    .where(eq(sessionMetrics.sessionId, sessionId));
-            }
-        }
+        await updateReplayUploadSdkTelemetry(projectId, sessionId, normalizedSdkTelemetry);
 
         const completion = await completeArtifactUpload({
             projectId,
@@ -1384,7 +1358,7 @@ router.post(
         log.info({
             actualSizeBytes,
             frameCount,
-            hadSdkTelemetry: Boolean(normalizedSdkTelemetry && segSessionOpen),
+            hadSdkTelemetry: Boolean(normalizedSdkTelemetry),
             queued: completion.queued,
             alreadyCompleted: completion.alreadyCompleted,
             ignored: completion.ignored,
