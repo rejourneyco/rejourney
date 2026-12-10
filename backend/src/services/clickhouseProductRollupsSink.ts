@@ -452,23 +452,88 @@ export async function writeScreenHeatmapDailyRollupsToClickHouse(params: {
     }
 }
 
-export async function writeDeviceUsageDailyRollupToClickHouse(row: ClickHouseDeviceUsageDailyRollupRow): Promise<void> {
-    if (!hasClickHouseDeviceUsageDailyRollupValue(row)) return;
-    if (!isClickHouseProductRollupsWritesEnabled()) return;
-
+async function writeDeviceUsageRows(rows: ClickHouseDeviceUsageDailyRollupRow[]): Promise<void> {
     try {
         await getClickHouseClient().insert({
             table: 'device_usage_daily_rollups',
-            values: [row],
+            values: rows,
             format: 'JSONEachRow',
             clickhouse_settings: clickHouseInsertSettings(),
         });
     } catch (err) {
-        logger.error({
-            err,
-            projectId: row.project_id,
-            period: row.period,
-        }, 'ClickHouse device usage rollup insert failed');
+        logger.error({ err, rowCount: rows.length }, 'ClickHouse device usage rollup insert failed');
         throw err;
     }
+}
+
+export async function writeDeviceUsageDailyRollupToClickHouse(row: ClickHouseDeviceUsageDailyRollupRow): Promise<void> {
+    if (!hasClickHouseDeviceUsageDailyRollupValue(row) || !isClickHouseProductRollupsWritesEnabled()) return;
+    await writeDeviceUsageRows([row]);
+}
+
+// Keep the HTTP usage increments off the request path while combining many small writes.
+const DEVICE_USAGE_BATCH_MS = 1_000;
+const DEVICE_USAGE_MAX_BATCH_ROWS = 256;
+const DEVICE_USAGE_MAX_IN_FLIGHT = 2;
+const DEVICE_USAGE_COUNTERS = ['bytes_uploaded', 'minutes_recorded', 'sessions_started', 'request_count'] as const;
+
+type DeviceUsageBatch = {
+    rows: Map<string, ClickHouseDeviceUsageDailyRollupRow>;
+    done: Promise<void>;
+    flush: () => void;
+};
+
+let pendingDeviceUsageBatch: DeviceUsageBatch | undefined;
+const deviceUsageInFlight = new Set<Promise<void>>();
+
+function createDeviceUsageBatch(): DeviceUsageBatch {
+    const rows = new Map<string, ClickHouseDeviceUsageDailyRollupRow>();
+    let resolve: () => void;
+    let reject: (error: unknown) => void;
+    const done = new Promise<void>((onResolve, onReject) => {
+        resolve = onResolve;
+        reject = onReject;
+    });
+    const batch: DeviceUsageBatch = {
+        rows,
+        done,
+        flush() {
+            if (pendingDeviceUsageBatch !== batch) return;
+            clearTimeout(timer);
+            pendingDeviceUsageBatch = undefined;
+            deviceUsageInFlight.add(done);
+            void writeDeviceUsageRows(Array.from(rows.values()))
+                .then(resolve!, reject!)
+                .finally(() => deviceUsageInFlight.delete(done));
+        },
+    };
+    const timer = setTimeout(batch.flush, DEVICE_USAGE_BATCH_MS);
+    return batch;
+}
+
+export async function queueDeviceUsageDailyRollupToClickHouse(row: ClickHouseDeviceUsageDailyRollupRow): Promise<void> {
+    if (!hasClickHouseDeviceUsageDailyRollupValue(row) || !isClickHouseProductRollupsWritesEnabled()) return;
+    // Preserve the original write path if the bounded batching queue is backed up.
+    if (deviceUsageInFlight.size >= DEVICE_USAGE_MAX_IN_FLIGHT) {
+        await writeDeviceUsageRows([row]);
+        return;
+    }
+    const batch = pendingDeviceUsageBatch ??= createDeviceUsageBatch();
+    const key = JSON.stringify([row.project_id, row.period, row.source, row.schema_version]);
+    const existing = batch.rows.get(key);
+    if (existing) {
+        for (const field of DEVICE_USAGE_COUNTERS) {
+            existing[field] = (BigInt(existing[field]) + BigInt(row[field])).toString();
+        }
+        if (row.updated_at > existing.updated_at) existing.updated_at = row.updated_at;
+    } else {
+        batch.rows.set(key, { ...row });
+    }
+    if (batch.rows.size >= DEVICE_USAGE_MAX_BATCH_ROWS) batch.flush();
+    await batch.done;
+}
+
+export async function flushDeviceUsageDailyRollups(): Promise<void> {
+    pendingDeviceUsageBatch?.flush();
+    await Promise.allSettled(deviceUsageInFlight);
 }

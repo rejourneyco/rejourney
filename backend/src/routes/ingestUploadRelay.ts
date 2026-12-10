@@ -6,24 +6,30 @@ import { ApiError, asyncHandler } from '../middleware/index.js';
 import { logger } from '../logger.js';
 import {
     markArtifactBuffered,
+    markArtifactUploadStored,
     markArtifactUploadInterrupted,
 } from '../services/ingestArtifactLifecycle.js';
 import {
     verifyArtifactUploadRelayTokenResult,
 } from '../services/ingestUploadRelay.js';
 import { deleteArtifactBuffer, getRedisDiagnosticsForLog, setArtifactBuffer } from '../db/redis.js';
+import { uploadToS3ForArtifact } from '../db/s3.js';
+import { acquireLock } from '../services/distributedLock.js';
 import { assertSessionAcceptsNewIngestWork } from '../services/sessionIngestImmutability.js';
 
 const router = Router();
+// Keep slow object storage from retaining unbounded relay bodies in the API.
+const MAX_DIRECT_UPLOADS_PER_PROCESS = 4;
+let directUploadsInProgress = 0;
 
 function parseContentLength(value: string | undefined): number | null {
     if (!value) return null;
     const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed <= 0) return null;
-    return Math.floor(parsed);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+    return parsed;
 }
 
-async function collectRequestBody(req: Request, maxBytes: number): Promise<Buffer> {
+async function collectRequestBody(req: Request, maxBytes: number, contentLength: number | null): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
 
@@ -36,7 +42,10 @@ async function collectRequestBody(req: Request, maxBytes: number): Promise<Buffe
         chunks.push(buf);
     }
 
-    return Buffer.concat(chunks, totalBytes);
+    if (contentLength !== null && totalBytes !== contentLength) {
+        throw ApiError.badRequest('Artifact body length does not match Content-Length');
+    }
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
 }
 
 router.put(
@@ -168,14 +177,14 @@ router.put(
         req.once('aborted', markInterrupted);
         req.once('error', markInterrupted);
         req.once('close', () => {
-            if (!res.writableEnded) {
+            if (!req.complete && !res.writableEnded) {
                 requestInterrupted = true;
             }
         });
 
         let body: Buffer;
         try {
-            body = await collectRequestBody(req, config.INGEST_MAX_OBJECT_BYTES);
+            body = await collectRequestBody(req, config.INGEST_MAX_OBJECT_BYTES, contentLength);
         } catch (err) {
             if (err instanceof ApiError) {
                 throw err;
@@ -210,36 +219,95 @@ router.put(
             return;
         }
 
-        try {
-            await setArtifactBuffer(artifact.id, body);
-            const bufferState = await markArtifactBuffered(artifact.id);
-            if (!bufferState.buffered) {
-                deleteArtifactBuffer(artifact.id).catch((err) => {
-                    log.warn({ err }, 'ingest.relay_buffer_cleanup_failed');
-                });
-            }
-        } catch (err) {
-            log.error(
-                {
-                    event: 'ingest.relay_buffer_write_failed',
-                    errorMessage: String(err),
-                    contentLength,
-                    receivedBytes: body.byteLength,
-                    ...getRedisDiagnosticsForLog(),
-                },
-                'ingest.relay_buffer_write_failed',
-            );
-            throw ApiError.serviceUnavailable('Failed to buffer artifact upload');
+        const directThreshold = config.INGEST_RELAY_DIRECT_STORAGE_MIN_BYTES;
+        const eligibleForDirectUpload = directThreshold > 0 && body.byteLength >= directThreshold;
+        const lease = eligibleForDirectUpload ? await acquireLock(`ingest:relay-upload:${artifact.id}`, 30_000) : null;
+        if (lease?.outcome === 'held_by_other') {
+            throw ApiError.serviceUnavailable('Another upload for this artifact is in progress');
         }
 
-        log.info({
-            event: 'ingest.relay_artifact_buffered',
-            contentLength,
-            receivedBytes: body.byteLength,
-            contentType,
-        });
+        try {
+            if (lease?.outcome === 'acquired' && directUploadsInProgress < MAX_DIRECT_UPLOADS_PER_PROCESS) {
+                const [currentArtifact] = await db.select({ status: recordingArtifacts.status })
+                    .from(recordingArtifacts)
+                    .where(eq(recordingArtifacts.id, artifact.id))
+                    .limit(1);
+                if (!currentArtifact) throw ApiError.notFound('Artifact not found');
+                if (currentArtifact.status === 'ready' || currentArtifact.status === 'uploaded') {
+                    res.status(204).end();
+                    return;
+                }
+                if (currentArtifact.status !== 'pending' && currentArtifact.status !== 'buffered') {
+                    throw ApiError.conflict(`Artifact is not accepting uploads in status ${currentArtifact.status}`);
+                }
 
-        res.status(204).end();
+                if (currentArtifact.status === 'pending' && directUploadsInProgress < MAX_DIRECT_UPLOADS_PER_PROCESS) {
+                    directUploadsInProgress++;
+                    try {
+                        const upload = await uploadToS3ForArtifact(
+                            session.projectId, artifact.s3ObjectKey, body,
+                            'application/octet-stream',
+                            { artifact_id: artifact.id, session_id: session.id, kind: artifact.kind },
+                            artifact.endpointId,
+                        );
+                        if (upload.success) {
+                            const state = await markArtifactUploadStored({
+                                artifactId: artifact.id,
+                                sizeBytes: body.byteLength,
+                                contentType,
+                                endpointId: upload.endpointId,
+                                onlyIfPending: true,
+                            });
+                            if (state.ignored) {
+                                throw ApiError.conflict('Artifact stopped accepting uploads');
+                            }
+                            log.info({
+                                event: 'ingest.relay_artifact_stored_direct',
+                                receivedBytes: body.byteLength,
+                            }, 'ingest.relay_artifact_stored_direct');
+                            res.status(204).end();
+                            return;
+                        }
+                        log.warn({ error: upload.error }, 'ingest.relay_direct_storage_falling_back');
+                    } finally {
+                        directUploadsInProgress--;
+                    }
+                }
+            }
+
+            try {
+                await setArtifactBuffer(artifact.id, body);
+                const bufferState = await markArtifactBuffered(artifact.id);
+                if (!bufferState.buffered) {
+                    deleteArtifactBuffer(artifact.id).catch((err) => {
+                        log.warn({ err }, 'ingest.relay_buffer_cleanup_failed');
+                    });
+                }
+            } catch (err) {
+                log.error(
+                    {
+                        event: 'ingest.relay_buffer_write_failed',
+                        errorMessage: String(err),
+                        contentLength,
+                        receivedBytes: body.byteLength,
+                        ...getRedisDiagnosticsForLog(),
+                    },
+                    'ingest.relay_buffer_write_failed',
+                );
+                throw ApiError.serviceUnavailable('Failed to buffer artifact upload');
+            }
+
+            log.info({
+                event: 'ingest.relay_artifact_buffered',
+                contentLength,
+                receivedBytes: body.byteLength,
+                contentType,
+            });
+
+            res.status(204).end();
+        } finally {
+            if (lease?.outcome === 'acquired') await lease.lock.release();
+        }
     })
 );
 

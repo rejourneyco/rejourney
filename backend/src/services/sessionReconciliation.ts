@@ -398,7 +398,7 @@ export async function reconcileSessionState(sessionId: string, now = new Date())
             await updateDeviceUsage(session.deviceId, session.projectId, {
                 requestCount: 1,
                 minutesRecorded,
-            });
+            }, { immediate: true });
         }
     }
 

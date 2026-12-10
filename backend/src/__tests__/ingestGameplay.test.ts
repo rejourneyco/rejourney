@@ -50,6 +50,8 @@ vi.mock('../services/clickhouseProductRollupsSink.js', () => ({
     writeScreenHeatmapDailyRollupsToClickHouse: vi.fn(async () => undefined),
 }));
 
+import { buildClickHouseApiEndpointEventRow } from '../services/clickhouseApiStatsSink.js';
+import { summarizeNativeNetworkArtifact } from '../services/nativeArtifactProcessing.js';
 import { processEventsArtifact } from '../services/ingestEventArtifactProcessor.js';
 
 const log = { child: () => log, debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() } as any;
@@ -120,5 +122,32 @@ describe('ingest of gameplay intervals', () => {
         // Markers never count as custom analytics events.
         const { metrics } = await ingest([start]);
         expect(metrics).toMatchObject({ customEventCount: 0 });
+    });
+});
+
+describe('canonical network telemetry rollup', () => {
+    it('matches the JavaScript metrics and endpoint row inputs when the native addon is installed', async ({ skip }) => {
+        const events = [
+            { type: 'network_request', timestamp: base, url: 'https://api.example.com/static/a.png?w=1' },
+            { type: 'network_request', timestamp: base + 12, url: 'https://api.example.com/v2/items/123?q=1', method: 'post', statusCode: 200, duration: 15.25 },
+            { type: 'api_call', timestamp: base / 1000 + 1, endpoint: '/v2/items', statusCode: 503, success: false, duration: 91 },
+            { type: 'network_request', timestamp: base + 99, url: 'https://assets.rejourney.co/internal' },
+        ].map((event) => ({ ...event, responseBody: 'payload'.repeat(3000) }));
+        const addon = summarizeNativeNetworkArtifact(Buffer.from(JSON.stringify({ events })));
+        if (!addon) return skip();
+        expect(await addon).toMatchObject({ totalCount: 2, successCount: 1, errorCount: 1 });
+
+        const native = await ingest(events);
+        const rowBuilder = vi.mocked(buildClickHouseApiEndpointEventRow);
+        const nativeRows = [...rowBuilder.mock.calls];
+        rowBuilder.mockClear();
+        vi.stubEnv('RJ_NATIVE_EVENT_ROLLUP', 'false');
+        try {
+            const legacy = await ingest(events);
+            expect(native.metrics).toEqual(legacy.metrics);
+            expect(nativeRows).toEqual(rowBuilder.mock.calls);
+        } finally {
+            vi.unstubAllEnvs();
+        }
     });
 });

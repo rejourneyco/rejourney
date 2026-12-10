@@ -426,6 +426,7 @@ export async function markArtifactUploadStored(params: {
     sizeBytes?: number | null;
     contentType?: string | null;
     endpointId?: string | null;
+    onlyIfPending?: boolean;
 }) {
     const artifactResult = await getArtifactWithSessionById(params.artifactId);
     if (!artifactResult) {
@@ -443,14 +444,22 @@ export async function markArtifactUploadStored(params: {
     const resolvedSizeBytes = params.sizeBytes ?? artifact.sizeBytes ?? artifact.declaredSizeBytes ?? null;
     const resolvedEndpointId = params.endpointId ?? artifact.endpointId ?? null;
 
-    await db.update(recordingArtifacts)
+    const update = db.update(recordingArtifacts)
         .set({
             status: nextStatus,
             sizeBytes: resolvedSizeBytes,
             endpointId: resolvedEndpointId,
             uploadCompletedAt: artifact.uploadCompletedAt ?? uploadedAt,
         })
-        .where(eq(recordingArtifacts.id, artifact.id));
+        .where(params.onlyIfPending
+            ? and(eq(recordingArtifacts.id, artifact.id), eq(recordingArtifacts.status, 'pending'))
+            : eq(recordingArtifacts.id, artifact.id));
+    if (params.onlyIfPending) {
+        const [stored] = await update.returning({ id: recordingArtifacts.id });
+        if (!stored) return { ignored: true, queued: false, alreadyCompleted: false };
+    } else {
+        await update;
+    }
 
     if (!isSessionIngestImmutable(session)) {
         await markSessionIngestActivity(session.id, { at: uploadedAt });

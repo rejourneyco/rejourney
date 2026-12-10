@@ -19,6 +19,8 @@ import {
     buildClickHouseProductAnalyticsDailyRollupRows,
     buildClickHouseScreenHeatmapDailyRollupRows,
     hasClickHouseDeviceUsageDailyRollupValue,
+    flushDeviceUsageDailyRollups,
+    queueDeviceUsageDailyRollupToClickHouse,
     writeDeviceUsageDailyRollupToClickHouse,
     writeProductAnalyticsDailyRollupToClickHouse,
     writeScreenHeatmapDailyRollupsToClickHouse,
@@ -169,6 +171,39 @@ describe('ClickHouse product analytics rollups', () => {
         });
 
         expect(mocks.insert).not.toHaveBeenCalled();
+    });
+
+    it('flushes one batch, summing counters for the same project, day, and source', async () => {
+        const row = {
+            project_id: '3f4f7d8a-7660-4a78-b944-442051c62eca',
+            period: '2026-05-21',
+            bytes_uploaded: '9007199254740993',
+            minutes_recorded: '1',
+            sessions_started: '0',
+            request_count: '1',
+            source: 'test',
+            schema_version: 1,
+            updated_at: '2026-05-21 12:00:00.000',
+        };
+        const pending = [
+            queueDeviceUsageDailyRollupToClickHouse(row),
+            queueDeviceUsageDailyRollupToClickHouse({ ...row, updated_at: '2026-05-21 12:00:00.123' }),
+            queueDeviceUsageDailyRollupToClickHouse({ ...row, period: '2026-05-22' }),
+            queueDeviceUsageDailyRollupToClickHouse({ ...row, source: 'other' }),
+        ];
+
+        expect(mocks.insert).not.toHaveBeenCalled();
+        await flushDeviceUsageDailyRollups();
+        await Promise.all(pending);
+
+        expect(mocks.insert).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            table: 'device_usage_daily_rollups',
+            values: [
+                { ...row, bytes_uploaded: '18014398509481986', minutes_recorded: '2', request_count: '2', updated_at: '2026-05-21 12:00:00.123' },
+                { ...row, period: '2026-05-22' },
+                { ...row, source: 'other' },
+            ],
+        }));
     });
 
     it('reads daily stats with dashboard-compatible breakdown fields', async () => {

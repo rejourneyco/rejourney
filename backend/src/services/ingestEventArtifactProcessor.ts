@@ -1,4 +1,4 @@
-import { decodeArtifactBytes } from './nativeArtifactProcessing.js';
+import { decodeArtifactBytes, summarizeNativeNetworkArtifact } from './nativeArtifactProcessing.js';
 import { createHash } from 'crypto';
 import { gunzipSync } from 'zlib';
 import { and, eq, or, sql } from 'drizzle-orm';
@@ -489,9 +489,20 @@ export async function processEventsArtifact(
     log: any,
     options: { recomputeMobileFrustrationCounts?: boolean } = {},
 ) {
-    const payload = options.recomputeMobileFrustrationCounts === false
-        ? JSON.parse((await decodeArtifactBytes(data)).toString('utf8'))
-        : parseMaybeGzippedJson(data);
+    const decodedData = options.recomputeMobileFrustrationCounts === false
+        ? await decodeArtifactBytes(data)
+        : null;
+    const networkRollup = decodedData
+        ? await summarizeNativeNetworkArtifact(decodedData)?.catch((err) => {
+            log.debug({ err }, 'Native event rollup failed');
+            return null;
+        })
+        : null;
+    const payload = networkRollup
+        ? { deviceInfo: networkRollup.deviceInfo ? JSON.parse(networkRollup.deviceInfo) : null }
+        : decodedData
+            ? JSON.parse(decodedData.toString('utf8'))
+            : parseMaybeGzippedJson(data);
     const eventsData = payload.events || [];
     const deviceInfo = payload.deviceInfo;
     // Update session metadata from device info
@@ -526,19 +537,36 @@ export async function processEventsArtifact(
 
     // Extract event metrics
     let touchCount = 0, scrollCount = 0, gestureCount = 0, inputCount = 0;
-    let networkTotalCount = 0, networkSuccessCount = 0, networkErrorCount = 0;
-    let networkTotalDuration = 0, networkDurationCount = 0;
+    let networkTotalCount = networkRollup?.totalCount ?? 0;
+    let networkSuccessCount = networkRollup?.successCount ?? 0;
+    let networkErrorCount = networkRollup?.errorCount ?? 0;
+    let networkTotalDuration = networkRollup?.totalDuration ?? 0;
+    let networkDurationCount = networkRollup?.durationCount ?? 0;
     let errorCount = 0, rageTapCount = 0, customEventCount = 0;
     let deadTapCount = 0;
     let appStartupTimeMs: number | null = null;
     let observedBackgroundTimeSeconds: number | null = null;
-    let earliestClientEventAt: Date | null = null;
-    let latestClientEventAt: Date | null = null;
+    let earliestClientEventAt = networkRollup ? new Date(networkRollup.startTime) : null;
+    let latestClientEventAt = networkRollup ? new Date(networkRollup.endTime) : null;
     let latestSdkPauseTransition: SdkPauseTransition | null = null;
     const recentTaps: MobileTapPoint[] = [];
     const screenPath: string[] = [];
-    const clickHouseApiEndpointRows: ClickHouseApiEndpointEventRow[] = [];
     const apiEndpointStatsDate = new Date().toISOString().split('T')[0];
+    const clickHouseApiEndpointRows: ClickHouseApiEndpointEventRow[] = networkRollup?.rows.map((row) =>
+        buildClickHouseApiEndpointEventRow({
+            projectId,
+            sessionId: job.sessionId,
+            artifactId: job.artifactId,
+            eventIndex: row.index,
+            method: row.method,
+            path: row.path,
+            statusCode: row.statusCode,
+            isError: row.isError,
+            durationMs: row.duration,
+            eventAt: new Date(row.timestamp),
+            eventDate: apiEndpointStatsDate,
+            region: 'unknown',
+        })) ?? [];
 
     // Collect errors for batch insert
     const errorEvents: Array<{
@@ -1383,5 +1411,10 @@ export async function processEventsArtifact(
             .where(eq(recordingArtifacts.id, job.artifactId));
     }
 
-    log.debug({ eventsCount: eventsData.length, touchCount, rageTapCount }, 'Events artifact processed');
+    log.debug({
+        eventsCount: networkRollup?.eventCount ?? eventsData.length,
+        nativeNetworkRollup: Boolean(networkRollup),
+        touchCount,
+        rageTapCount,
+    }, 'Events artifact processed');
 }

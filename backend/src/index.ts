@@ -22,6 +22,7 @@ import { logger } from './logger.js';
 import { getSafeRequestLogPath, serializeRequestForLogs } from './utils/httpLogging.js';
 import pg from 'pg';
 import { pool } from './db/client.js';
+import { flushDeviceUsageDailyRollups } from './services/clickhouseProductRollupsSink.js';
 import { getRedis, getRedisDiagnosticsForLog, closeRedis, initRedis } from './db/redis.js';
 import routes from './routes/index.js';
 import { csrfProtection, originValidation, errorHandler, notFoundHandler } from './middleware/index.js';
@@ -473,6 +474,7 @@ async function shutdown(signal: string) {
         if (server) {
             await closeHttpServer(server);
         }
+        await flushDeviceUsageDailyRollups();
         await closeRedis();
         await pool.end();
         clearTimeout(forceExitTimer);

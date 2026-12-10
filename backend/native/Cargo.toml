@@ -13,7 +13,7 @@ memchr = "2"
 napi = { version = "3", default-features = false, features = ["napi8"] }
 napi-derive = "3"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 
 zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

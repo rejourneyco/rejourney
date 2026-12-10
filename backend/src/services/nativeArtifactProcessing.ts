@@ -41,7 +41,29 @@ export type InspectedJsonArtifact = {
     };
 };
 
+type NativeNetworkRollup = {
+    eventCount: number;
+    startTime: number;
+    endTime: number;
+    totalCount: number;
+    successCount: number;
+    errorCount: number;
+    durationCount: number;
+    totalDuration: number;
+    deviceInfo?: string;
+    rows: {
+        index: number;
+        timestamp: number;
+        method: string;
+        path: string;
+        statusCode: number;
+        duration: number;
+        isError: boolean;
+    }[];
+};
+
 type ReplayNativeBinding = {
+    summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
     decodeResearchJpegFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer | null>;
     sampleResearchFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer>;
     compressResearchGzip?: (input: Buffer) => Promise<Buffer>;
@@ -97,6 +119,11 @@ export function inspectNativeIngestJsonArtifact(
     if (process.env.RJ_NATIVE_EVENT_CLOCK_SCAN === 'false') return undefined;
     const verifier = verification && INGEST_VERIFICATION[verification];
     return loadBinding()?.inspectIngestJsonArtifact?.(input, maxOutputBytes, futureTimestampThreshold, verifier);
+}
+
+export function summarizeNativeNetworkArtifact(input: Buffer): Promise<NativeNetworkRollup | null> | undefined {
+    if (input.length < 64 * 1024 || process.env.RJ_NATIVE_EVENT_ROLLUP === 'false') return undefined;
+    return loadBinding()?.summarizeNetworkArtifact?.(input);
 }
 
 const gunzipAsync = promisify(gunzip);

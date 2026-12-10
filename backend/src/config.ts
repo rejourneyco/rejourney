@@ -208,6 +208,7 @@ const envSchema = z.object({
 
     // Limits
     MAX_RECORDING_MINUTES: z.string().transform(Number).prefault('10'),
+    INGEST_RELAY_DIRECT_STORAGE_MIN_BYTES: z.coerce.number<string>().int().nonnegative().prefault('262144'),
     INGEST_MAX_OBJECT_BYTES: z.string().transform(Number).prefault('26214400'), // 25 MB
     INGEST_DEVICE_BYTES_PER_MINUTE: z.string().transform(Number).prefault('52428800'), // 50 MB/min per device
     INGEST_DEVICE_BYTES_PER_DAY: z.string().transform(Number).prefault('2147483648'), // 2 GB/day per device

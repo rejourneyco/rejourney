@@ -5,6 +5,7 @@ import { setBoundedMapEntry } from '../utils/boundedMap.js';
 import { lookupGeoIpFromMmdb } from './geoIpMmdb.js';
 import {
     buildClickHouseDeviceUsageDailyRollupRow,
+    queueDeviceUsageDailyRollupToClickHouse,
     writeDeviceUsageDailyRollupToClickHouse,
 } from './clickhouseProductRollupsSink.js';
 
@@ -20,12 +21,16 @@ export async function updateDeviceUsage(
         requestCount?: number;
         sessionsStarted?: number;
         minutesRecorded?: number;
-    }
+    },
+    options: { immediate?: boolean } = {},
 ): Promise<void> {
     const today = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
 
     try {
-        await writeDeviceUsageDailyRollupToClickHouse(buildClickHouseDeviceUsageDailyRollupRow({
+        const write = options.immediate
+            ? writeDeviceUsageDailyRollupToClickHouse
+            : queueDeviceUsageDailyRollupToClickHouse;
+        await write(buildClickHouseDeviceUsageDailyRollupRow({
             projectId,
             period: today,
             bytesUploaded: updates.bytesUploaded || 0,

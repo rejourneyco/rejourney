@@ -4,6 +4,7 @@ mod clock_scan;
 mod event_summary;
 mod feature_grid;
 mod hierarchy_summary;
+mod network_rollup;
 mod research_archive;
 mod research_jpeg;
 
@@ -223,6 +224,51 @@ pub fn inspect_ingest_json_artifact(
         future_threshold,
         verification,
     })
+}
+
+#[napi(object)]
+pub struct NetworkRollupRow {
+    pub index: u32,
+    pub timestamp: f64,
+    pub method: String,
+    pub path: String,
+    pub status_code: f64,
+    pub duration: f64,
+    pub is_error: bool,
+}
+
+#[napi(object)]
+pub struct NetworkRollup {
+    pub event_count: u32,
+    pub start_time: f64,
+    pub end_time: f64,
+    pub total_count: u32,
+    pub success_count: u32,
+    pub error_count: u32,
+    pub duration_count: u32,
+    pub total_duration: f64,
+    pub device_info: Option<String>,
+    pub rows: Vec<NetworkRollupRow>,
+}
+
+pub struct SummarizeNetworkArtifact(Buffer);
+
+impl Task for SummarizeNetworkArtifact {
+    type Output = Option<NetworkRollup>;
+    type JsValue = Option<NetworkRollup>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        Ok(network_rollup::summarize(&self.0))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi]
+pub fn summarize_network_artifact(input: Buffer) -> AsyncTask<SummarizeNetworkArtifact> {
+    AsyncTask::new(SummarizeNetworkArtifact(input))
 }
 
 #[napi(object)]

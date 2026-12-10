@@ -1,0 +1,130 @@
+import express from 'express';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listenEphemeral, type TestServer } from './helpers/httpTestServer.js';
+
+const mocks = vi.hoisted(() => ({
+    read: vi.fn(),
+    upload: vi.fn(),
+    acquire: vi.fn(),
+    release: vi.fn(async () => undefined),
+    store: vi.fn(),
+    buffer: vi.fn(),
+    markBuffered: vi.fn(),
+    deleteBuffer: vi.fn(),
+}));
+
+vi.mock('../db/client.js', () => {
+    const recordingArtifacts = { id: 'artifact.id', status: 'artifact.status', sessionId: 'artifact.session_id' };
+    const sessions = { id: 'session.id' };
+    const chain = { from: () => chain, innerJoin: () => chain, where: () => chain, limit: mocks.read };
+    return { recordingArtifacts, sessions, db: { select: () => chain } };
+});
+vi.mock('drizzle-orm', () => ({ eq: vi.fn() }));
+vi.mock('../logger.js', () => ({
+    logger: { child: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) },
+}));
+vi.mock('../config.js', () => ({
+    config: { INGEST_MAX_OBJECT_BYTES: 4096, INGEST_RELAY_DIRECT_STORAGE_MIN_BYTES: 128 },
+}));
+vi.mock('../middleware/index.js', async () => {
+    const { ApiError, asyncHandler } = await vi.importActual<typeof import('../middleware/errorHandler.js')>('../middleware/errorHandler.js');
+    return { ApiError, asyncHandler };
+});
+vi.mock('../services/ingestUploadRelay.js', () => ({
+    verifyArtifactUploadRelayTokenResult: () => ({ ok: true, payload: { projectId: 'project-1', sessionId: 'session-1' } }),
+}));
+vi.mock('../services/sessionIngestImmutability.js', () => ({ assertSessionAcceptsNewIngestWork: vi.fn() }));
+vi.mock('../services/ingestArtifactLifecycle.js', () => ({
+    markArtifactBuffered: mocks.markBuffered,
+    markArtifactUploadStored: mocks.store,
+    markArtifactUploadInterrupted: vi.fn(),
+}));
+vi.mock('../db/redis.js', () => ({
+    deleteArtifactBuffer: mocks.deleteBuffer,
+    getRedisDiagnosticsForLog: () => ({}),
+    setArtifactBuffer: mocks.buffer,
+}));
+vi.mock('../db/s3.js', () => ({ uploadToS3ForArtifact: mocks.upload }));
+vi.mock('../services/distributedLock.js', () => ({ acquireLock: mocks.acquire }));
+
+import router from '../routes/ingestUploadRelay.js';
+
+describe('relay storage routing', () => {
+    let server: TestServer;
+    const body = 'a'.repeat(128);
+
+    beforeEach(async () => {
+        vi.resetAllMocks();
+        mocks.read.mockResolvedValueOnce([{
+            artifact: {
+                id: 'artifact-1', status: 'pending', kind: 'screenshots', endpointId: 'original', s3ObjectKey: 'object',
+            },
+            session: { id: 'session-1', projectId: 'project-1' },
+        }]).mockResolvedValue([{ status: 'pending' }]);
+        mocks.acquire.mockResolvedValue({ outcome: 'acquired', lock: { release: mocks.release } });
+        mocks.upload.mockResolvedValue({ success: true, endpointId: 'stored' });
+        mocks.store.mockResolvedValue({ ignored: false });
+        mocks.markBuffered.mockResolvedValue({ buffered: true });
+        server = await listenEphemeral();
+        const app = express();
+        app.use(router);
+        app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+            res.sendStatus(err.statusCode ?? 500);
+        });
+        server.handle(app);
+    });
+
+    afterEach(async () => {
+        await server.close();
+    });
+
+    const put = async (baseUrl: string, value: string) =>
+        fetch(`${baseUrl}/artifacts/artifact-1?token=test`, { method: 'PUT', body: value });
+
+    it('stores eligible bytes in object storage, avoiding the Redis payload and flush queue', async () => {
+        const response = await put(server.baseUrl, body);
+
+        expect(response.status).toBe(204);
+        expect(mocks.upload).toHaveBeenCalledWith('project-1', 'object', Buffer.from(body), 'application/octet-stream',
+            { artifact_id: 'artifact-1', session_id: 'session-1', kind: 'screenshots' }, 'original');
+        expect(mocks.store).toHaveBeenCalledWith(expect.objectContaining({
+            artifactId: 'artifact-1', endpointId: 'stored', sizeBytes: 128, onlyIfPending: true,
+        }));
+        expect(mocks.buffer).not.toHaveBeenCalled();
+        expect(mocks.markBuffered).not.toHaveBeenCalled();
+        expect(mocks.release).toHaveBeenCalledOnce();
+    });
+
+    it('buffers the original bytes when the direct object write fails', async () => {
+        mocks.upload.mockResolvedValue({ success: false, error: 'timeout' });
+
+        expect((await put(server.baseUrl, body)).status).toBe(204);
+        expect(mocks.store).not.toHaveBeenCalled();
+        expect(mocks.buffer).toHaveBeenCalledWith('artifact-1', Buffer.from(body));
+        expect(mocks.markBuffered).toHaveBeenCalledWith('artifact-1');
+        expect(mocks.release).toHaveBeenCalledOnce();
+    });
+
+    it('keeps small uploads on the existing flush path', async () => {
+        expect((await put(server.baseUrl, 'small')).status).toBe(204);
+        expect(mocks.acquire).not.toHaveBeenCalled();
+        expect(mocks.upload).not.toHaveBeenCalled();
+        expect(mocks.buffer).toHaveBeenCalledWith('artifact-1', Buffer.from('small'));
+    });
+
+    it('preserves a successful object write when updating its record fails', async () => {
+        mocks.store.mockRejectedValue(new Error('database unavailable'));
+
+        expect((await put(server.baseUrl, body)).status).toBe(500);
+        expect(mocks.buffer).not.toHaveBeenCalled();
+        expect(mocks.release).toHaveBeenCalledOnce();
+    });
+
+    it('avoids a second write if another request is uploading the same artifact', async () => {
+        mocks.acquire.mockResolvedValue({ outcome: 'held_by_other' });
+
+        expect((await put(server.baseUrl, body)).status).toBe(503);
+        expect(mocks.upload).not.toHaveBeenCalled();
+        expect(mocks.buffer).not.toHaveBeenCalled();
+    });
+});
