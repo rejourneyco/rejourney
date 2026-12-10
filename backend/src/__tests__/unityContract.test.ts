@@ -8,9 +8,9 @@ import { normalizeReplayEventPayload } from '../services/replayEventPayload.js';
 import { extractMobileHierarchySnapshotsFromArtifact } from '../utils/mobileAttentionHeatmap.js';
 
 describe('Unity mobile contract', () => {
-    it('parses the Unity artifact fixture without exposing input labels or losing clocks', () => {
+    it('parses the Unity artifact fixture without exposing input labels or losing clocks', async () => {
         const fixture = JSON.parse(readFileSync(new URL('../__fixtures__/unity/session.json', import.meta.url), 'utf8'));
-        const snapshots = extractMobileHierarchySnapshotsFromArtifact(gzipSync(JSON.stringify(fixture.hierarchy)), 'unity/hierarchy.json.gz', 1770000999999);
+        const snapshots = await extractMobileHierarchySnapshotsFromArtifact(gzipSync(JSON.stringify(fixture.hierarchy)), 'unity/hierarchy.json.gz', 1770000999999);
         expect(snapshots[0].timestamp).toBe(1770000000200);
         expect(snapshots[0].screen).toMatchObject({ width: 1080, height: 1920 });
         expect(JSON.stringify(snapshots[0])).toContain('[masked]');

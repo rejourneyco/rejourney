@@ -233,7 +233,7 @@ describe('webAttentionHeatmap', () => {
         expect(centerHeavy.length).toBeLessThan(result.hotspots.length);
     });
 
-    it('extracts gzipped rrweb envelopes', () => {
+    it('extracts gzipped rrweb envelopes', async () => {
         const artifact = gzipSync(JSON.stringify({
             format: 'rrweb',
             page: { width: 1440, height: 4200 },
@@ -241,7 +241,7 @@ describe('webAttentionHeatmap', () => {
             events: [meta(1_000)],
         }));
 
-        const extracted = extractRrwebEventsFromArtifact(artifact, 'segment.rrweb.json.gz');
+        const extracted = await extractRrwebEventsFromArtifact(artifact, 'segment.rrweb.json.gz');
         expect(extracted.events).toHaveLength(1);
         expect(extracted.page?.height).toBe(4200);
         expect(extracted.viewport?.height).toBe(900);

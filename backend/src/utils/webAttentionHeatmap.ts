@@ -1,4 +1,4 @@
-import { gunzipSync } from 'zlib';
+import { decodeReplayJsonBytes } from '../services/nativeArtifactProcessing.js';
 import { normalizeHeatmapScreenName } from './heatmapScreens.js';
 
 const EVENT_TYPE_INCREMENTAL = 3;
@@ -121,24 +121,12 @@ type RrwebSessionInput = {
     durationMs?: number | null;
 };
 
-function parseMaybeGzippedJson(data: Buffer, s3ObjectKey?: string | null): any {
-    const isGzipped = (data.length > 2 && data[0] === 0x1f && data[1] === 0x8b) ||
-        Boolean(s3ObjectKey?.endsWith('.gz'));
-    if (!isGzipped) return JSON.parse(data.toString('utf8'));
-
-    try {
-        return JSON.parse(gunzipSync(data).toString('utf8'));
-    } catch {
-        return JSON.parse(data.toString('utf8'));
-    }
-}
-
-export function extractRrwebEventsFromArtifact(data: Buffer, s3ObjectKey?: string | null): {
+export async function extractRrwebEventsFromArtifact(data: Buffer, _s3ObjectKey?: string | null): Promise<{
     events: any[];
     page: Record<string, unknown> | null;
     viewport: Record<string, unknown> | null;
-} {
-    const parsed = parseMaybeGzippedJson(data, s3ObjectKey);
+}> {
+    const parsed = JSON.parse((await decodeReplayJsonBytes(data)).toString('utf8'));
     const events = Array.isArray(parsed)
         ? parsed
         : (Array.isArray(parsed?.events) ? parsed.events : []);

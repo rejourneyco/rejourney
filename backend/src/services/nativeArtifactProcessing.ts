@@ -1,4 +1,6 @@
 import { createRequire } from 'node:module';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 import { logger } from '../logger.js';
 
 type ArchiveEntry = {
@@ -25,7 +27,7 @@ type ReplayNativeBinding = {
     inspectIngestJsonArtifact?: (
         input: Buffer,
         maxOutputBytes: number,
-        futureTimestampThreshold: number,
+        futureTimestampThreshold: number | undefined,
         verifyRrweb: boolean,
     ) => Promise<InspectedJsonArtifact>;
 };
@@ -63,4 +65,26 @@ export function inspectNativeIngestJsonArtifact(
 ): Promise<InspectedJsonArtifact> | undefined {
     if (process.env.RJ_NATIVE_EVENT_CLOCK_SCAN === 'false') return undefined;
     return loadBinding()?.inspectIngestJsonArtifact?.(input, maxOutputBytes, futureTimestampThreshold, verifyRrweb);
+}
+
+
+const gunzipAsync = promisify(gunzip);
+const NATIVE_REPLAY_JSON_LIMIT = 256 * 1024 * 1024;
+
+/** Inflate replay JSON away from the request thread and accept legacy uncompressed objects. */
+export async function decodeReplayJsonBytes(data: Buffer): Promise<Buffer> {
+    if (data[0] !== 0x1f || data[1] !== 0x8b) return data;
+    const reportedSize = data.length >= 18 ? data.readUInt32LE(data.length - 4) : 0;
+    if (Math.max(data.length, reportedSize) >= 32 * 1024 && process.env.RJ_NATIVE_REPLAY_JSON !== 'false') {
+        const native = loadBinding()?.inspectIngestJsonArtifact?.(data, NATIVE_REPLAY_JSON_LIMIT, undefined, false);
+        if (native) {
+            try {
+                const { inflated } = await native;
+                if (inflated) return inflated;
+            } catch {
+                // Legacy oversized members can still use the platform decoder.
+            }
+        }
+    }
+    return gunzipAsync(data);
 }

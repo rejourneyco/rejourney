@@ -1808,7 +1808,7 @@ async function loadWebAttentionHeatmap(projectId: string, screenName: string, ti
                 try {
                     const data = await downloadFromS3ForArtifact(projectId, artifact.s3ObjectKey, artifact.endpointId);
                     if (!data) continue;
-                    const extracted = extractRrwebEventsFromArtifact(data, artifact.s3ObjectKey);
+                    const extracted = await extractRrwebEventsFromArtifact(data, artifact.s3ObjectKey);
                     events.push(...extracted.events);
                     const rrwebDimensions = dimensionsFromRrwebEnvelope(extracted.page, extracted.viewport);
                     dimensions = {
@@ -1987,7 +1987,7 @@ async function loadMobileAttentionHeatmap(projectId: string, screenName: string,
                     const data = await downloadFromS3ForArtifact(projectId, artifact.s3ObjectKey, artifact.endpointId);
                     if (!data) continue;
                     if (artifact.kind === 'events') {
-                        const extracted = extractMobileEventsFromArtifact(data, artifact.s3ObjectKey);
+                        const extracted = await extractMobileEventsFromArtifact(data, artifact.s3ObjectKey);
                         events.push(...extracted.events);
                         if (!deviceInfo && extracted.deviceInfo) {
                             deviceInfo = extracted.deviceInfo;
@@ -1998,7 +1998,7 @@ async function loadMobileAttentionHeatmap(projectId: string, screenName: string,
                             };
                         }
                     } else if (artifact.kind === 'hierarchy') {
-                        hierarchySnapshots.push(...extractMobileHierarchySnapshotsFromArtifact(data, artifact.s3ObjectKey, artifact.timestamp));
+                        hierarchySnapshots.push(...await extractMobileHierarchySnapshotsFromArtifact(data, artifact.s3ObjectKey, artifact.timestamp));
                     }
                 } catch (err) {
                     logger.warn(

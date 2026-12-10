@@ -2425,7 +2425,7 @@ async function buildHierarchyVisualRows(
             continue;
         }
 
-        const snapshots = extractMobileHierarchySnapshotsFromArtifact(data, artifact.s3ObjectKey, artifact.start_time);
+        const snapshots = await extractMobileHierarchySnapshotsFromArtifact(data, artifact.s3ObjectKey, artifact.start_time);
         for (let snapshotIndex = 0; snapshotIndex < snapshots.length; snapshotIndex++) {
             const snapshot = snapshots[snapshotIndex];
             const dimensions = hierarchyDimensions(snapshot);
@@ -2629,7 +2629,7 @@ async function buildRrwebVisualRows(
             continue;
         }
 
-        const extracted = extractRrwebEventsFromArtifact(data, artifact.s3ObjectKey);
+        const extracted = await extractRrwebEventsFromArtifact(data, artifact.s3ObjectKey);
         const envelopeDimensions = dimensionsFromRrwebEnvelope(extracted.page, extracted.viewport);
         currentDimensions = {
             pageWidth: positiveNumber(envelopeDimensions.pageWidth) ?? currentDimensions.pageWidth,
