@@ -14,9 +14,9 @@ export const logger = {
     if (debugEnabled) console.info('[Rejourney]', ...args);
   },
   warn: (...args: unknown[]) => {
-    console.warn('[Rejourney]', ...args);
+    if (debugEnabled) console.warn('[Rejourney]', ...args);
   },
   error: (...args: unknown[]) => {
-    console.error('[Rejourney]', ...args);
+    if (debugEnabled) console.error('[Rejourney]', ...args);
   },
 };

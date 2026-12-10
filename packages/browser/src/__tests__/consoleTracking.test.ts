@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanupConsoleTracking, initConsoleTracking } from '../sdk/consoleTracking.js';
 import { mergeWebConfig } from '../sdk/config.js';
+import { configureLogger, logger } from '../sdk/logger.js';
 
 describe('web console tracking', () => {
   const originalConsole = console;
 
   afterEach(() => {
     cleanupConsoleTracking();
+    configureLogger(mergeWebConfig('rj_live_test'));
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
@@ -47,6 +49,26 @@ describe('web console tracking', () => {
       },
     });
     expect(originalWarn).toHaveBeenCalledWith('checkout failed', { status: 500 });
+  });
+
+  it('emits SDK diagnostics only when debug is enabled and never captures them as site logs', () => {
+    const fakeConsole = stubConsole();
+    const originalWarn = fakeConsole.warn;
+    const originalError = fakeConsole.error;
+    const emit = vi.fn();
+    initConsoleTracking(mergeWebConfig('rj_live_test'), emit);
+
+    logger.warn('SDK warning');
+    logger.error('SDK error');
+    expect(originalWarn).not.toHaveBeenCalled();
+    expect(originalError).not.toHaveBeenCalled();
+
+    configureLogger(mergeWebConfig('rj_live_test', { debug: true }));
+    logger.warn('SDK warning');
+    logger.error('SDK error');
+    expect(originalWarn).toHaveBeenCalledWith('[Rejourney]', 'SDK warning');
+    expect(originalError).toHaveBeenCalledWith('[Rejourney]', 'SDK error');
+    expect(emit).not.toHaveBeenCalled();
   });
 
   it('does not capture when console tracking is disabled', () => {

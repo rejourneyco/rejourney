@@ -14,6 +14,7 @@ vi.mock('../sdk/storage.js', () => ({
 
 import { ReplayUploadQueue } from '../sdk/replayUploadQueue.js';
 import type { QueuedUploadChunk } from '../sdk/storage.js';
+import { RRWEB_FLUSH_MAX_BYTES } from '../sdk/constants.js';
 
 const session = {
   sessionId: 'session_1',
@@ -66,6 +67,26 @@ describe('ReplayUploadQueue', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.listQueuedChunks.mockResolvedValue([eventChunk]);
+  });
+
+  it('counts UTF-8 replay bytes at the chunk boundary and resets on flush', async () => {
+    mocks.listQueuedChunks.mockResolvedValue([]);
+    const queue = buildQueue();
+    const flush = vi.spyOn(queue, 'flushRrweb');
+    const first = 'é👋';
+    const remaining = RRWEB_FLUSH_MAX_BYTES - new TextEncoder().encode(JSON.stringify([first, ''])).byteLength;
+
+    queue.queueRrwebEvent(first);
+    expect(flush).not.toHaveBeenCalled();
+    queue.queueRrwebEvent('x'.repeat(remaining));
+    expect(flush).toHaveBeenCalledOnce();
+    await flush.mock.results[0]!.value;
+    expect(mocks.enqueueChunk).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'rrweb',
+      meta: expect.objectContaining({ eventCount: 2 }),
+    }));
+    queue.queueRrwebEvent(first);
+    expect(flush).toHaveBeenCalledOnce();
   });
 
   it('keeps queued chunks when persisted drain cannot upload them', async () => {
