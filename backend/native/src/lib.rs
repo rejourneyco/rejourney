@@ -1,6 +1,6 @@
 mod archive;
 mod clock_scan;
-mod rrweb;
+mod event_summary;
 
 use napi::{
     Env, Error, Result, Task,
@@ -65,17 +65,25 @@ pub fn extract_screenshot_archive(
 }
 
 #[napi(object)]
+pub struct NumericEventSummary {
+    pub event_count: u32,
+    pub start_time: Option<f64>,
+    pub end_time: Option<f64>,
+}
+
+#[napi(object)]
 pub struct InspectedJsonArtifact {
     pub inflated: Option<Buffer>,
     pub may_have_future_timestamp: bool,
     pub rrweb_event_count: Option<u32>,
+    pub event_summary: Option<NumericEventSummary>,
 }
 
 pub struct InspectJsonArtifact {
     input: Buffer,
     maximum_output: u32,
     future_threshold: Option<f64>,
-    verify_rrweb: bool,
+    verification: Option<u32>,
 }
 
 impl Task for InspectJsonArtifact {
@@ -93,19 +101,34 @@ impl Task for InspectJsonArtifact {
         let may_have_future_timestamp = self
             .future_threshold
             .is_some_and(|threshold| clock_scan::may_contain_future_timestamp(bytes, threshold));
-        let rrweb_event_count = if self.verify_rrweb && !may_have_future_timestamp {
-            rrweb::event_count(bytes)
+        let verification = if may_have_future_timestamp {
+            None
+        } else {
+            self.verification
+        };
+        let rrweb_event_count = if verification == Some(1) {
+            event_summary::rrweb_event_count(bytes)
+        } else {
+            None
+        };
+        let event_summary = if verification == Some(2) {
+            event_summary::summarize_numeric_events(bytes).map(|s| NumericEventSummary {
+                event_count: s.count,
+                start_time: s.start,
+                end_time: s.end,
+            })
         } else {
             None
         };
         Ok(InspectedJsonArtifact {
-            inflated: if rrweb_event_count.is_none() {
+            inflated: if rrweb_event_count.is_none() && event_summary.is_none() {
                 inflated.map(Buffer::from)
             } else {
                 None
             },
             may_have_future_timestamp,
             rrweb_event_count,
+            event_summary,
         })
     }
 
@@ -119,12 +142,12 @@ pub fn inspect_ingest_json_artifact(
     input: Buffer,
     maximum_output: u32,
     future_threshold: Option<f64>,
-    verify_rrweb: bool,
+    verification: Option<u32>,
 ) -> AsyncTask<InspectJsonArtifact> {
     AsyncTask::new(InspectJsonArtifact {
         input,
         maximum_output,
         future_threshold,
-        verify_rrweb,
+        verification,
     })
 }

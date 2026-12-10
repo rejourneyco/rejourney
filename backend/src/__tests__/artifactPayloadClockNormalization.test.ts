@@ -219,7 +219,7 @@ describe('artifactPayloadClockNormalization', () => {
 
     it('keeps large canonical replay verification and legacy timestamp compatibility', async () => {
         const timestamp = SERVER_NOW.getTime() - 1200;
-        const base = { kind: 'rrweb', projectId: 'project', s3Key: 'rrweb.json.gz', session: { startedAt: SERVER_NOW }, verifyRrweb: true };
+        const base = { kind: 'rrweb', projectId: 'project', s3Key: 'rrweb.json.gz', session: { startedAt: SERVER_NOW }, inspectFor: 'rrweb' as const };
         const events = Array.from({ length: 30 }, () => ({ timestamp, data: { text: 'data'.repeat(400) } }));
         const canonical = await normalizeArtifactPayloadClockFieldsInStorage({
             ...base, data: gzipSync(JSON.stringify({ format: 'rrweb', events })),
@@ -233,6 +233,28 @@ describe('artifactPayloadClockNormalization', () => {
         });
         expect(legacy.verifiedRrwebEventCount).toBeUndefined();
         expect(legacy.parsed).toEqual(legacyEvents);
+    });
+
+    it('summarizes large numeric event artifacts without a payload rewrite', async () => {
+        const epoch = SERVER_NOW.getTime();
+        const events = Array.from({ length: 80 }, (_, index) => ({
+            timestamp: index % 2 ? (epoch - 2000) / 1000 : epoch - 5.75,
+            payload: { filler: 'data'.repeat(150) },
+        }));
+        const normalized = await normalizeArtifactPayloadClockFieldsInStorage({
+            inspectFor: 'events',
+            data: gzipSync(JSON.stringify({ events })),
+            kind: 'events',
+            projectId: 'project',
+            s3Key: 'events.json.gz',
+            session: { startedAt: SERVER_NOW },
+        });
+        expect(normalized.normalized).toBe(false);
+        if (normalized.numericEventSummary) {
+            expect(normalized.numericEventSummary).toEqual({ eventCount: 80, startTime: epoch - 2000, endTime: epoch - 6 });
+        } else {
+            expect(normalized.parsed).toEqual({ events });
+        }
     });
 
     it('rewrites normalized payloads back to gzipped S3 objects when the key is gzipped', async () => {

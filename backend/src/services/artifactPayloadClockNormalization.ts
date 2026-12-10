@@ -93,6 +93,7 @@ export type ArtifactPayloadClockNormalizationResult = {
     parsed: unknown | null;
     uploadedSizeBytes: number | null;
     verifiedRrwebEventCount?: number;
+    numericEventSummary?: { eventCount: number; startTime: number | null; endTime: number | null };
 };
 
 function isGzipBuffer(buffer: Buffer): boolean {
@@ -282,7 +283,7 @@ function normalizeParsedPayload(
     };
 }
 
-async function normalizeStoredPayload(params: ClockNormalizationInput, verifyRrweb: boolean): Promise<ArtifactPayloadClockNormalizationResult> {
+async function normalizeStoredPayload(params: ClockNormalizationInput, inspectFor?: 'rrweb' | 'events'): Promise<ArtifactPayloadClockNormalizationResult> {
     const { data } = params;
     const compressed = isGzipBuffer(data);
     // A compressed payload can be much larger than its object size. The gzip
@@ -296,15 +297,25 @@ async function normalizeStoredPayload(params: ClockNormalizationInput, verifyRrw
     let mayHaveFutureTimestamp = true;
     if (Math.max(data.length, expandedSizeHint) >= NATIVE_CLOCK_SCAN_MIN_BYTES) {
         const threshold = serverNow.getTime() + MAX_FUTURE_CLIENT_CLOCK_SKEW_MS;
-        const canVerifyRrweb = verifyRrweb
+        const safeToSkipCorrection = Boolean(inspectFor)
             && !extractSessionClockMetadata(params.session)?.clamped
             && (!params.session.startedAt || new Date(params.session.startedAt).getTime() <= threshold);
-        const native = inspectNativeIngestJsonArtifact(data, NATIVE_JSON_OUTPUT_LIMIT, threshold, canVerifyRrweb);
+        const native = inspectNativeIngestJsonArtifact(data, NATIVE_JSON_OUTPUT_LIMIT, threshold, safeToSkipCorrection ? inspectFor : undefined);
         if (native) {
             try {
                 const inspected = await native;
-                if (canVerifyRrweb && inspected.rrwebEventCount !== undefined) {
+                if (inspectFor === 'rrweb' && inspected.rrwebEventCount !== undefined) {
                     return { ...unchangedPayload(data, null), verifiedRrwebEventCount: inspected.rrwebEventCount };
+                }
+                if (inspectFor === 'events' && inspected.eventSummary) {
+                    return {
+                        ...unchangedPayload(data, null),
+                        numericEventSummary: {
+                            eventCount: inspected.eventSummary.eventCount,
+                            startTime: inspected.eventSummary.startTime ?? null,
+                            endTime: inspected.eventSummary.endTime ?? null,
+                        },
+                    };
                 }
                 raw = inspected.inflated ?? data;
                 mayHaveFutureTimestamp = inspected.mayHaveFutureTimestamp;
@@ -329,7 +340,7 @@ export async function normalizeArtifactPayloadClockFieldsInStorage(params: {
     data: Buffer;
     endpointId?: string | null;
     kind: string;
-    verifyRrweb?: boolean;
+    inspectFor?: 'rrweb' | 'events';
     log?: { info: (payload: Record<string, unknown>, message: string) => void };
     projectId: string;
     s3Key: string;
@@ -338,7 +349,7 @@ export async function normalizeArtifactPayloadClockFieldsInStorage(params: {
     const normalized = await normalizeStoredPayload({
         data: params.data,
         session: params.session,
-    }, params.verifyRrweb === true);
+    }, params.inspectFor);
 
     if (!normalized.normalized) return normalized;
 

@@ -20,6 +20,11 @@ export type InspectedJsonArtifact = {
     inflated?: Buffer;
     mayHaveFutureTimestamp: boolean;
     rrwebEventCount?: number;
+    eventSummary?: {
+        eventCount: number;
+        startTime?: number;
+        endTime?: number;
+    };
 };
 
 type ReplayNativeBinding = {
@@ -28,7 +33,7 @@ type ReplayNativeBinding = {
         input: Buffer,
         maxOutputBytes: number,
         futureTimestampThreshold: number | undefined,
-        verifyRrweb: boolean,
+        verification?: number,
     ) => Promise<InspectedJsonArtifact>;
 };
 
@@ -61,10 +66,10 @@ export function inspectNativeIngestJsonArtifact(
     input: Buffer,
     maxOutputBytes: number,
     futureTimestampThreshold: number,
-    verifyRrweb = false,
+    verification?: 'rrweb' | 'events',
 ): Promise<InspectedJsonArtifact> | undefined {
     if (process.env.RJ_NATIVE_EVENT_CLOCK_SCAN === 'false') return undefined;
-    return loadBinding()?.inspectIngestJsonArtifact?.(input, maxOutputBytes, futureTimestampThreshold, verifyRrweb);
+    return loadBinding()?.inspectIngestJsonArtifact?.(input, maxOutputBytes, futureTimestampThreshold, verification === 'rrweb' ? 1 : verification === 'events' ? 2 : undefined);
 }
 
 
@@ -76,7 +81,7 @@ export async function decodeReplayJsonBytes(data: Buffer): Promise<Buffer> {
     if (data[0] !== 0x1f || data[1] !== 0x8b) return data;
     const reportedSize = data.length >= 18 ? data.readUInt32LE(data.length - 4) : 0;
     if (Math.max(data.length, reportedSize) >= 32 * 1024 && process.env.RJ_NATIVE_REPLAY_JSON !== 'false') {
-        const native = loadBinding()?.inspectIngestJsonArtifact?.(data, NATIVE_REPLAY_JSON_LIMIT, undefined, false);
+        const native = loadBinding()?.inspectIngestJsonArtifact?.(data, NATIVE_REPLAY_JSON_LIMIT, undefined);
         if (native) {
             try {
                 const { inflated } = await native;

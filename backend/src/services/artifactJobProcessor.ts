@@ -117,12 +117,13 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
             data,
             endpointId: context.artifact.endpointId,
             kind: 'events',
+            inspectFor: 'events',
             log: context.log,
             projectId: context.projectId,
             s3Key: context.s3Key,
             session: context.session,
         });
-        const summary = summarizeEventsArtifact(normalized.data, normalized.parsed ?? undefined);
+        const summary = normalized.numericEventSummary ?? summarizeEventsArtifact(normalized.data, normalized.parsed ?? undefined);
         return {
             ...summary,
             sizeBytes: normalized.uploadedSizeBytes ?? normalized.data.length,
@@ -240,7 +241,7 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
             data,
             endpointId: context.artifact.endpointId,
             kind: 'rrweb',
-            verifyRrweb: true,
+            inspectFor: 'rrweb',
             log: context.log,
             projectId: context.projectId,
             s3Key: context.s3Key,
