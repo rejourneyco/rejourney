@@ -1,3 +1,4 @@
+import { decodeArtifactBytes } from './nativeArtifactProcessing.js';
 import { createHash } from 'crypto';
 import { gunzipSync } from 'zlib';
 import { and, eq, or, sql } from 'drizzle-orm';
@@ -9,8 +10,7 @@ import { persistAnrOccurrence } from './stabilityIngest.js';
 import { normalizeIngestAppVersion, normalizeIngestSdkVersion } from './ingestSessionLifecycle.js';
 import { getUniqueScreenCount, mergeScreenPaths, normalizeScreenPath } from '../utils/screenPaths.js';
 import { normalizeHeatmapScreenName } from '../utils/heatmapScreens.js';
-import { shouldExcludeNetworkEventFromProductAnalytics } from '../utils/internalToolEndpointFilter.js';
-import { normalizeApiEndpointPath } from '../utils/apiEndpointNormalization.js';
+import { getNetworkEventAnalyticsPath } from '../utils/internalToolEndpointFilter.js';
 import { isGameplayMarkerEvent, isGameplayTelemetryEvent } from '../utils/gameplayIntervals.js';
 import { mergeAnrDeviceMetadata, resolveAnrStackTrace } from './anrStack.js';
 import { extractSessionIdentityChange } from './sessionIdentityEvents.js';
@@ -489,7 +489,9 @@ export async function processEventsArtifact(
     log: any,
     options: { recomputeMobileFrustrationCounts?: boolean } = {},
 ) {
-    const payload = parseMaybeGzippedJson(data);
+    const payload = options.recomputeMobileFrustrationCounts === false
+        ? JSON.parse((await decodeArtifactBytes(data)).toString('utf8'))
+        : parseMaybeGzippedJson(data);
     const eventsData = payload.events || [];
     const deviceInfo = payload.deviceInfo;
     // Update session metadata from device info
@@ -887,13 +889,9 @@ export async function processEventsArtifact(
             }
             deadTapCount++;
         } else if (type === 'api_call' || type === 'network_request') {
-            if (shouldExcludeNetworkEventFromProductAnalytics(event)) {
-                continue;
-            }
-
-            const method = (event.method || 'GET').toUpperCase();
-            let url = event.url || event.endpoint || '';
-            try { url = new URL(url).pathname; } catch { /* use as-is if not valid URL */ }
+            const path = getNetworkEventAnalyticsPath(event);
+            if (path === null) continue;
+            const method = event.method || 'GET';
 
             networkTotalCount++;
             if (event.duration && typeof event.duration === 'number') {
@@ -909,16 +907,14 @@ export async function processEventsArtifact(
                 networkErrorCount++;
             }
 
-            if (url) {
-                const normalizedUrl = normalizeApiEndpointPath(url);
-
+            if (path) {
                 clickHouseApiEndpointRows.push(buildClickHouseApiEndpointEventRow({
                     projectId,
                     sessionId: job.sessionId,
                     artifactId: job.artifactId,
                     eventIndex,
                     method,
-                    path: normalizedUrl,
+                    path,
                     statusCode: hasNumericStatusCode ? parsedStatusCode : 0,
                     isError,
                     durationMs: Number(event.duration || 0),

@@ -1,7 +1,7 @@
 import { getClickHouseClient, isClickHouseDualWriteEnabled } from '../db/clickhouse.js';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
-import { buildNormalizedApiEndpointLabel, normalizeApiEndpointPath } from '../utils/apiEndpointNormalization.js';
+import { normalizeApiEndpointPath } from '../utils/apiEndpointNormalization.js';
 
 export type ClickHouseApiEndpointEventRow = {
     project_id: string;
@@ -60,7 +60,7 @@ export function buildClickHouseApiEndpointEventRow(params: {
         event_index: Math.max(0, Math.trunc(params.eventIndex)),
         method,
         path,
-        endpoint: buildNormalizedApiEndpointLabel(method, path),
+        endpoint: `${method} ${path}`,
         region: params.region?.trim() || 'unknown',
         status_code: statusCode,
         is_error: params.isError ? 1 : 0,

@@ -55,40 +55,40 @@ export function shouldExcludeFromEndpointProductAnalytics(endpoint: string): boo
  * Ingest-time exclusion: uses `urlHost` / parsed URL host so `/api/ingest` on
  * `api.rejourney.co` is dropped, but `/api/ingest` on the customer API is kept.
  */
-export function shouldExcludeNetworkEventFromProductAnalytics(event: {
+type NetworkEndpoint = {
     method?: string;
     url?: string;
     endpoint?: string;
     urlHost?: string | null;
-}): boolean {
+};
+
+/** Returns the ClickHouse path for a product request, or null for excluded traffic. */
+export function getNetworkEventAnalyticsPath(event: NetworkEndpoint): string | null {
     const rawUrl = String(event.url || event.endpoint || '');
     const method = String(event.method || 'GET').toUpperCase();
-    const combined = `${method} ${rawUrl}`.toLowerCase();
-    if (combined.includes('rejourney')) return true;
+    if (`${method} ${rawUrl}`.toLowerCase().includes('rejourney')) return null;
 
-    let host = String(event.urlHost || '').toLowerCase().trim();
-    if (!host && rawUrl) {
+    let parsed: URL | undefined;
+    if (rawUrl && !rawUrl.startsWith('/')) {
         try {
-            host = new URL(rawUrl).host.toLowerCase();
+            parsed = new URL(rawUrl);
         } catch {
-            /* relative URL — no host */
+            // Older clients can supply relative URLs and arbitrary endpoint labels.
         }
     }
-
-    let path = rawUrl;
-    try {
-        path = new URL(rawUrl).pathname;
-    } catch {
-        path = rawUrl.startsWith('/') ? rawUrl.split('?')[0] : rawUrl;
-    }
+    const host = String(event.urlHost || '').toLowerCase().trim() || parsed?.host.toLowerCase() || '';
+    const path = parsed?.pathname ?? rawUrl;
     const pathNorm = path.split('?')[0].toLowerCase();
     const isIngestPath = pathNorm === '/api/ingest' || pathNorm.startsWith('/api/ingest/');
     const isUploadRelayPath = pathNorm === '/upload/artifacts' || pathNorm.startsWith('/upload/artifacts/');
-    if (isStaticAssetEndpointPath(pathNorm)) return true;
-    if (isUploadRelayPath) return true;
-    if (isIngestPath && (!host || isRejourneyConfiguredApiHost(host))) return true;
+    if (isStaticAssetEndpointPath(pathNorm) || isUploadRelayPath) return null;
+    if (isIngestPath && (!host || isRejourneyConfiguredApiHost(host))) return null;
 
-    return false;
+    return path;
+}
+
+export function shouldExcludeNetworkEventFromProductAnalytics(event: NetworkEndpoint): boolean {
+    return getNetworkEventAnalyticsPath(event) === null;
 }
 
 /**

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+    getNetworkEventAnalyticsPath,
     shouldExcludeFromEndpointProductAnalytics,
     shouldExcludeNetworkEventFromProductAnalytics,
 } from '../utils/internalToolEndpointFilter.js';
@@ -38,6 +39,15 @@ describe('internalToolEndpointFilter', () => {
                 url: '/upload/artifacts/95f8a6f8-5e44-4a03-8074-7b01151cb69d',
             }),
         ).toBe(true);
+    });
+
+    it('returns the same stored path after filtering customer and relative URLs', () => {
+        expect(getNetworkEventAnalyticsPath({ url: 'https://customer.example/api/ingest/123?source=test' }))
+            .toBe('/api/ingest/123');
+        expect(getNetworkEventAnalyticsPath({ endpoint: '/profile?active=1' })).toBe('/profile?active=1');
+        expect(getNetworkEventAnalyticsPath({ url: 'https://customer.example/app.css?v=2' })).toBeNull();
+        expect(getNetworkEventAnalyticsPath({ endpoint: '/api/ingest/123', urlHost: 'customer.example' }))
+            .toBe('/api/ingest/123');
     });
 
     it('does not exclude unrelated relative API paths', () => {
