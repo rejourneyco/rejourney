@@ -9,6 +9,8 @@
 
 # Generated output is rebuilt inside the image.
 **/dist
+backend/native/target
+backend/native/*.node
 **/build
 **/.cache
 **/.vite

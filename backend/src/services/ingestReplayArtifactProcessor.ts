@@ -1,9 +1,10 @@
-import { extractFramesFromArchive } from './screenshotFrames.js';
+import { extractFramesFromArchive, type ExtractedFrame } from './screenshotFrames.js';
 
 type ReplayArtifactVerificationParams = {
     artifactId?: string | null;
     data: Buffer;
     expectedFrameCount?: number | null;
+    screenshotFrames?: readonly ExtractedFrame[];
     job: any;
     log: any;
     parsedPayload?: unknown;
@@ -48,7 +49,7 @@ export async function processRecoveredReplayArtifact(params: ReplayArtifactVerif
     const { artifactId, data, expectedFrameCount, job, log, parsedPayload, sessionStartTime } = params;
 
     if (job.kind === 'screenshots') {
-        const frames = await extractFramesFromArchive(data, sessionStartTime);
+        const frames = params.screenshotFrames ?? await extractFramesFromArchive(data, sessionStartTime);
         if (frames.length === 0) {
             throw new Error('Replay screenshot artifact contained no decodable frames');
         }

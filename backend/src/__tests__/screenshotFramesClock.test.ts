@@ -39,7 +39,10 @@ vi.mock('../logger.js', () => ({
 import {
     extractFramesFromArchive,
     normalizeScreenshotArchiveClockFields,
+    normalizeScreenshotArchiveClockFieldsInStorage,
 } from '../services/screenshotFrames.js';
+
+import { uploadToS3ForArtifact } from '../db/s3.js';
 
 function tarHeader(name: string, size: number): Buffer {
     const header = Buffer.alloc(512, 0);
@@ -123,6 +126,35 @@ describe('screenshot frame clock normalization', () => {
         expect(normalized.normalizedFrameNameCount).toBe(1);
         expect(frames[0].filename).toBe(`${normalizedSessionStartMs}_1_${normalizedSessionStartMs + 750}.jpeg`);
         expect(frames[0].timestamp).toBe(normalizedSessionStartMs + 750);
+    });
+
+    it('reuses frames when verifying a normalized legacy archive from storage', async () => {
+        const archive = tarGzipFile(`${rawSessionStartMs}_1_500.jpeg`, jpeg);
+        vi.mocked(uploadToS3ForArtifact).mockResolvedValueOnce({ success: true });
+        const normalized = await normalizeScreenshotArchiveClockFieldsInStorage({
+            data: archive,
+            projectId: 'project',
+            s3Key: 'screenshots/segment.tar.gz',
+            session: { startedAt: new Date(normalizedSessionStartMs) },
+        });
+        expect(normalized.normalized).toBe(true);
+        expect(normalized.frames).toEqual(await extractFramesFromArchive(normalized.data, normalizedSessionStartMs));
+        expect(normalized.frames?.[0].data).toEqual(jpeg);
+    });
+
+    it('matches fallback output for concatenated binaries with frames out of order', async () => {
+        const archive = Buffer.concat([androidBinaryGzipFrame(500, jpeg), androidBinaryGzipFrame(200, jpeg)]);
+        const actual = await extractFramesFromArchive(archive, normalizedSessionStartMs);
+        vi.stubEnv('RJ_NATIVE_REPLAY_ARCHIVE', 'false');
+        try {
+            expect(actual).toEqual(await extractFramesFromArchive(archive, normalizedSessionStartMs));
+            expect(actual.map(({ timestamp, index }) => [timestamp, index])).toEqual([
+                [normalizedSessionStartMs + 200, 0],
+                [normalizedSessionStartMs + 500, 1],
+            ]);
+        } finally {
+            vi.unstubAllEnvs();
+        }
     });
 
     it('does not rewrite Android binary screenshot bundles because they already store offsets', () => {

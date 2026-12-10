@@ -150,6 +150,13 @@ jobs:
         working-directory: ./backend
         run: npm run build
 
+      - name: Build and test the Rust replay addon
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 test --locked --release --manifest-path backend/native/Cargo.toml
+          cargo +1.95.0 build --locked --release --manifest-path backend/native/Cargo.toml
+          cp backend/native/target/release/librejourney_replay_native.so backend/native/replay_archive.node
+
       - name: Unit Tests
         working-directory: ./backend
         run: npm test

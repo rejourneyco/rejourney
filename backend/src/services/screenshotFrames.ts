@@ -25,7 +25,8 @@
  */
 
 import { eq, and } from 'drizzle-orm';
-import { gzipSync, gunzipSync } from 'zlib';
+import { gzip, gunzip, gzipSync, gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
 import { db, recordingArtifacts, sessions } from '../db/client.js';
 import {
     downloadFromS3ForArtifact,
@@ -36,6 +37,7 @@ import {
 import { getRedis } from '../db/redis.js';
 import { acquireLock, type HeldLock } from './distributedLock.js';
 import { logger } from '../logger.js';
+import { extractNativeScreenshotArchive } from './nativeReplayArchive.js';
 
 // ============================================================================
 // Types
@@ -149,6 +151,16 @@ async function mapWithConcurrency<T, R>(
 
 /** JPEG magic bytes: FF D8 FF */
 const JPEG_MAGIC = [0xFF, 0xD8, 0xFF];
+// Current screenshot uploads are limited to 25 MiB and contain compressed JPEGs.
+const SCREENSHOT_ARCHIVE_OUTPUT_LIMIT = 256 * 1024 * 1024;
+const gunzipAsync = promisify(gunzip);
+const gzipAsync = promisify(gzip);
+
+type TarFile = { name: string; data: Buffer };
+
+function isGzipArchive(data: Buffer): boolean {
+    return data[0] === 0x1f && data[1] === 0x8b;
+}
 
 /**
  * Detect whether a decompressed buffer is a tar archive or Android binary format.
@@ -220,7 +232,7 @@ function parseAndroidBinaryArchive(
             break;
         }
         
-        const jpegData = Buffer.from(buf.subarray(offset, offset + jpegSize));
+        const jpegData = buf.subarray(offset, offset + jpegSize);
         const absoluteTimestamp = sessionStartTime + tsOffset;
         
         frames.push({
@@ -266,7 +278,7 @@ function parseTarArchive(tarBuffer: Buffer): Array<{ name: string; data: Buffer 
         
         // Extract file size (bytes 124-135, octal string)
         const sizeStr = header.subarray(124, 136).toString('utf8').trim();
-        const size = parseInt(sizeStr, 8) || 0;
+        const size = Math.max(0, parseInt(sizeStr, 8) || 0);
         
         // Extract file type (byte 156: '0' or '\0' = regular file)
         const typeFlag = header[156];
@@ -276,7 +288,7 @@ function parseTarArchive(tarBuffer: Buffer): Array<{ name: string; data: Buffer 
         
         if (isRegularFile && size > 0) {
             const data = tarBuffer.subarray(offset, offset + size);
-            files.push({ name, data: Buffer.from(data) });
+            files.push({ name, data });
         }
         
         // Move to next header (file data is padded to 512-byte boundary)
@@ -363,45 +375,11 @@ export function normalizeScreenshotArchiveClockFields(
     options?: { s3Key?: string | null },
 ): ScreenshotArchiveClockNormalizationResult {
     try {
-        const isGzipped = archiveBuffer.length >= 2 &&
-            archiveBuffer[0] === 0x1f &&
-            archiveBuffer[1] === 0x8b;
-        const rawBuffer = isGzipped ? gunzipSync(archiveBuffer) : archiveBuffer;
-        if (isAndroidBinaryFormat(rawBuffer)) {
-            return {
-                data: archiveBuffer,
-                normalized: false,
-                normalizedFrameNameCount: 0,
-                uploadedSizeBytes: null,
-            };
-        }
-
-        const files = parseTarArchive(rawBuffer);
-        if (files.length === 0) {
-            return {
-                data: archiveBuffer,
-                normalized: false,
-                normalizedFrameNameCount: 0,
-                uploadedSizeBytes: null,
-            };
-        }
-
-        let normalizedFrameNameCount = 0;
-        const normalizedFiles = files.map((file) => {
-            if (!file.name.match(/\.jpe?g$/i)) return file;
-            const normalized = normalizeTarScreenshotFilename(file.name, sessionStartTime);
-            if (normalized.normalized) normalizedFrameNameCount += 1;
-            return { ...file, name: normalized.name };
-        });
-
-        if (normalizedFrameNameCount === 0) {
-            return {
-                data: archiveBuffer,
-                normalized: false,
-                normalizedFrameNameCount: 0,
-                uploadedSizeBytes: null,
-            };
-        }
+        const isGzipped = isGzipArchive(archiveBuffer);
+        const raw = isGzipped ? gunzipSync(archiveBuffer, { maxOutputLength: SCREENSHOT_ARCHIVE_OUTPUT_LIMIT }) : archiveBuffer;
+        const files = isAndroidBinaryFormat(raw) ? [] : parseTarArchive(raw);
+        const { normalizedFiles, normalizedFrameNameCount } = normalizeTarNames(files, sessionStartTime);
+        if (!normalizedFrameNameCount) return unchangedArchive(archiveBuffer);
 
         const tar = buildTarArchive(normalizedFiles);
         const shouldGzip = isGzipped || Boolean(options?.s3Key?.endsWith('.gz'));
@@ -413,13 +391,23 @@ export function normalizeScreenshotArchiveClockFields(
         };
     } catch (err) {
         logger.warn({ err }, '[screenshotFrames] Failed to normalize screenshot archive clock fields');
-        return {
-            data: archiveBuffer,
-            normalized: false,
-            normalizedFrameNameCount: 0,
-            uploadedSizeBytes: null,
-        };
+        return unchangedArchive(archiveBuffer);
     }
+}
+
+function unchangedArchive(data: Buffer): ScreenshotArchiveClockNormalizationResult {
+    return { data, normalized: false, normalizedFrameNameCount: 0, uploadedSizeBytes: null };
+}
+
+function normalizeTarNames(files: TarFile[], sessionStartTime: number) {
+    let normalizedFrameNameCount = 0;
+    const normalizedFiles = files.map((file) => {
+        if (!/\.jpe?g$/i.test(file.name)) return file;
+        const { name, normalized } = normalizeTarScreenshotFilename(file.name, sessionStartTime);
+        if (normalized) normalizedFrameNameCount += 1;
+        return { ...file, name };
+    });
+    return { normalizedFiles, normalizedFrameNameCount };
 }
 
 export async function normalizeScreenshotArchiveClockFieldsInStorage(params: {
@@ -430,12 +418,36 @@ export async function normalizeScreenshotArchiveClockFieldsInStorage(params: {
     projectId: string;
     s3Key: string;
     session: { id?: string | null; startedAt?: Date | string | null };
-}): Promise<ScreenshotArchiveClockNormalizationResult> {
+}): Promise<ScreenshotArchiveClockNormalizationResult & { frames?: ExtractedFrame[] }> {
     const sessionStartTime = params.session.startedAt instanceof Date
         ? params.session.startedAt.getTime()
         : new Date(String(params.session.startedAt)).getTime();
-    const normalized = normalizeScreenshotArchiveClockFields(params.data, sessionStartTime, { s3Key: params.s3Key });
-    if (!normalized.normalized) return normalized;
+    let normalized = unchangedArchive(params.data);
+    let frames: ExtractedFrame[];
+    try {
+        const archive = await readScreenshotArchive(params.data, sessionStartTime);
+        if ('frames' in archive) {
+            return { ...normalized, frames: orderArchiveFrames(archive.frames) };
+        }
+        const { normalizedFiles, normalizedFrameNameCount } = normalizeTarNames(archive.files, sessionStartTime);
+        if (!normalizedFrameNameCount) {
+            return { ...normalized, frames: tarFrames(normalizedFiles, sessionStartTime) };
+        }
+        const raw = buildTarArchive(normalizedFiles);
+        // Read the rebuilt header names as stored, including tar's filename width.
+        frames = tarFrames(parseTarArchive(raw), sessionStartTime);
+        normalized = {
+            data: isGzipArchive(params.data) || params.s3Key.endsWith('.gz')
+                ? await gzipAsync(raw, { level: 9 })
+                : raw,
+            normalized: true,
+            normalizedFrameNameCount,
+            uploadedSizeBytes: null,
+        };
+    } catch (err) {
+        logger.warn({ err }, '[screenshotFrames] Failed to normalize screenshot archive clock fields');
+        return normalized;
+    }
 
     const uploadResult = await uploadToS3ForArtifact(
         params.projectId,
@@ -464,6 +476,7 @@ export async function normalizeScreenshotArchiveClockFieldsInStorage(params: {
 
     return {
         ...normalized,
+        frames,
         uploadedSizeBytes: normalized.data.length,
     };
 }
@@ -521,102 +534,75 @@ function parseFrameTimestamp(filename: string, sessionStartTime: number = 0): nu
 // Frame Extraction
 // ============================================================================
 
-/**
- * Extract all frames from a screenshot archive.
- * 
- * Supports two formats:
- * 1. Legacy tar.gz — standard tar with named JPEG files
- * 2. Current binary.gz — custom binary: [8-byte ts offset][4-byte size][jpeg] per frame
- * 
- * Format is auto-detected after gzip decompression.
- * 
- * @param archiveBuffer - Raw archive data (gzipped or already decompressed)
- * @param sessionStartTime - Session start epoch ms (needed for Android format timestamp reconstruction)
- */
+type ParsedScreenshotArchive = { frames: ExtractedFrame[] } | { files: TarFile[] };
+
+async function readScreenshotArchive(data: Buffer, sessionStartTime: number): Promise<ParsedScreenshotArchive> {
+    const native = extractNativeScreenshotArchive(data, SCREENSHOT_ARCHIVE_OUTPUT_LIMIT);
+    if (native) {
+        const { inflated, binary, entries } = await native;
+        const raw = inflated ?? data;
+        if (binary) {
+            return {
+                frames: entries.map((entry, index) => {
+                    const timestamp = sessionStartTime + entry.timestampOffset!;
+                    return {
+                        filename: `android_${timestamp}.jpeg`,
+                        timestamp,
+                        index,
+                        data: raw.subarray(entry.start, entry.end),
+                    };
+                }),
+            };
+        }
+        return {
+            files: entries.map((entry) => ({
+                name: entry.name!,
+                data: raw.subarray(entry.start, entry.end),
+            })),
+        };
+    }
+
+    const raw = isGzipArchive(data)
+        ? await gunzipAsync(data, { maxOutputLength: SCREENSHOT_ARCHIVE_OUTPUT_LIMIT })
+        : data;
+    if (isAndroidBinaryFormat(raw)) return { frames: parseAndroidBinaryArchive(raw, sessionStartTime) };
+    const files = parseTarArchive(raw);
+    if (!files.length && raw.length > 12) return { frames: parseAndroidBinaryArchive(raw, sessionStartTime) };
+    return { files };
+}
+
+function orderArchiveFrames(frames: ExtractedFrame[]): ExtractedFrame[] {
+    frames.sort((a, b) => a.timestamp - b.timestamp);
+    frames.forEach((frame, index) => { frame.index = index; });
+    return frames;
+}
+
+function tarFrames(files: TarFile[], sessionStartTime: number): ExtractedFrame[] {
+    const frames: ExtractedFrame[] = [];
+    for (const { name, data } of files) {
+        if (!name.endsWith('.jpg') && !name.endsWith('.jpeg')) continue;
+        const timestamp = parseFrameTimestamp(name, sessionStartTime);
+        if (timestamp === null) {
+            logger.warn({ filename: name }, '[screenshotFrames] Could not parse timestamp from filename');
+            continue;
+        }
+        frames.push({ filename: name, timestamp, index: 0, data });
+    }
+    return orderArchiveFrames(frames);
+}
+
+/** Extract and chronologically index JPEG frames from a binary or legacy tar archive. */
 export async function extractFramesFromArchive(
     archiveBuffer: Buffer,
-    sessionStartTime: number = 0
+    sessionStartTime: number = 0,
 ): Promise<ExtractedFrame[]> {
     try {
-        // Check if gzip compressed (magic bytes: 0x1f 0x8b)
-        const isGzipped = archiveBuffer.length >= 2 && 
-                          archiveBuffer[0] === 0x1f && 
-                          archiveBuffer[1] === 0x8b;
-        
-        // Decompress if needed
-        let rawBuffer: Buffer;
-        if (isGzipped) {
-            logger.debug({ archiveSize: archiveBuffer.length }, '[screenshotFrames] Decompressing gzip archive');
-            rawBuffer = gunzipSync(archiveBuffer);
-        } else {
-            logger.debug({ archiveSize: archiveBuffer.length }, '[screenshotFrames] Archive is already decompressed');
-            rawBuffer = archiveBuffer;
-        }
-        
-        // ── Detect format and parse ──────────────────────────────────────
-        let frames: ExtractedFrame[];
-        
-        if (isAndroidBinaryFormat(rawBuffer)) {
-            // Android custom binary format
-            logger.debug({ bufferSize: rawBuffer.length, sessionStartTime }, '[screenshotFrames] Detected Android binary format');
-            frames = parseAndroidBinaryArchive(rawBuffer, sessionStartTime);
-        } else {
-            // Try standard tar parsing (iOS)
-            const files = parseTarArchive(rawBuffer);
-            
-            logger.debug({
-                tarSize: rawBuffer.length,
-                fileCount: files.length,
-                fileNames: files.map(f => f.name),
-            }, '[screenshotFrames] Parsed tar archive - all filenames');
-            
-            // If tar produced 0 files but buffer has data, try Android binary as fallback
-            if (files.length === 0 && rawBuffer.length > 12) {
-                logger.debug('[screenshotFrames] Tar produced 0 files, trying Android binary fallback');
-                frames = parseAndroidBinaryArchive(rawBuffer, sessionStartTime);
-            } else {
-                // Standard tar path — filter to JPEG files and extract timestamps
-                frames = [];
-                
-                for (const file of files) {
-                    if (!file.name.endsWith('.jpg') && !file.name.endsWith('.jpeg')) {
-                        continue;
-                    }
-                    
-                    const timestamp = parseFrameTimestamp(file.name, sessionStartTime);
-                    if (timestamp === null) {
-                        logger.warn({ filename: file.name }, '[screenshotFrames] Could not parse timestamp from filename');
-                        continue;
-                    }
-                    
-                    frames.push({
-                        filename: file.name,
-                        timestamp,
-                        index: 0,
-                        data: file.data,
-                    });
-                }
-            }
-        }
-        
-        // Sort by timestamp and assign indices
-        frames.sort((a, b) => a.timestamp - b.timestamp);
-        frames.forEach((frame, idx) => {
-            frame.index = idx;
-        });
-        
-        logger.debug({
-            archiveSize: archiveBuffer.length,
-            rawSize: rawBuffer.length,
-            frameCount: frames.length,
-            firstTimestamp: frames[0]?.timestamp,
-            lastTimestamp: frames[frames.length - 1]?.timestamp,
-        }, '[screenshotFrames] Extracted frames from archive');
-        
-        return frames;
+        const archive = await readScreenshotArchive(archiveBuffer, sessionStartTime);
+        return 'frames' in archive
+            ? orderArchiveFrames(archive.frames)
+            : tarFrames(archive.files, sessionStartTime);
     } catch (err) {
-        const error = err as Error;
-        logger.error({ error: error.message, stack: error.stack }, '[screenshotFrames] Failed to extract frames from archive');
+        logger.error({ err }, '[screenshotFrames] Failed to extract frames from archive');
         return [];
     }
 }

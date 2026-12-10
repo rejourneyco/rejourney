@@ -1,4 +1,11 @@
 # syntax=docker/dockerfile:1.7
+# Build a native addon against the same Debian release as the runtime.
+FROM rust:1.95-bookworm AS replay-native
+WORKDIR /native
+COPY backend/native/Cargo.toml backend/native/Cargo.lock backend/native/build.rs ./
+COPY backend/native/src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry cargo build --locked --release
+
 # Stage 1: Build
 FROM node:24-bookworm AS build
 
@@ -83,6 +90,10 @@ RUN --mount=type=cache,target=/root/.npm \
 
 # Copy built code from build stage
 COPY --chown=node:node --from=build /app/backend/dist backend/dist
+
+# Native screenshot parsing runs off the Node event loop.
+COPY --from=replay-native --chown=node:node /native/target/release/librejourney_replay_native.so backend/native/replay_archive.node
+RUN node -e 'if (typeof require("./backend/native/replay_archive.node").extractScreenshotArchive !== "function") process.exit(1)'
 
 # Copy required package.json for runtime
 COPY --chown=node:node backend/package.json backend/

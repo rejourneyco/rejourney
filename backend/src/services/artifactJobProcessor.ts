@@ -195,6 +195,7 @@ export const artifactProcessors: Record<string, ArtifactProcessor> = {
             expectedFrameCount: context.artifact.frameCount,
             job: context.job,
             log: context.log,
+            screenshotFrames: normalized.frames,
             sessionStartTime: context.session.startedAt.getTime(),
         });
         return { sizeBytes: normalized.uploadedSizeBytes ?? data.length };
