@@ -18,7 +18,7 @@
  * timeline driver, and unit tests.
  */
 import { prefetchInOrder } from '../utils/prefetchInOrder.js';
-import { parseMaybeGzippedJson } from '../utils/gzipJson.js';
+import { decodeArtifactBytes, projectNativeSdkEvents } from './nativeArtifactProcessing.js';
 import {
     getFirstTouchPointFromTelemetryEvent,
     getFrustrationTapKind,
@@ -447,9 +447,14 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
         if (!data) return base;
         if (data.length > SDK_EVENT_ARTIFACT_MAX_COMPRESSED_BYTES) return { ...base, status: 'oversized' };
         try {
-            const payload = await parseMaybeGzippedJson(data, artifact.s3ObjectKey);
-            const events = extractEvents(payload);
             const serializedEstimate = data.length * 12;
+            const decoded = await decodeArtifactBytes(data);
+            // The size check below needs the full JSON when the estimate crosses the budget.
+            const projection = serializedEstimate <= maxDecompressed
+                ? await projectNativeSdkEvents(decoded)?.catch(() => null)
+                : null;
+            const payload: unknown = JSON.parse(projection ?? decoded.toString('utf8'));
+            const events = extractEvents(payload);
             if (serializedEstimate > maxDecompressed && JSON.stringify(payload).length > maxDecompressed) {
                 return { ...base, status: 'oversized' };
             }
