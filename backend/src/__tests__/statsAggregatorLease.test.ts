@@ -24,6 +24,7 @@ vi.mock('drizzle-orm', () => ({
     eq: vi.fn(),
     gte: vi.fn(),
     lte: vi.fn(),
+    sql: vi.fn(),
 }));
 
 vi.mock('../db/client.js', () => ({
@@ -278,7 +279,7 @@ describe('stats aggregation distributed lease', () => {
         redisGetMock.mockResolvedValue(null);
         redisEvalMock.mockResolvedValue(0);
 
-        const projectIds = Array.from({ length: 11 }, (_, index) => ({ projectId: `project-${index}` }));
+        const projectIds = Array.from({ length: 4 }, (_, index) => ({ projectId: `project-${index}` }));
         let finishFirstBatch: (() => void) | undefined;
         const firstBatchGate = new Promise<void>((resolve) => {
             finishFirstBatch = resolve;
@@ -302,14 +303,14 @@ describe('stats aggregation distributed lease', () => {
         try {
             const aggregation = runStatsAggregation();
             await vi.waitFor(() => {
-                expect(dbSelectMock).toHaveBeenCalledTimes(11);
+                expect(dbSelectMock).toHaveBeenCalledTimes(4);
             });
 
             await vi.advanceTimersByTimeAsync(20_000);
             finishFirstBatch?.();
             await aggregation;
 
-            expect(dbSelectMock).toHaveBeenCalledTimes(11);
+            expect(dbSelectMock).toHaveBeenCalledTimes(4);
             expect(redisSetMock).toHaveBeenCalledTimes(1);
             expect(pingWorkerMock).not.toHaveBeenCalled();
             expect(redisEvalMock).toHaveBeenCalledWith(

@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
     existingUniqueUsers: vi.fn(async (): Promise<number | null> => null),
 }));
 
-vi.mock('drizzle-orm', () => ({ and: vi.fn(), eq: vi.fn(), gte: vi.fn(), lte: vi.fn() }));
+vi.mock('drizzle-orm', () => ({ and: vi.fn(), eq: vi.fn(), gte: vi.fn(), lte: vi.fn(), sql: vi.fn() }));
 vi.mock('../db/client.js', () => ({ db: { select: mocks.dbSelect }, sessionMetrics: {}, sessions: {} }));
 vi.mock('../db/redis.js', () => ({
     getRedis: () => ({ eval: vi.fn(async () => 1), get: vi.fn(async () => null), set: vi.fn(async () => 'OK') }),
@@ -27,7 +27,7 @@ vi.mock('../services/productRollupsClickHouse.js', () => ({
 import { runDailyRollup } from '../jobs/statsAggregator.js';
 
 function session(id: string, identity: Record<string, string | Date | null>) {
-    return { id, status: 'ready', events: [], screensVisited: [], startedAt: new Date('2026-01-15T10:00:00Z'), ...identity };
+    return { id, status: 'ready', customEventNames: [], screensVisited: [], startedAt: new Date('2026-01-15T10:00:00Z'), ...identity };
 }
 
 function mockDay(daySessions: unknown[]) {
@@ -57,6 +57,21 @@ describe('daily rollup unique users', () => {
 
         // alice, dev-c, web-visitor and the unidentified (unscrubbed) w2.
         expect(mocks.writeRollup).toHaveBeenCalledWith(expect.objectContaining({ uniqueUserCount: 4, source: 'stats_aggregator' }));
+    });
+
+    it('counts only the projected custom event names without requiring raw event payloads', async () => {
+        mockDay([
+            { ...session('s1', {}), customEventNames: ['Checkout', 'Checkout', 'Open'] },
+            { ...session('s2', {}), customEventNames: ['Open'] },
+            { ...session('s3', {}), customEventNames: null },
+        ]);
+
+        await expect(runDailyRollup(new Date('2026-01-15T00:00:00Z'))).resolves.toBe('completed');
+
+        expect(mocks.dbSelect.mock.calls[1][0]).not.toHaveProperty('events');
+        expect(mocks.writeRollup).toHaveBeenCalledWith(expect.objectContaining({
+            customEventBreakdown: { Checkout: 2, Open: 2 },
+        }));
     });
 
     it('leaves scrubbed sessions uncounted and keeps the identity-scrub protection', async () => {

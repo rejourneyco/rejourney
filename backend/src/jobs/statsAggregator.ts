@@ -6,7 +6,7 @@
 
 import { pendingRollupDates } from '../utils/rollupCalendar.js';
 import { snapshotActivityDay } from '../services/activitySnapshots.js';
-import { eq, gte, and, lte } from 'drizzle-orm';
+import { eq, gte, and, lte, sql } from 'drizzle-orm';
 import { db, sessions, sessionMetrics } from '../db/client.js';
 import { getRedis } from '../db/redis.js';
 import { logger } from '../logger.js';
@@ -242,7 +242,16 @@ async function computeDailyRollup(projectId: string, date: Date): Promise<void> 
                 inputCount: sessionMetrics.inputCount,
                 screensVisited: sessionMetrics.screensVisited,
                 apiAvgResponseMs: sessionMetrics.apiAvgResponseMs,
-                events: sessions.events,
+                // Keep event payloads out of the application heap. The rollup
+                // only counts names of top-level custom events.
+                customEventNames: sql<string[] | null>`
+                    CASE WHEN jsonb_typeof(${sessions.events}) = 'array' THEN (
+                        SELECT jsonb_agg(event -> 'name')
+                        FROM jsonb_array_elements(${sessions.events}) AS events(event)
+                        WHERE event ->> 'type' = 'custom'
+                          AND jsonb_typeof(event -> 'name') = 'string'
+                    ) END
+                `,
             })
             .from(sessions)
             .leftJoin(sessionMetrics, eq(sessions.id, sessionMetrics.sessionId))
@@ -273,7 +282,7 @@ async function computeDailyRollup(projectId: string, date: Date): Promise<void> 
         const entryScreenBreakdown: Record<string, number> = {};
         const exitScreenBreakdown: Record<string, number> = {};
         const geoCountryBreakdown: Record<string, number> = {};
-        const customEventBreakdown: Record<string, number> = {};
+        const customEventBreakdown: Record<string, number> = Object.create(null);
         const uniqueUserSet = new Set<string>();
         let identityScrubbedSessionCount = 0;
         // One user per person (see personIdentity), resolved over the day's sessions, so
@@ -309,11 +318,8 @@ async function computeDailyRollup(projectId: string, date: Date): Promise<void> 
             }
 
             // Custom Events breakdown
-            const evs = Array.isArray(s.events) ? s.events : [];
-            for (const ev of evs) {
-                if (ev && ev.type === 'custom' && typeof ev.name === 'string') {
-                    customEventBreakdown[ev.name] = (customEventBreakdown[ev.name] || 0) + 1;
-                }
+            for (const name of s.customEventNames ?? []) {
+                customEventBreakdown[name] = (customEventBreakdown[name] ?? 0) + 1;
             }
 
             // Unique users tracking
@@ -491,8 +497,9 @@ async function runDailyRollupWhileLeaseHeld(
 
         if (leaseSignal.aborted) return false;
 
-        // Process in batches
-        const batchSize = 10;
+        // Session sets for a project are held in memory while we compute exact
+        // percentiles and identity counts. Bound concurrent sets on the API pod.
+        const batchSize = 3;
         for (let i = 0; i < projectIds.length; i += batchSize) {
             if (leaseSignal.aborted) return false;
             const batch = projectIds.slice(i, i + batchSize);
