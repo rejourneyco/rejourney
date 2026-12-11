@@ -1,4 +1,4 @@
-import { computeNativeMobileAttentionTouchScores, decodeArtifactBytes } from '../services/nativeArtifactProcessing.js';
+import { computeNativeMobileAttentionTouchScores, decodeArtifactBytes, scoreNativeMobileAttentionGrid } from '../services/nativeArtifactProcessing.js';
 import { normalizeHeatmapScreenName } from './heatmapScreens.js';
 import { isGameplayTelemetryEvent } from './gameplayIntervals.js';
 
@@ -18,6 +18,8 @@ const TOUCH_TEMPORAL_SIGMA_MS = 300;
 const TOUCH_LOOKAHEAD_WINDOW_MS = 1_200;
 const TOUCH_RADIUS_LOGICAL_UNITS = 44;
 const NATIVE_TOUCH_SCORE_MIN_PAIRS = 8_192;
+const NATIVE_GRID_MIN_TILE_INTERVALS = 4_096;
+const MAX_GRID_INTERVALS = 128;
 const DEFAULT_VIEWPORT_WIDTH = 393;
 const DEFAULT_VIEWPORT_HEIGHT = 852;
 const MAX_HOTSPOTS = 1200;
@@ -403,6 +405,8 @@ function positionPriorForTile(index: number): number {
         1,
     );
 }
+
+const POSITION_PRIOR = Float64Array.from({ length: GRID_SIZE }, (_, index) => positionPriorForTile(index));
 
 function frameFromNode(node: Record<string, unknown>): { x: number; y: number; w: number; h: number } | null {
     const frame = node.frame && typeof node.frame === 'object' ? node.frame as Record<string, unknown> : null;
@@ -1316,11 +1320,66 @@ export async function buildMobileAttentionHeatmap(
             ? buildTileFeatures(snapshots[0], dims, session.platform)
             : buildTileFeatures(null, dims, session.platform);
         let previousProbabilities: Float64Array<ArrayBufferLike> = new Float64Array(GRID_SIZE);
-        const lastExposedAt = new Float64Array(GRID_SIZE);
+        let lastExposedAt: Float64Array = new Float64Array(GRID_SIZE);
         let lastSnapshotOffsetY: number | null = currentFeatures.scrollOffsetY;
         let lastSnapshotAt: number | null = snapshots[0]?.timestamp ?? null;
         let measuredScrollVelocity = 0;
         let gestureVelocityUntil = 0;
+        let packedTouches: Float64Array | undefined;
+        // A group shares one hierarchy grid. Score it before switching to the
+        // next snapshot so the dwell and exposure history stays in time order.
+        const intervals: number[] = [];
+        const scoreIntervals = async () => {
+            if (!intervals.length) return;
+            if (
+                process.env.RJ_NATIVE_ATTENTION_GRID !== 'false'
+                && (intervals.length / 3) * currentFeatures.candidates.size >= NATIVE_GRID_MIN_TILE_INTERVALS
+            ) {
+                packedTouches ??= Float64Array.from(touches.flatMap(({ timestamp, x, y, weight }) => [timestamp, x, y, weight]));
+                const result = await scoreNativeMobileAttentionGrid({
+                    features: {
+                        ...currentFeatures,
+                        candidates: Uint32Array.from(currentFeatures.candidates),
+                        positionPrior: POSITION_PRIOR,
+                    },
+                    state: {
+                        previous: previousProbabilities,
+                        exposedAt: lastExposedAt,
+                        raw: accumulator.raw,
+                        dwell: accumulator.dwell,
+                        touch: accumulator.touch,
+                    },
+                    touches: packedTouches,
+                    intervals: Float64Array.from(intervals),
+                    width: dims.width,
+                    height: dims.height,
+                    useSeparableTouchScores: process.env.RJ_NATIVE_ATTENTION_TOUCH !== 'false',
+                })?.catch(() => undefined);
+                if (result) {
+                    previousProbabilities = result.previous;
+                    lastExposedAt = result.exposedAt;
+                    accumulator.raw = result.raw;
+                    accumulator.dwell = result.dwell;
+                    accumulator.touch = result.touch;
+                    intervals.length = 0;
+                    return;
+                }
+            }
+            for (let i = 0; i < intervals.length; i += 3) {
+                previousProbabilities = await scoreInterval({
+                    accumulator,
+                    features: currentFeatures,
+                    touches,
+                    intervalMid: intervals[i],
+                    engagedMs: intervals[i + 1],
+                    dimensions: dims,
+                    scrollVelocity: intervals[i + 2],
+                    previousProbabilities,
+                    lastExposedAt,
+                });
+            }
+            intervals.length = 0;
+        };
 
         const timeline: Array<{ timestamp: number; kind: 'event' | 'snapshot' | 'screenshot'; event?: any; snapshot?: MobileHierarchySnapshot }> = [];
         for (const event of events) {
@@ -1353,17 +1412,8 @@ export async function buildMobileAttentionHeatmap(
                 const velocity = mid <= gestureVelocityUntil
                     ? Math.max(measuredScrollVelocity, 1_800)
                     : measuredScrollVelocity;
-                previousProbabilities = await scoreInterval({
-                    accumulator,
-                    features: currentFeatures,
-                    touches,
-                    intervalMid: mid,
-                    engagedMs: engaged,
-                    dimensions: dims,
-                    scrollVelocity: velocity,
-                    previousProbabilities,
-                    lastExposedAt,
-                });
+                intervals.push(mid, engaged, velocity);
+                if (intervals.length >= MAX_GRID_INTERVALS * 3) await scoreIntervals();
             }
             lastAt = timestamp;
 
@@ -1377,6 +1427,7 @@ export async function buildMobileAttentionHeatmap(
                     gestureVelocityUntil = Math.max(gestureVelocityUntil, timestamp + 450);
                 }
             } else if (item.kind === 'snapshot' && item.snapshot) {
+                await scoreIntervals();
                 const hint = screenHintFromSnapshot(item.snapshot);
                 if (hint && shouldScope) routeActive = hint === normalizedScreenName;
                 currentFeatures = buildTileFeatures(item.snapshot, dims, session.platform);
@@ -1392,6 +1443,7 @@ export async function buildMobileAttentionHeatmap(
                 lastSnapshotAt = timestamp;
             }
         }
+        await scoreIntervals();
     }
 
     const hasReplaySignals = sampledSessions > 0 && (eventCount > 0 || hierarchySnapshotCount > 0 || screenshotTimestampCount > 0);

@@ -4,8 +4,8 @@ use napi::{
 };
 use napi_derive::napi;
 
-const COLUMNS: usize = 64;
-const ROWS: usize = 128;
+pub(crate) const COLUMNS: usize = 64;
+pub(crate) const ROWS: usize = 128;
 const TOUCH_FIELDS: usize = 4;
 
 pub struct AttentionTouchScores {
@@ -30,35 +30,52 @@ impl Task for AttentionTouchScores {
             return Err(Error::from_reason("Invalid mobile attention grid inputs"));
         }
 
-        let mut scores = vec![0.0; self.tiles.len()];
-        let spread = 2.0 * self.radius * self.radius;
-        for touch in self.touches.chunks_exact(TOUCH_FIELDS) {
-            let [x, y, temporal, weight] = *touch else {
-                unreachable!("fixed-width touch");
-            };
-            // Gaussian distance separates by axis. Compute exponentials once per
-            // column and row instead of for every tile in every touch.
-            let columns: [f64; COLUMNS] = std::array::from_fn(|column| {
-                let dx = ((column as f64 + 0.5) / COLUMNS as f64 - x) * self.width;
-                (-dx * dx / spread).exp()
-            });
-            let rows: [f64; ROWS] = std::array::from_fn(|row| {
-                let dy = ((row as f64 + 0.5) / ROWS as f64 - y) * self.height;
-                (-dy * dy / spread).exp()
-            });
-            for (&tile, score) in self.tiles.iter().zip(&mut scores) {
-                let tile = tile as usize;
-                *score += columns[tile % COLUMNS] * rows[tile / COLUMNS] * temporal * weight;
-            }
-        }
-        for score in &mut scores {
-            *score = score.clamp(0.0, 2.0);
-        }
+        let mut scores = Vec::new();
+        touch_scores(
+            &self.tiles,
+            &self.touches,
+            self.width,
+            self.height,
+            self.radius,
+            &mut scores,
+        );
         Ok(scores)
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
         Ok(output.into())
+    }
+}
+
+pub(crate) fn touch_scores(
+    tiles: &[u32],
+    touches: &[f64],
+    width: f64,
+    height: f64,
+    radius: f64,
+    scores: &mut Vec<f64>,
+) {
+    scores.clear();
+    scores.resize(tiles.len(), 0.0);
+    let spread = 2.0 * radius * radius;
+    for &[x, y, temporal, weight] in touches.as_chunks::<TOUCH_FIELDS>().0 {
+        // Gaussian distance separates by axis. Compute exponentials once per
+        // column and row instead of for every tile in every touch.
+        let columns: [f64; COLUMNS] = std::array::from_fn(|column| {
+            let dx = ((column as f64 + 0.5) / COLUMNS as f64 - x) * width;
+            (-dx * dx / spread).exp()
+        });
+        let rows: [f64; ROWS] = std::array::from_fn(|row| {
+            let dy = ((row as f64 + 0.5) / ROWS as f64 - y) * height;
+            (-dy * dy / spread).exp()
+        });
+        for (&tile, score) in tiles.iter().zip(scores.iter_mut()) {
+            let tile = tile as usize;
+            *score += columns[tile % COLUMNS] * rows[tile / COLUMNS] * temporal * weight;
+        }
+    }
+    for score in scores {
+        *score = score.clamp(0.0, 2.0);
     }
 }
 
