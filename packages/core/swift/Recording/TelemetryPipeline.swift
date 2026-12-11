@@ -497,26 +497,7 @@ final class TelemetryPipeline: NSObject {
     }
 
     private func _serializeBatchFromEvents(events: [[String: Any]]) -> Data {
-        let networkType = ReplayOrchestrator.shared.currentNetworkType
-        let isConstrained = ReplayOrchestrator.shared.networkIsConstrained
-        let isExpensive = ReplayOrchestrator.shared.networkIsExpensive
-
-        var meta: [String: Any] = [
-            "platform": "ios",
-            "time": Date().timeIntervalSince1970,
-            "sdkVersion": RejourneySDKInfo.version
-        ]
-        meta.merge(_staticMetadataSnapshot()) { _, new in new }
-        if collectDeviceInfo {
-            meta.merge([
-                "networkType": networkType,
-                "isConstrained": isConstrained,
-                "isExpensive": isExpensive
-            ]) { _, new in new }
-            meta.merge(_deviceEnvironmentMonitor.currentSnapshot()) { _, new in new }
-        }
-
-        let wrapper: [String: Any] = ["events": events, "deviceInfo": meta]
+        let wrapper: [String: Any] = ["events": events, "deviceInfo": _batchDeviceInfo()]
         return (try? JSONSerialization.data(withJSONObject: wrapper)) ?? Data()
     }
 
@@ -582,8 +563,11 @@ final class TelemetryPipeline: NSObject {
             return
         }
 
-        let payload = _serializeBatch(events: batch)
-        guard let compressed = payload.gzipCompress() else {
+        let deviceInfo = _batchDeviceInfo()
+        let native = (try? JSONSerialization.data(withJSONObject: deviceInfo)).flatMap {
+            gzipSerializedTelemetry(batch.map(\.data), deviceInfo: $0)
+        }
+        guard let compressed = native ?? _serializeBatch(events: batch, deviceInfo: deviceInfo).gzipCompress() else {
             _eventRing.prepend(batch)
             return
         }
@@ -611,7 +595,7 @@ final class TelemetryPipeline: NSObject {
         }
     }
 
-    private func _serializeBatch(events: [EventEntry]) -> Data {
+    private func _serializeBatch(events: [EventEntry], deviceInfo: [String: Any]) -> Data {
         var jsonEvents: [[String: Any]] = []
         for e in events {
             var clean = e.data
@@ -619,7 +603,11 @@ final class TelemetryPipeline: NSObject {
             if let obj = try? JSONSerialization.jsonObject(with: clean) as? [String: Any] { jsonEvents.append(obj) }
         }
 
-        // Get current network state from orchestrator
+        let wrapper: [String: Any] = ["events": jsonEvents, "deviceInfo": deviceInfo]
+        return (try? JSONSerialization.data(withJSONObject: wrapper)) ?? Data()
+    }
+
+    private func _batchDeviceInfo() -> [String: Any] {
         let networkType = ReplayOrchestrator.shared.currentNetworkType
         let isConstrained = ReplayOrchestrator.shared.networkIsConstrained
         let isExpensive = ReplayOrchestrator.shared.networkIsExpensive
@@ -638,9 +626,7 @@ final class TelemetryPipeline: NSObject {
             ]) { _, new in new }
             meta.merge(_deviceEnvironmentMonitor.currentSnapshot()) { _, new in new }
         }
-
-        let wrapper: [String: Any] = ["events": jsonEvents, "deviceInfo": meta]
-        return (try? JSONSerialization.data(withJSONObject: wrapper)) ?? Data()
+        return meta
     }
 
     @objc func recordAttribute(key: String, value: String) {

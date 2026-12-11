@@ -59,3 +59,44 @@ JNIEXPORT jbyteArray JNICALL Java_com_rejourney_utility_NativeGzip_compressFrame
     }
     return copy_gzip_result(env, rejourney_rust_frame_encoder_finish(encoder));
 }
+
+JNIEXPORT jbyteArray JNICALL Java_com_rejourney_utility_NativeGzip_compressTelemetry(
+    JNIEnv *env, jclass type, jobjectArray events, jbyteArray device_info
+) {
+    (void)type;
+    if (!events || !device_info) return NULL;
+    TelemetryEncoder *encoder = rejourney_rust_telemetry_encoder_new();
+    if (!encoder) return NULL;
+
+    jsize count = (*env)->GetArrayLength(env, events);
+    for (jsize index = 0; index < count; index++) {
+        jbyteArray event = (jbyteArray)(*env)->GetObjectArrayElement(env, events, index);
+        if (!event) {
+            rejourney_rust_telemetry_encoder_free(encoder);
+            return NULL;
+        }
+        jsize size = (*env)->GetArrayLength(env, event);
+        jbyte *bytes = (*env)->GetByteArrayElements(env, event, NULL);
+        bool accepted = bytes && rejourney_rust_telemetry_encoder_push(
+            encoder, (const uint8_t *)bytes, (size_t)size
+        );
+        if (bytes) (*env)->ReleaseByteArrayElements(env, event, bytes, JNI_ABORT);
+        (*env)->DeleteLocalRef(env, event);
+        if (!accepted) {
+            rejourney_rust_telemetry_encoder_free(encoder);
+            return NULL;
+        }
+    }
+
+    jsize info_size = (*env)->GetArrayLength(env, device_info);
+    jbyte *info = (*env)->GetByteArrayElements(env, device_info, NULL);
+    if (!info) {
+        rejourney_rust_telemetry_encoder_free(encoder);
+        return NULL;
+    }
+    RejourneyGzipBytes encoded = rejourney_rust_telemetry_encoder_finish(
+        encoder, (const uint8_t *)info, (size_t)info_size
+    );
+    (*env)->ReleaseByteArrayElements(env, device_info, info, JNI_ABORT);
+    return copy_gzip_result(env, encoded);
+}

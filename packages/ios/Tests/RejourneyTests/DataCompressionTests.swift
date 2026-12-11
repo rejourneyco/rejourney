@@ -40,6 +40,20 @@ final class DataCompressionTests: XCTestCase {
         }
     }
 
+    func testTelemetryPreservesOrderedEventObjectsAndDeviceInfo() throws {
+        let first = #"{"sequence":1,"name":"Tap 🎨"}"#
+        let second = #"{"sequence":2,"properties":{"text":"line\nbreak"}}"#
+        let device = #"{"sdkVersion":"4.1.159"}"#
+        let events = [Data(first.utf8), Data((second + "\n").utf8)]
+        let deviceInfo = Data(device.utf8)
+        let json = #"{"events":[\#(first),\#(second)],"deviceInfo":\#(device)}"#
+        let expected = Data(json.utf8)
+
+        let compressed = try XCTUnwrap(gzipSerializedTelemetry(events, deviceInfo: deviceInfo))
+        XCTAssertEqual(try inflateGzip(compressed, expectedCount: expected.count), expected)
+        XCTAssertNil(gzipSerializedTelemetry([Data("null".utf8)], deviceInfo: deviceInfo))
+    }
+
     private func inflateGzip(_ compressed: Data, expectedCount: Int) throws -> Data {
         var stream = z_stream()
         let inflaterStatus = inflateInit2_(&stream, MAX_WBITS + 16, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))

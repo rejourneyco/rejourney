@@ -23,6 +23,7 @@ import android.os.Looper
 import com.rejourney.RejourneySdkInfo
 import com.rejourney.engine.DiagnosticLog
 import com.rejourney.engine.DeviceRegistrar
+import com.rejourney.utility.DataCompression
 import com.rejourney.utility.gzipCompress
 import org.json.JSONArray
 import org.json.JSONObject
@@ -430,8 +431,11 @@ class TelemetryPipeline private constructor(private val context: Context) {
             return
         }
 
-        val payload = serializeBatch(batch)
-        val compressed = payload.gzipCompress()
+        val deviceInfo = batchDeviceInfo()
+        val compressed = DataCompression.gzipSerializedTelemetry(
+            Array(batch.size) { batch[it].data },
+            deviceInfo.toString().toByteArray(Charsets.UTF_8)
+        ) ?: serializeBatch(batch, deviceInfo).gzipCompress()
         if (compressed == null) {
             eventRing.prepend(batch)
             return
@@ -452,7 +456,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
         }
     }
 
-    private fun serializeBatch(events: List<EventEntry>): ByteArray {
+    private fun serializeBatch(events: List<EventEntry>, deviceInfo: JSONObject): ByteArray {
         val jsonEvents = JSONArray()
         for (e in events) {
             try {
@@ -465,6 +469,15 @@ class TelemetryPipeline private constructor(private val context: Context) {
             } catch (_: Exception) { }
         }
 
+        val wrapper = JSONObject().apply {
+            put("events", jsonEvents)
+            put("deviceInfo", deviceInfo)
+        }
+
+        return wrapper.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    private fun batchDeviceInfo(): JSONObject {
         val displayMetrics = context.resources.displayMetrics
         val density = displayMetrics.density.takeIf { it > 0f } ?: 1f
         val orchestrator = ReplayOrchestrator.shared
@@ -498,12 +511,7 @@ class TelemetryPipeline private constructor(private val context: Context) {
         }
 
         externalRuntimeMetadata.forEach { (key, value) -> meta.put(key, value) }
-        val wrapper = JSONObject().apply {
-            put("events", jsonEvents)
-            put("deviceInfo", meta)
-        }
-
-        return wrapper.toString().toByteArray(Charsets.UTF_8)
+        return meta
     }
 
     private fun getAppVersion(): String {

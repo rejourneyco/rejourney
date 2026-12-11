@@ -1,13 +1,8 @@
 use super::RejourneyGzipBytes;
 use flate2::{Compression, write::GzEncoder};
-use std::{io::Write, ptr, slice};
+use std::{io::Write, slice};
 
 pub struct FrameEncoder(GzEncoder<Vec<u8>>);
-
-const EMPTY: RejourneyGzipBytes = RejourneyGzipBytes {
-    data: ptr::null_mut(),
-    len: 0,
-};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rejourney_rust_frame_encoder_new() -> *mut FrameEncoder {
@@ -56,17 +51,13 @@ pub unsafe extern "C" fn rejourney_rust_frame_encoder_finish(
     encoder: *mut FrameEncoder,
 ) -> RejourneyGzipBytes {
     if encoder.is_null() {
-        return EMPTY;
+        return RejourneyGzipBytes::EMPTY;
     }
     let encoder = unsafe { Box::from_raw(encoder) };
     let Ok(encoded) = encoder.0.finish() else {
-        return EMPTY;
+        return RejourneyGzipBytes::EMPTY;
     };
-    let boxed = encoded.into_boxed_slice();
-    RejourneyGzipBytes {
-        len: boxed.len(),
-        data: Box::into_raw(boxed).cast(),
-    }
+    RejourneyGzipBytes::from_vec(encoded)
 }
 
 /// # Safety
@@ -83,7 +74,7 @@ mod tests {
     use super::*;
     use crate::rejourney_rust_gzip_free;
     use flate2::read::GzDecoder;
-    use std::io::Read;
+    use std::{io::Read, ptr};
 
     #[test]
     fn preserves_big_endian_frame_headers_and_payloads() {

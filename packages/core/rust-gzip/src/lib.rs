@@ -8,6 +8,21 @@ pub struct RejourneyGzipBytes {
     pub len: usize,
 }
 
+impl RejourneyGzipBytes {
+    const EMPTY: Self = Self {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+
+    fn from_vec(encoded: Vec<u8>) -> Self {
+        let boxed = encoded.into_boxed_slice();
+        Self {
+            len: boxed.len(),
+            data: Box::into_raw(boxed).cast(),
+        }
+    }
+}
+
 fn encode(input: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
     encoder.write_all(input)?;
@@ -20,12 +35,8 @@ fn encode(input: &[u8]) -> std::io::Result<Vec<u8>> {
 /// once with `rejourney_rust_gzip_free` using the returned pointer and length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rejourney_rust_gzip(data: *const u8, len: usize) -> RejourneyGzipBytes {
-    let failure = RejourneyGzipBytes {
-        data: ptr::null_mut(),
-        len: 0,
-    };
     if len > isize::MAX as usize || (data.is_null() && len != 0) {
-        return failure;
+        return RejourneyGzipBytes::EMPTY;
     }
     let input = if len == 0 {
         &[]
@@ -33,13 +44,9 @@ pub unsafe extern "C" fn rejourney_rust_gzip(data: *const u8, len: usize) -> Rej
         unsafe { slice::from_raw_parts(data, len) }
     };
     let Ok(encoded) = encode(input) else {
-        return failure;
+        return RejourneyGzipBytes::EMPTY;
     };
-    let boxed = encoded.into_boxed_slice();
-    RejourneyGzipBytes {
-        len: boxed.len(),
-        data: Box::into_raw(boxed).cast::<u8>(),
-    }
+    RejourneyGzipBytes::from_vec(encoded)
 }
 
 /// # Safety
@@ -89,3 +96,4 @@ mod tests {
 }
 
 mod frames;
+mod telemetry;
