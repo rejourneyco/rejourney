@@ -1,6 +1,7 @@
 mod archive;
 mod attention;
 mod attention_grid;
+mod attention_hotspots;
 mod attention_raster;
 mod clock_scan;
 mod event_summary;
@@ -21,6 +22,7 @@ mod web_attention_grid;
 
 pub use attention::compute_mobile_attention_touch_scores;
 pub use attention_grid::score_mobile_attention_grid;
+pub use attention_hotspots::select_mobile_attention_hotspots;
 pub use attention_raster::rasterize_mobile_attention_areas;
 pub use hierarchy_alignment::summarize_hierarchy_alignment;
 pub use journey_flows::aggregate_journey_flows;

@@ -132,6 +132,13 @@ export type JourneyFlowMetrics = {
 };
 
 type ReplayNativeBinding = {
+    selectMobileAttentionHotspots?: (
+        intensities: Float64Array,
+        strata: Uint16Array,
+        stratumCount: number,
+        topLimit: number,
+        limit: number,
+    ) => Uint32Array | null;
     aggregateJourneyFlows?: (
         screens: Uint32Array,
         offsets: Uint32Array,
@@ -413,6 +420,11 @@ export function summarizeNativeHierarchyAlignment(
 export function getNativeJourneyFlowAggregation(): ReplayNativeBinding['aggregateJourneyFlows'] {
     if (process.env.RJ_NATIVE_JOURNEY_FLOWS === 'false') return undefined;
     return loadBinding()?.aggregateJourneyFlows;
+}
+
+export function getNativeMobileAttentionHotspotSelection(): ReplayNativeBinding['selectMobileAttentionHotspots'] {
+    if (process.env.RJ_NATIVE_MOBILE_ATTENTION_HOTSPOTS === 'false') return undefined;
+    return loadBinding()?.selectMobileAttentionHotspots;
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {

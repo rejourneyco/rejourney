@@ -1,6 +1,7 @@
 import {
     computeNativeMobileAttentionTouchScores,
     decodeArtifactBytes,
+    getNativeMobileAttentionHotspotSelection,
     rasterizeNativeMobileAttentionAreas,
     scoreNativeMobileAttentionGrid,
 } from '../services/nativeArtifactProcessing.js';
@@ -30,6 +31,8 @@ const DEFAULT_VIEWPORT_WIDTH = 393;
 const DEFAULT_VIEWPORT_HEIGHT = 852;
 const MAX_HOTSPOTS = 1200;
 const TOP_HOTSPOT_LIMIT = 720;
+const NATIVE_HOTSPOT_MIN_TILES = 1_024;
+const INACTIVE_HOTSPOT_INTENSITY = -1;
 const HOTSPOT_STRATA_COLUMNS = 16;
 const HOTSPOT_STRATA_ROWS = 32;
 const TOUCH_PRIOR_BUCKET_LIMIT = 300;
@@ -1207,45 +1210,86 @@ function addTouchPrior(
     return Math.max(signalCount, Number(prior.totalTouches ?? 0) + Number(prior.totalRageTaps ?? 0));
 }
 
+const HOTSPOT_X = Float64Array.from({ length: GRID_COLUMNS }, (_, column) => Number(((column + 0.5) / GRID_COLUMNS).toFixed(4)));
+const HOTSPOT_Y = Float64Array.from({ length: GRID_ROWS }, (_, row) => Number(((row + 0.5) / GRID_ROWS).toFixed(4)));
+const HOTSPOT_STRATA = Uint16Array.from({ length: GRID_SIZE }, (_, index) => {
+    const column = Math.min(HOTSPOT_STRATA_COLUMNS - 1, Math.floor(HOTSPOT_X[index % GRID_COLUMNS] * HOTSPOT_STRATA_COLUMNS));
+    const row = Math.min(HOTSPOT_STRATA_ROWS - 1, Math.floor(HOTSPOT_Y[Math.floor(index / GRID_COLUMNS)] * HOTSPOT_STRATA_ROWS));
+    return row * HOTSPOT_STRATA_COLUMNS + column;
+});
+
+function buildHotspot(accumulator: AttentionAccumulator, index: number, intensity: number): MobileAttentionHotspot {
+    const scale = Math.max(accumulator.raw[index], 1);
+    const rageShare = accumulator.rage[index] / scale;
+    const touchShare = accumulator.touch[index] / scale;
+    const kind = rageShare > 0.25 ? 'rage' : touchShare > 0.45 ? 'touch' : 'attention';
+    return {
+        x: HOTSPOT_X[index % GRID_COLUMNS],
+        y: HOTSPOT_Y[Math.floor(index / GRID_COLUMNS)],
+        intensity,
+        isRageTap: kind === 'rage',
+        kind,
+        dwellMs: Math.round(accumulator.dwell[index]),
+    };
+}
+
+function hotspotIntensity(raw: number, maxRaw: number): number {
+    return Math.min(1, Math.pow(raw / maxRaw, 0.72));
+}
+
 function aggregateHotspots(accumulator: AttentionAccumulator): MobileAttentionHotspot[] {
     let maxRaw = 0;
-    for (let index = 0; index < GRID_SIZE; index += 1) {
-        maxRaw = Math.max(maxRaw, accumulator.raw[index]);
+    let activeTiles = 0;
+    for (const raw of accumulator.raw) {
+        maxRaw = Math.max(maxRaw, raw);
+        if (raw > 0) activeTiles++;
     }
     if (maxRaw <= 0) return [];
 
-    const hotspots: Array<MobileAttentionHotspot & { index: number }> = [];
+    const selectNative = activeTiles >= NATIVE_HOTSPOT_MIN_TILES && Number.isFinite(maxRaw)
+        ? getNativeMobileAttentionHotspotSelection()
+        : undefined;
+    if (selectNative) {
+        try {
+            const intensities = new Float64Array(GRID_SIZE);
+            for (let index = 0; index < GRID_SIZE; index++) {
+                const raw = accumulator.raw[index];
+                intensities[index] = raw > 0 ? hotspotIntensity(raw, maxRaw) : INACTIVE_HOTSPOT_INTENSITY;
+            }
+            const selection = selectNative(
+                intensities, HOTSPOT_STRATA, HOTSPOT_STRATA_COLUMNS * HOTSPOT_STRATA_ROWS, TOP_HOTSPOT_LIMIT, MAX_HOTSPOTS,
+            );
+            if (selection) {
+                const hotspots: MobileAttentionHotspot[] = [];
+                for (let i = 0; i < selection.length; i += 2) {
+                    hotspots.push(buildHotspot(accumulator, selection[i], selection[i + 1] / 1000));
+                }
+                return hotspots;
+            }
+        } catch {
+            // Keep the JavaScript path when the addon cannot select hotspots.
+        }
+    }
+
+    type RankedTile = { index: number; intensity: number };
+    const tiles: RankedTile[] = [];
     for (let index = 0; index < GRID_SIZE; index += 1) {
         const raw = accumulator.raw[index];
         if (raw <= 0) continue;
-        const center = tileCenter(index);
-        const rageShare = accumulator.rage[index] / Math.max(raw, 1);
-        const touchShare = accumulator.touch[index] / Math.max(raw, 1);
-        const kind = rageShare > 0.25 ? 'rage' : touchShare > 0.45 ? 'touch' : 'attention';
-        hotspots.push({
-            index,
-            x: Number(center.x.toFixed(4)),
-            y: Number(center.y.toFixed(4)),
-            intensity: Number(Math.min(1, Math.pow(raw / maxRaw, 0.72)).toFixed(3)),
-            isRageTap: kind === 'rage',
-            kind,
-            dwellMs: Math.round(accumulator.dwell[index]),
-        });
+        tiles.push({ index, intensity: Number(hotspotIntensity(raw, maxRaw).toFixed(3)) });
     }
 
-    const sorted = hotspots.sort((a, b) => b.intensity - a.intensity);
-    const selected = new Map<number, MobileAttentionHotspot & { index: number }>();
-    const add = (hotspot: MobileAttentionHotspot & { index: number }) => {
+    const sorted = tiles.sort((a, b) => b.intensity - a.intensity);
+    const selected = new Map<number, RankedTile>();
+    const add = (hotspot: RankedTile) => {
         if (selected.size < MAX_HOTSPOTS) selected.set(hotspot.index, hotspot);
     };
 
     for (const hotspot of sorted.slice(0, TOP_HOTSPOT_LIMIT)) add(hotspot);
 
-    const bestByStratum = new Map<number, MobileAttentionHotspot & { index: number }>();
+    const bestByStratum = new Map<number, RankedTile>();
     for (const hotspot of sorted) {
-        const column = Math.min(HOTSPOT_STRATA_COLUMNS - 1, Math.floor(hotspot.x * HOTSPOT_STRATA_COLUMNS));
-        const row = Math.min(HOTSPOT_STRATA_ROWS - 1, Math.floor(hotspot.y * HOTSPOT_STRATA_ROWS));
-        const key = row * HOTSPOT_STRATA_COLUMNS + column;
+        const key = HOTSPOT_STRATA[hotspot.index];
         const current = bestByStratum.get(key);
         if (!current || hotspot.intensity > current.intensity) {
             bestByStratum.set(key, hotspot);
@@ -1259,7 +1303,7 @@ function aggregateHotspots(accumulator: AttentionAccumulator): MobileAttentionHo
 
     return [...selected.values()]
         .sort((a, b) => b.intensity - a.intensity)
-        .map(({ index: _index, ...hotspot }) => hotspot);
+        .map(({ index, intensity }) => buildHotspot(accumulator, index, intensity));
 }
 
 function buildDwellDepthProfile(accumulator: AttentionAccumulator): number[] {
@@ -1350,7 +1394,8 @@ export async function buildMobileAttentionHeatmap(
         const shouldScope = hasMatchingScreenHint(events, snapshots, normalizedScreenName);
         let routeActive = !shouldScope;
         let appActive = true;
-        let currentFeatures = await buildTileFeatures(snapshots[0] ?? null, dims, session.platform);
+        let activeSnapshot = snapshots[0] ?? null;
+        let currentFeatures = await buildTileFeatures(activeSnapshot, dims, session.platform);
         let previousProbabilities: Float64Array<ArrayBufferLike> = new Float64Array(GRID_SIZE);
         let lastExposedAt: Float64Array = new Float64Array(GRID_SIZE);
         let lastSnapshotOffsetY: number | null = currentFeatures.scrollOffsetY;
@@ -1462,7 +1507,10 @@ export async function buildMobileAttentionHeatmap(
                 await scoreIntervals();
                 const hint = screenHintFromSnapshot(item.snapshot);
                 if (hint && shouldScope) routeActive = hint === normalizedScreenName;
-                currentFeatures = await buildTileFeatures(item.snapshot, dims, session.platform);
+                if (item.snapshot !== activeSnapshot) {
+                    activeSnapshot = item.snapshot;
+                    currentFeatures = await buildTileFeatures(activeSnapshot, dims, session.platform);
+                }
                 if (currentFeatures.scrollOffsetY !== null && lastSnapshotOffsetY !== null && lastSnapshotAt !== null && timestamp > lastSnapshotAt) {
                     const delta = Math.abs(currentFeatures.scrollOffsetY - lastSnapshotOffsetY);
                     const seconds = Math.max(0.001, (timestamp - lastSnapshotAt) / 1000);
