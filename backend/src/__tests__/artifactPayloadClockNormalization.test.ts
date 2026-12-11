@@ -4,6 +4,7 @@ import {
     MAX_FUTURE_CLIENT_CLOCK_SKEW_MS,
     SESSION_CLOCK_METADATA_KEY,
 } from '../services/sessionClock.js';
+import { inspectNativeIngestJsonArtifact } from '../services/nativeArtifactProcessing.js';
 
 type ArtifactUploadMock = (
     projectId: string,
@@ -254,6 +255,56 @@ describe('artifactPayloadClockNormalization', () => {
             expect(normalized.numericEventSummary).toEqual({ eventCount: 80, startTime: epoch - 2000, endTime: epoch - 6 });
         } else {
             expect(normalized.parsed).toEqual({ events });
+        }
+    });
+
+    it('verifies small compressed numeric event batches and preserves legacy clock handling', async ({ skip }) => {
+        const now = Math.floor(Date.now() / 1000) * 1000;
+        const params = {
+            kind: 'events',
+            inspectFor: 'events' as const,
+            projectId: 'project',
+            s3Key: 'events.json.gz',
+            session: { startedAt: new Date(now - 2000) },
+        };
+        const events = [
+            { type: 'touch', timestamp: now - 1000, payload: 'synthetic'.repeat(150) },
+            { type: 'navigation', timestamp: (now - 1500) / 1000 },
+            { type: 'custom', timestamp: now - 500 },
+        ];
+        const raw = Buffer.from(JSON.stringify({ events }));
+        const data = gzipSync(raw);
+        expect(raw.length).toBeLessThan(32 * 1024);
+        expect(data.length).toBeLessThan(1024);
+        if (!(await inspectNativeIngestJsonArtifact(data, 32768, now + 60000, 'events'))) return skip();
+        const checked = await normalizeArtifactPayloadClockFieldsInStorage({ ...params, data });
+        expect(checked).toMatchObject({
+            normalized: false, parsed: null, decodedSizeBytes: raw.length,
+            numericEventSummary: { eventCount: 3, startTime: now - 1500, endTime: now - 500 },
+        });
+        expect(checked.data).toBe(data);
+
+        const legacyEvents = [{ ...events[0], timestamp: new Date(now - 1000).toISOString() }];
+        const legacy = await normalizeArtifactPayloadClockFieldsInStorage({
+            ...params, data: gzipSync(JSON.stringify({ events: legacyEvents })),
+        });
+        expect(legacy.numericEventSummary).toBeUndefined();
+        expect(legacy.parsed).toEqual({ events: legacyEvents });
+
+        const futureEvents = [{ ...events[0], timestamp: now + MAX_FUTURE_CLIENT_CLOCK_SKEW_MS + 60000 }];
+        const corrected = await normalizeArtifactPayloadClockFieldsInStorage({
+            ...params, data: gzipSync(JSON.stringify({ events: futureEvents })),
+        });
+        expect(corrected.normalized).toBe(true);
+        expect(corrected.numericEventSummary).toBeUndefined();
+
+        vi.stubEnv('RJ_NATIVE_SMALL_COMPRESSED_EVENT_VERIFY', 'false');
+        try {
+            const disabled = await normalizeArtifactPayloadClockFieldsInStorage({ ...params, data });
+            expect(disabled).toMatchObject({ parsed: { events }, decodedSizeBytes: raw.length });
+            expect(disabled.numericEventSummary).toBeUndefined();
+        } finally {
+            vi.unstubAllEnvs();
         }
     });
 
