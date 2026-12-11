@@ -98,9 +98,11 @@ type TileFeatures = {
     aoiExposure: Float64Array;
     saliency: Float64Array;
     suppression: Float64Array;
-    candidates: Set<number>;
+    candidates: Uint32Array;
     scrollOffsetY: number | null;
 };
+
+type MutableTileFeatures = Omit<TileFeatures, 'candidates'> & { candidates: Set<number> };
 
 type TouchPoint = {
     timestamp: number;
@@ -769,7 +771,7 @@ function packAttentionAreas(areas: AttentionArea[]): Float64Array {
 }
 
 function addAoiToFeatures(
-    features: TileFeatures,
+    features: MutableTileFeatures,
     area: AttentionArea,
     dimensions: { width: number; height: number },
 ): void {
@@ -838,7 +840,7 @@ function largestScrollOffsetY(node: Record<string, unknown>): number | null {
     return largest;
 }
 
-function seedTileFeatures(exposure: number, scrollOffsetY: number | null): TileFeatures {
+function seedTileFeatures(exposure: number, scrollOffsetY: number | null): MutableTileFeatures {
     const candidates = new Set<number>();
     for (let row = 1; row < GRID_ROWS; row += VISIBLE_SCREEN_SAMPLE_STEP) {
         for (let column = 1; column < GRID_COLUMNS; column += VISIBLE_SCREEN_SAMPLE_STEP) {
@@ -855,12 +857,35 @@ function seedTileFeatures(exposure: number, scrollOffsetY: number | null): TileF
     };
 }
 
+function normalizeTileSignals(features: TileFeatures): TileFeatures {
+    let maxSaliency = 0;
+    let maxSuppression = 0;
+    for (const index of features.candidates) {
+        maxSaliency = Math.max(maxSaliency, features.saliency[index]);
+        maxSuppression = Math.max(maxSuppression, features.suppression[index]);
+    }
+    if (maxSaliency > 0) {
+        for (const index of features.candidates) {
+            features.saliency[index] = clamp(features.saliency[index] / maxSaliency, 0, 1);
+        }
+    }
+    if (maxSuppression > 0) {
+        for (const index of features.candidates) {
+            features.suppression[index] = clamp(features.suppression[index] / maxSuppression, 0, 1);
+        }
+    }
+    return features;
+}
+
 async function buildTileFeatures(
     snapshot: MobileHierarchySnapshot | null,
     dimensions: { width: number; height: number },
     platform?: string | null,
 ): Promise<TileFeatures> {
-    if (!snapshot) return seedTileFeatures(1, null);
+    if (!snapshot) {
+        const features = seedTileFeatures(1, null);
+        return { ...features, candidates: Uint32Array.from(features.candidates) };
+    }
 
     const scrollOffsetY = largestScrollOffsetY(snapshot.rootElement);
     const areas: AttentionArea[] = [];
@@ -913,33 +938,18 @@ async function buildTileFeatures(
 
     const native = tileVisits >= NATIVE_RASTER_MIN_TILE_VISITS
         && process.env.RJ_NATIVE_MOBILE_ATTENTION_RASTER !== 'false'
-        ? await rasterizeNativeMobileAttentionAreas(packAttentionAreas(areas), dimensions.width, dimensions.height)?.catch(() => undefined)
+        ? await rasterizeNativeMobileAttentionAreas(packAttentionAreas(areas), dimensions.width, dimensions.height, true)?.catch(() => undefined)
         : undefined;
-    const features: TileFeatures = native
-        ? { ...native, candidates: new Set(native.candidates), scrollOffsetY }
-        : seedTileFeatures(VISIBLE_SCREEN_BASE_EXPOSURE, scrollOffsetY);
-    if (!native) {
-        for (const area of areas) addAoiToFeatures(features, area, dimensions);
+    if (native) {
+        const features = { ...native, scrollOffsetY };
+        // Older addons return raw saliency and suppression.
+        return native.normalized ? features : normalizeTileSignals(features);
     }
-
-    let maxSaliency = 0;
-    let maxSuppression = 0;
-    for (const index of features.candidates) {
-        maxSaliency = Math.max(maxSaliency, features.saliency[index]);
-        maxSuppression = Math.max(maxSuppression, features.suppression[index]);
+    const features = seedTileFeatures(VISIBLE_SCREEN_BASE_EXPOSURE, scrollOffsetY);
+    for (const area of areas) {
+        addAoiToFeatures(features, area, dimensions);
     }
-    if (maxSaliency > 0) {
-        for (const index of features.candidates) {
-            features.saliency[index] = clamp(features.saliency[index] / maxSaliency, 0, 1);
-        }
-    }
-    if (maxSuppression > 0) {
-        for (const index of features.candidates) {
-            features.suppression[index] = clamp(features.suppression[index] / maxSuppression, 0, 1);
-        }
-    }
-
-    return features;
+    return normalizeTileSignals({ ...features, candidates: Uint32Array.from(features.candidates) });
 }
 
 function collectTouchPoints(
@@ -1410,13 +1420,12 @@ export async function buildMobileAttentionHeatmap(
             if (!intervals.length) return;
             if (
                 process.env.RJ_NATIVE_ATTENTION_GRID !== 'false'
-                && (intervals.length / 3) * currentFeatures.candidates.size >= NATIVE_GRID_MIN_TILE_INTERVALS
+                && (intervals.length / 3) * currentFeatures.candidates.length >= NATIVE_GRID_MIN_TILE_INTERVALS
             ) {
                 packedTouches ??= Float64Array.from(touches.flatMap(({ timestamp, x, y, weight }) => [timestamp, x, y, weight]));
                 const result = await scoreNativeMobileAttentionGrid({
                     features: {
                         ...currentFeatures,
-                        candidates: Uint32Array.from(currentFeatures.candidates),
                         positionPrior: POSITION_PRIOR,
                     },
                     state: {

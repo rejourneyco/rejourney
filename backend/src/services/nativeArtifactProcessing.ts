@@ -97,6 +97,7 @@ type MobileAttentionRaster = {
     aoiExposure: Float64Array;
     saliency: Float64Array;
     suppression: Float64Array;
+    normalized?: boolean;
 };
 
 export type NativeJourneyStats = {
@@ -199,7 +200,7 @@ type ReplayNativeBinding = {
         radius: number,
     ) => Promise<Float64Array>;
     scoreMobileAttentionGrid?: (input: NativeAttentionGridInput) => Promise<NativeAttentionGridState>;
-    rasterizeMobileAttentionAreas?: (areas: Float64Array, width: number, height: number) => Promise<MobileAttentionRaster>;
+    rasterizeMobileAttentionAreas?: (areas: Float64Array, width: number, height: number, normalize?: boolean) => Promise<MobileAttentionRaster>;
     extractScreenshotArchive(input: Buffer, maxOutputBytes: number): Promise<NativeScreenshotArchive>;
     selectBinaryScreenshotThumbnail?(input: Buffer, maxOutputBytes: number, sessionStartTime: number, targetTimestampMs?: number): Promise<Buffer | null>;
     selectScreenshotThumbnail?(input: Buffer, maxOutputBytes: number, sessionStartTime: number, targetTimestampMs?: number): Promise<Buffer | null>;
@@ -397,8 +398,9 @@ export function rasterizeNativeMobileAttentionAreas(
     areas: Float64Array,
     width: number,
     height: number,
+    normalize?: boolean,
 ): Promise<MobileAttentionRaster> | undefined {
-    return loadBinding()?.rasterizeMobileAttentionAreas?.(areas, width, height);
+    return loadBinding()?.rasterizeMobileAttentionAreas?.(areas, width, height, normalize);
 }
 
 export function getNativeTimelineRageTapInference(): ReplayNativeBinding['inferTimelineRageTaps'] {
