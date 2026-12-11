@@ -3,8 +3,11 @@ import { gzipSync } from 'zlib';
 
 import {
     buildWebAttentionHeatmap,
+    dimensionsFromRrwebEnvelope,
+    extractRrwebAttentionEvents,
     extractRrwebEventsFromArtifact,
 } from '../utils/webAttentionHeatmap.js';
+import { projectNativeWebAttention } from '../services/nativeArtifactProcessing.js';
 
 const meta = (timestamp: number, width = 1440, height = 900, href = 'https://example.test/pricing') => ({
     type: 4,
@@ -245,5 +248,44 @@ describe('webAttentionHeatmap', () => {
         expect(extracted.events).toHaveLength(1);
         expect(extracted.page?.height).toBe(4200);
         expect(extracted.viewport?.height).toBe(900);
+    });
+
+    it('builds the same heatmap from projected timestamps, route hints, and interactions', async ({ skip }) => {
+        const dom = {
+            childNodes: Array.from({ length: 1200 }, (_, id) => ({
+                id, type: 3, textContent: 'Product description with recording-only content. '.repeat(3),
+            })),
+        };
+        const artifact = Buffer.from(JSON.stringify({
+            format: 'rrweb',
+            page: { width: 1400, height: 2800 },
+            viewport: { width: 1400, height: 900 },
+            events: [
+                meta(1000, 1400, 900, 'https://example.test/home'),
+                { type: 2, timestamp: 1300, data: { node: dom, payload: { route: '/pricing' } } },
+                incremental(1600, { source: '3', x: null, y: '400' }),
+                incremental(2000, { source: 1, positions: [{ x: 200, y: 300 }, { x: '400', y: '450' }] }),
+                incremental(2500, { source: 2, type: 4, x: 200, y: 350 }),
+                incremental(3000, { source: 0, adds: [{ parentId: 7, node: dom.childNodes[0] }] }),
+                { type: 5, timestamp: '4500', route: '/home', data: null },
+            ],
+        }));
+        const projection = projectNativeWebAttention(artifact);
+        if (!projection) return skip();
+        expect(await projection).not.toContain('Product description');
+
+        const full = await extractRrwebEventsFromArtifact(artifact);
+        const projected = await extractRrwebAttentionEvents(gzipSync(artifact));
+        expect(projected.events).toHaveLength(full.events.length);
+        expect(projected.events[1].data.node).toBeUndefined();
+        const heatmap = ({ events, page, viewport }: typeof full) => ({
+            ...buildWebAttentionHeatmap([{ events, dimensions: dimensionsFromRrwebEnvelope(page, viewport) }], {}, null, '/pricing'),
+            generatedAt: '',
+        });
+        expect(heatmap(projected)).toEqual(heatmap(full));
+
+        const legacy = Buffer.from(JSON.stringify([...full.events, { type: 5, data: ['legacy'] }]));
+        await expect(projectNativeWebAttention(legacy)).resolves.toBeNull();
+        await expect(extractRrwebAttentionEvents(legacy)).resolves.toEqual(await extractRrwebEventsFromArtifact(legacy));
     });
 });

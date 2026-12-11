@@ -1,4 +1,4 @@
-import { decodeArtifactBytes } from '../services/nativeArtifactProcessing.js';
+import { decodeArtifactBytes, projectNativeWebAttention } from '../services/nativeArtifactProcessing.js';
 import { normalizeHeatmapScreenName } from './heatmapScreens.js';
 
 const EVENT_TYPE_INCREMENTAL = 3;
@@ -121,12 +121,14 @@ type RrwebSessionInput = {
     durationMs?: number | null;
 };
 
-export async function extractRrwebEventsFromArtifact(data: Buffer, _s3ObjectKey?: string | null): Promise<{
+type ExtractedRrwebEvents = {
     events: any[];
     page: Record<string, unknown> | null;
     viewport: Record<string, unknown> | null;
-}> {
-    const parsed = JSON.parse((await decodeArtifactBytes(data)).toString('utf8'));
+};
+
+function parseRrwebEvents(json: string): ExtractedRrwebEvents {
+    const parsed = JSON.parse(json);
     const events = Array.isArray(parsed)
         ? parsed
         : (Array.isArray(parsed?.events) ? parsed.events : []);
@@ -135,6 +137,21 @@ export async function extractRrwebEventsFromArtifact(data: Buffer, _s3ObjectKey?
         page: parsed?.page && typeof parsed.page === 'object' ? parsed.page : null,
         viewport: parsed?.viewport && typeof parsed.viewport === 'object' ? parsed.viewport : null,
     };
+}
+
+export async function extractRrwebEventsFromArtifact(data: Buffer, _s3ObjectKey?: string | null): Promise<ExtractedRrwebEvents> {
+    return parseRrwebEvents((await decodeArtifactBytes(data)).toString('utf8'));
+}
+
+export async function extractRrwebAttentionEvents(data: Buffer): Promise<ExtractedRrwebEvents> {
+    const decoded = await decodeArtifactBytes(data);
+    try {
+        const projected = await projectNativeWebAttention(decoded);
+        if (projected != null) return parseRrwebEvents(projected);
+    } catch {
+        // Let the full parser handle old artifact shapes and report malformed data.
+    }
+    return parseRrwebEvents(decoded.toString('utf8'));
 }
 
 function positiveNumber(value: unknown): number | null {
