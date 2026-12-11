@@ -126,6 +126,8 @@ describe('ingest of gameplay intervals', () => {
 });
 
 describe('canonical network telemetry rollup', () => {
+    beforeEach(() => vi.clearAllMocks());
+
     it('matches the JavaScript metrics and endpoint row inputs when the native addon is installed', async ({ skip }) => {
         const events = [
             { type: 'network_request', timestamp: base, url: 'https://api.example.com/static/a.png?w=1' },
@@ -149,5 +151,62 @@ describe('canonical network telemetry rollup', () => {
         } finally {
             vi.unstubAllEnvs();
         }
+    });
+
+    it('preserves interleaved touches, gameplay, custom events and original network indices', async ({ skip }) => {
+        const events = [
+            { type: 'network_request', timestamp: base - 1000, responseBody: 'é🙂legacy'.repeat(18_000), endpoint: '/v2/catalog', statusCode: 200, duration: 6.25 },
+            { type: 'navigation', timestamp: base, screen: 'Menu' },
+            tap(100),
+            { type: 'api_call', timestamp: base + 150, url: 'https://api.example.com/static/logo.png?q=1' },
+            tap(200),
+            tap(300),
+            { type: 'gameplay', phase: 'start', gameplayId, timestamp: base + 500 },
+            { type: 'custom', name: 'shop_viewed', properties: { category: 'sample' }, timestamp: base + 700 },
+            { type: 'api_call', timestamp: base + 1000, endpoint: '/v2/cart', statusCode: 403, duration: 25.75 },
+        ];
+        const scan = summarizeNativeNetworkArtifact(Buffer.from(JSON.stringify({ events })));
+        if (!scan) return skip();
+        const projection = await scan;
+        expect(projection?.rows.map((row) => row.index)).toEqual([0, 8]);
+        expect(JSON.parse(projection!.remainingEvents!)).toEqual([1, 2, 4, 5, 6, 7].map((index) => events[index]));
+
+        const native = await ingest(events);
+        const nativeHeatmaps = [...heatmapRollups];
+        const rowBuilder = vi.mocked(buildClickHouseApiEndpointEventRow);
+        const nativeRows = [...rowBuilder.mock.calls];
+        expect(native.metrics).toMatchObject({
+            touchCount: 3,
+            rageTapCount: 1,
+            apiTotalCount: 2,
+            apiAvgResponseMs: 16,
+        });
+        expect(nativeRows.map(([row]) => row.eventIndex)).toEqual([0, 8]);
+        rowBuilder.mockClear();
+
+        vi.stubEnv('RJ_NATIVE_EVENT_ROLLUP', 'false');
+        try {
+            const fallback = await ingest(events);
+            expect(native).toEqual(fallback);
+            expect(nativeHeatmaps).toEqual(heatmapRollups);
+            expect(nativeRows).toEqual(rowBuilder.mock.calls);
+        } finally {
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it('keeps a legacy tap reset in the worker when it occurs on a network event', async ({ skip }) => {
+        const events = [
+            { type: 'network_request', timestamp: base - 1000, responseBody: 'legacy payload'.repeat(14_000), endpoint: '/v2/catalog' },
+            { type: 'navigation', timestamp: base, screen: 'Menu' },
+            tap(100),
+            tap(200),
+            { type: 'network_request', timestamp: base + 250, endpoint: '/v2/cart', properties: { rageEligible: false } },
+            tap(300),
+        ];
+        const scan = summarizeNativeNetworkArtifact(Buffer.from(JSON.stringify({ events })));
+        if (!scan) return skip();
+        expect(await scan).toBeNull();
+        expect((await ingest(events)).metrics).toMatchObject({ touchCount: 3, rageTapCount: 0, apiTotalCount: 2 });
     });
 });

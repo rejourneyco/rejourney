@@ -492,17 +492,27 @@ export async function processEventsArtifact(
     const decodedData = options.recomputeMobileFrustrationCounts === false
         ? await decodeArtifactBytes(data)
         : null;
-    const networkRollup = decodedData
+    let networkRollup = decodedData
         ? await summarizeNativeNetworkArtifact(decodedData)?.catch((err) => {
             log.debug({ err }, 'Native event rollup failed');
             return null;
         })
         : null;
-    const payload = networkRollup
-        ? { deviceInfo: networkRollup.deviceInfo ? JSON.parse(networkRollup.deviceInfo) : null }
-        : decodedData
-            ? JSON.parse(decodedData.toString('utf8'))
-            : parseMaybeGzippedJson(data);
+    let payload;
+    if (networkRollup) {
+        try {
+            // Preserve the network rows' original indices, then run the complete
+            // event processor on the retained events in their original order.
+            payload = {
+                deviceInfo: networkRollup.deviceInfo ? JSON.parse(networkRollup.deviceInfo) : null,
+                events: networkRollup.remainingEvents ? JSON.parse(networkRollup.remainingEvents) : [],
+            };
+        } catch (err) {
+            log.debug({ err }, 'Native event projection could not be parsed');
+            networkRollup = null;
+        }
+    }
+    payload ??= decodedData ? JSON.parse(decodedData.toString('utf8')) : parseMaybeGzippedJson(data);
     const eventsData = payload.events || [];
     const deviceInfo = payload.deviceInfo;
     // Update session metadata from device info
