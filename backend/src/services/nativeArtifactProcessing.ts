@@ -88,7 +88,30 @@ type NativeAttentionGridInput = {
     useSeparableTouchScores: boolean;
 };
 
+export type NativeJourneyStats = {
+    count: number;
+    exitCount: number;
+    continuationCount: number;
+    replayCount: number;
+    crashCount: number;
+    anrCount: number;
+    rageTapCount: number;
+    apiErrorCount: number;
+    apiTotalCount: number;
+    latencySum: number;
+    sampleSessionRows: number[];
+};
+
 type ReplayNativeBinding = {
+    aggregatePositionedJourney?: (
+        paths: Uint8Array,
+        metrics: Float64Array,
+        labelAliases: Uint8Array,
+        stride: number,
+    ) => {
+        nodes: { node: number; stats: NativeJourneyStats }[];
+        links: { source: number; target: number; stats: NativeJourneyStats }[];
+    } | null;
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
     summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
@@ -204,6 +227,11 @@ export function computeNativeMobileAttentionTouchScores(
     radius: number,
 ): Promise<Float64Array> | undefined {
     return loadBinding()?.computeMobileAttentionTouchScores?.(tiles, touches, width, height, radius);
+}
+
+export function getNativePositionedJourneyAggregation(): ReplayNativeBinding['aggregatePositionedJourney'] {
+    if (process.env.RJ_NATIVE_POSITIONED_JOURNEY === 'false') return undefined;
+    return loadBinding()?.aggregatePositionedJourney;
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
