@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
+import { config } from '../config.js';
 import * as storage from '../db/s3.js';
 import * as nativeArtifacts from '../services/nativeArtifactProcessing.js';
 import { __researchLakeTestInternals } from '../services/researchLake.js';
@@ -1185,6 +1186,68 @@ describe('research lake anonymized payload shape', () => {
             expect(rows.skeleton).toHaveLength(4102);
             expect(new Set(rows.skeleton.map((row) => row.element_key))).toHaveLength(4102);
             expect(rows.skeleton.every((row) => /^[0-9a-f]{20}$/.test(row.element_key))).toBe(true);
+
+            batch.mockRejectedValueOnce(new Error('native task failed'));
+            expect(await run()).toEqual(rows);
+
+            vi.stubEnv('RJ_NATIVE_RESEARCH_IDENTIFIERS', 'false');
+            expect(await run()).toEqual(rows);
+        } finally {
+            vi.unstubAllEnvs();
+            batch.mockRestore();
+            download.mockRestore();
+        }
+    });
+
+    it('preserves mobile hierarchy identifiers, geometry and row order across Rust batches', async () => {
+        const timestamp = 1_790_100_000_000;
+        const screen = { width: 400, height: 800 };
+        const makeSnapshot = (count: number, at: number) => ({
+            timestamp: at,
+            screen,
+            screenName: 'Fixture',
+            rootElement: {
+                type: 'View',
+                frame: { x: 100, y: 140, width: 400, height: 800 },
+                children: Array.from({ length: count }, (_, index) => ({
+                    type: index % 2 ? 'KeyboardWindow' : 'TextField',
+                    text: 'fixture-private-value',
+                    masked: true,
+                    frame: { x: 20, y: 20, width: 40, height: 40 },
+                })),
+            },
+        });
+        const first = makeSnapshot(2, timestamp);
+        const last = [makeSnapshot(4098, timestamp + 500), makeSnapshot(1, timestamp + 1000)];
+        const firstBytes = Buffer.from(JSON.stringify({ snapshots: [first] }));
+        const lastBytes = Buffer.from(JSON.stringify({ snapshots: last }));
+        const download = vi.spyOn(storage, 'downloadFromS3ForArtifact').mockImplementation(async (_project, key) => (
+            key === 'first.json' ? firstBytes : lastBytes
+        ));
+        const batch = vi.spyOn(nativeArtifacts, 'hashNativeResearchIdentifiers');
+        const build = __researchLakeTestInternals.buildHierarchyVisualRows;
+        const session = { project_id: 'project', started_at: new Date(timestamp), platform: 'ios' } as Parameters<typeof build>[0];
+        const artifacts = [
+            { id: 'second', kind: 'hierarchy', s3ObjectKey: 'second.json', start_time: timestamp + 500 },
+            { id: 'first', kind: 'hierarchy', s3ObjectKey: 'first.json', start_time: timestamp },
+        ] as Parameters<typeof build>[1];
+        const run = () => build(session, artifacts, () => null, 'fixture-project-key', true);
+        try {
+            const rows = await run();
+            expect(batch.mock.calls.map(([, values]) => values.length)).toEqual([4096, 6, 2]);
+            expect(rows.frames.map((row) => row.elapsed_ms)).toEqual([0, 500, 1000]);
+            expect(rows.skeleton).toHaveLength(4104);
+            expect(new Set(rows.skeleton.map((row) => row.element_key))).toHaveLength(4104);
+            const salt = config.RESEARCH_LAKE_HASH_SECRET || config.SHARE_LINK_SECRET || config.JWT_SECRET;
+            const elementKey = createHmac('sha256', salt)
+                .update(`${rows.frames[0].frame_key}:hierarchy:0.0:input:interactive`)
+                .digest('hex').slice(0, 20);
+            expect(rows.skeleton[1]).toMatchObject({ element_key: elementKey, role: 'input', is_masked: true, x_norm_bucket: 350 });
+            expect(rows.skeleton[2]).toMatchObject({ role: 'system_surface', is_keyboard_or_system: true });
+            expect(JSON.stringify(rows)).not.toContain('fixture-private-value');
+
+            const android = await build({ ...session, platform: 'Android' }, artifacts.slice(1), () => null, 'fixture-project-key');
+            expect(android.skeleton[1]).toMatchObject({ element_key: elementKey, x_norm_bucket: 100 });
 
             batch.mockRejectedValueOnce(new Error('native task failed'));
             expect(await run()).toEqual(rows);

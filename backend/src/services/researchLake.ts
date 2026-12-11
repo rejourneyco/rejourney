@@ -2219,7 +2219,7 @@ function collectRrwebSkeleton(
     return { nodeCount, interactiveCount };
 }
 
-async function assignRrwebElementKeys(
+async function assignResearchElementKeys(
     rows: ResearchUiElementRow[],
     firstElement: number,
     identifiers: string[],
@@ -2343,8 +2343,7 @@ function hierarchySemanticText(node: Record<string, unknown>): string {
         .toLowerCase();
 }
 
-function isHierarchyKeyboardOrSystemNode(node: Record<string, unknown>): boolean {
-    const semantic = hierarchySemanticText(node);
+function isHierarchyKeyboardOrSystemNode(semantic: string): boolean {
     return semantic.includes('keyboard')
         || semantic.includes('inputset')
         || semantic.includes('textinputhost')
@@ -2357,7 +2356,7 @@ function isHierarchyKeyboardOrSystemNode(node: Record<string, unknown>): boolean
 
 function hierarchyRole(node: Record<string, unknown>): string {
     const semantic = hierarchySemanticText(node);
-    if (isHierarchyKeyboardOrSystemNode(node)) return 'system_surface';
+    if (isHierarchyKeyboardOrSystemNode(semantic)) return 'system_surface';
     const interactive = Boolean(node.interactive || node.clickable || node.enabled === true);
     if (/mapview|mkmapview|mapbox|googlemap|applemap|map/.test(semantic)) return 'map';
     if (/webview/.test(semantic)) return 'webview';
@@ -2380,14 +2379,14 @@ function hierarchyTypeFamily(role: string): string {
     return 'container';
 }
 
-function hierarchyFlagFields(node: Record<string, unknown>): Record<string, boolean | null> {
+function hierarchyFlagFields(node: Record<string, unknown>, role: string): Record<string, boolean | null> {
     return {
         has_text: typeof node.text === 'string' && node.text.length > 0 || positiveNumber(node.textLength) !== null,
         has_label: typeof node.label === 'string' && node.label.length > 0,
         has_test_id: typeof node.testID === 'string' && node.testID.length > 0,
         has_placeholder: typeof node.placeholder === 'string' && node.placeholder.length > 0,
         is_masked: booleanValue(node.masked),
-        is_keyboard_or_system: isHierarchyKeyboardOrSystemNode(node),
+        is_keyboard_or_system: role === 'system_surface',
         is_clickable: booleanValue(node.clickable ?? node.interactive),
         is_enabled: booleanValue(node.enabled),
         is_focused: booleanValue(node.focused),
@@ -2414,20 +2413,19 @@ function collectMobileHierarchySkeleton(
         parentOrigin: { x: number; y: number };
         dimensions: { width: number; height: number };
         gridSpec: FeatureGridSpec;
-        platform: string | null;
+        usesAbsoluteFrames: boolean;
         elapsedMsBucket: number | null;
         output: ResearchUiElementRow[];
+        elementIdentifiers: string[];
     },
 ): HierarchySnapshotStats {
     const children = hierarchyChildren(node);
     const role = hierarchyRole(node);
     const typeFamily = hierarchyTypeFamily(role);
-    const platformLower = String(params.platform ?? '').toLowerCase();
-    const usesAbsoluteFrames = platformLower === 'android';
     const frame = hierarchyFrame(node);
     const bounds = { x: 0, y: 0, w: params.dimensions.width, h: params.dimensions.height };
     const absoluteFrame = frame
-        ? (usesAbsoluteFrames || params.depth === 0
+        ? (params.usesAbsoluteFrames || params.depth === 0
             ? frame
             : { ...frame, x: params.parentOrigin.x + frame.x, y: params.parentOrigin.y + frame.y })
         : null;
@@ -2438,8 +2436,9 @@ function collectMobileHierarchySkeleton(
     const yNormBucket = normalizedPositionBucket(centerY, params.dimensions.height);
 
     if (role !== 'container' || params.depth <= 2 || children.length === 0) {
+        params.elementIdentifiers.push(`${params.frameKey}:hierarchy:${params.path}:${role}:${typeFamily}`);
         params.output.push({
-            element_key: hmac(`${params.frameKey}:hierarchy:${params.path}:${role}:${typeFamily}`, 20),
+            element_key: '',
             frame_key: params.frameKey,
             screen_key: params.screenKey,
             role,
@@ -2461,11 +2460,11 @@ function collectMobileHierarchySkeleton(
             width_bucket: bucketNumber(clipped?.w ?? null, 8, 0, 8192),
             height_bucket: bucketNumber(clipped?.h ?? null, 8, 0, 8192),
             text_class: 'masked',
-            ...hierarchyFlagFields(node),
+            ...hierarchyFlagFields(node, role),
         });
     }
 
-    let stats: HierarchySnapshotStats = {
+    const stats: HierarchySnapshotStats = {
         nodeCount: 1,
         interactiveCount: ['control', 'input', 'search_input', 'map'].includes(role) ? 1 : 0,
         textNodeCount: role === 'text' ? 1 : 0,
@@ -2486,16 +2485,14 @@ function collectMobileHierarchySkeleton(
             depth: params.depth + 1,
             parentOrigin: nextOrigin,
         });
-        stats = {
-            nodeCount: stats.nodeCount + childStats.nodeCount,
-            interactiveCount: stats.interactiveCount + childStats.interactiveCount,
-            textNodeCount: stats.textNodeCount + childStats.textNodeCount,
-            mediaCount: stats.mediaCount + childStats.mediaCount,
-            maskedNodeCount: stats.maskedNodeCount + childStats.maskedNodeCount,
-            maskedInputCount: stats.maskedInputCount + childStats.maskedInputCount,
-            keyboardOrSystemNodeCount: stats.keyboardOrSystemNodeCount + childStats.keyboardOrSystemNodeCount,
-            maxDepth: Math.max(stats.maxDepth, childStats.maxDepth),
-        };
+        stats.nodeCount += childStats.nodeCount;
+        stats.interactiveCount += childStats.interactiveCount;
+        stats.textNodeCount += childStats.textNodeCount;
+        stats.mediaCount += childStats.mediaCount;
+        stats.maskedNodeCount += childStats.maskedNodeCount;
+        stats.maskedInputCount += childStats.maskedInputCount;
+        stats.keyboardOrSystemNodeCount += childStats.keyboardOrSystemNodeCount;
+        stats.maxDepth = Math.max(stats.maxDepth, childStats.maxDepth);
     });
 
     return stats;
@@ -2510,6 +2507,9 @@ async function buildHierarchyVisualRows(
 ): Promise<ResearchVisualRows> {
     const frames: ResearchUiFrameRow[] = [];
     const skeleton: ResearchUiElementRow[] = [];
+    const elementIdentifiers: string[] = [];
+    let firstUnhashedElement = 0;
+    const usesAbsoluteFrames = String(session.platform ?? '').toLowerCase() === 'android';
     let sourceIndex = 0;
     const sortedArtifacts = [...hierarchyArtifacts].sort((a, b) => {
         const left = a.start_time ?? 0;
@@ -2549,9 +2549,10 @@ async function buildHierarchyVisualRows(
                     parentOrigin: { x: 0, y: 0 },
                     dimensions: { width, height },
                     gridSpec,
-                    platform: session.platform,
+                    usesAbsoluteFrames,
                     elapsedMsBucket,
                     output: skeleton,
+                    elementIdentifiers,
                 })
                 : {
                     nodeCount: 0,
@@ -2596,9 +2597,17 @@ async function buildHierarchyVisualRows(
                 text_class: 'masked',
             });
             sourceIndex++;
+            if (elementIdentifiers.length >= RESEARCH_IDENTIFIER_BATCH_LIMIT) {
+                await assignResearchElementKeys(skeleton, firstUnhashedElement, elementIdentifiers);
+                firstUnhashedElement = skeleton.length;
+                elementIdentifiers.length = 0;
+            }
         }
     }
 
+    if (elementIdentifiers.length > 0) {
+        await assignResearchElementKeys(skeleton, firstUnhashedElement, elementIdentifiers);
+    }
     return { frames, skeleton };
 }
 
@@ -2851,7 +2860,7 @@ async function buildRrwebVisualRows(
             });
             sourceIndex++;
         }
-        if (elementIdentifiers.length) await assignRrwebElementKeys(skeleton, firstElement, elementIdentifiers);
+        if (elementIdentifiers.length) await assignResearchElementKeys(skeleton, firstElement, elementIdentifiers);
     }
 
     return { frames, skeleton };
@@ -6926,6 +6935,7 @@ export const __researchLakeTestInternals = {
     buildSessionMetrics,
     buildGeoContext,
     buildHierarchyCaptureProfile,
+    buildHierarchyVisualRows,
     hierarchyCaptureWarnings,
     buildRrwebCaptureProfile,
     buildRrwebVisualRows,
