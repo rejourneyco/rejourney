@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as nativeArtifacts from '../services/nativeArtifactProcessing.js';
 import { __researchLakeTestInternals } from '../services/researchLake.js';
 import { unavailableSdkEventTimeline } from '../services/researchLakeSdkEvents.js';
 import {
@@ -1145,6 +1146,54 @@ describe('research lake anonymized payload shape', () => {
             'masking_text_inputs_secure_only_policy',
             'hierarchy_keyboard_or_system_nodes_present',
         ]);
+    });
+
+    it('preserves capture cadence and bidirectional coverage for unsorted duplicate timestamps', () => {
+        const build = __researchLakeTestInternals.buildHierarchyCaptureProfile;
+        const rows = Array.from({ length: 110 }, () => [
+            ...[2700, 100, 0, 1100, 100].map((elapsed_ms_bucket) => ({ source_kind: 'hierarchy', elapsed_ms_bucket })),
+            ...[4000, 1600, 0, 2600, 600].map((elapsed_ms_bucket) => ({ source_kind: 'screenshots', elapsed_ms_bucket })),
+        ]).flat();
+        const frames = [
+            ...rows,
+            { source_kind: 'hierarchy', elapsed_ms_bucket: null },
+            { source_kind: 'rrweb', elapsed_ms_bucket: 0 },
+        ] as Parameters<typeof build>[0];
+        const summarize = vi.spyOn(nativeArtifacts, 'summarizeNativeHierarchyAlignment');
+        try {
+            const profile = build(frames);
+            expect(summarize).toHaveBeenCalledWith(
+                expect.arrayContaining([2700, 100, 0, 1100]), expect.arrayContaining([4000, 1600, 0, 2600, 600]), 500,
+            );
+            expect(profile).toMatchObject({
+                observed_snapshot_count: 550,
+                screenshot_frame_count: 550,
+                observed_median_interval_ms: 1000,
+                nearest_screenshot_median_delta_ms: 100,
+                hierarchy_screenshot_alignment_ratio: 1,
+                screenshot_hierarchy_coverage_ratio: 0.8,
+                cadence_mode: 'per_visual_frame',
+            });
+            summarize.mockReturnValueOnce(undefined);
+            expect(build(frames)).toEqual(profile);
+
+            vi.stubEnv('RJ_NATIVE_HIERARCHY_ALIGNMENT', 'false');
+            expect(build(frames)).toEqual(profile);
+        } finally {
+            vi.unstubAllEnvs();
+            summarize.mockRestore();
+        }
+    });
+
+    it('retains a positive zero delta for coincident timestamps', () => {
+        const build = __researchLakeTestInternals.buildHierarchyCaptureProfile;
+        const frames = [
+            { source_kind: 'hierarchy', elapsed_ms_bucket: -0 },
+            { source_kind: 'screenshots', elapsed_ms_bucket: 0 },
+        ] as Parameters<typeof build>[0];
+        const profile = build(frames);
+        expect(Object.is(profile.nearest_screenshot_median_delta_ms, 0)).toBe(true);
+        expect(profile.observed_median_interval_ms).toBeNull();
     });
 
     it('summarizes rrweb replay quality for curated DOM training gates', () => {
