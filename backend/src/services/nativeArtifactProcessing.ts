@@ -108,6 +108,7 @@ type ReplayNativeBinding = {
     scoreMobileAttentionGrid?: (input: NativeAttentionGridInput) => Promise<NativeAttentionGridState>;
     extractScreenshotArchive(input: Buffer, maxOutputBytes: number): Promise<NativeScreenshotArchive>;
     selectBinaryScreenshotThumbnail?(input: Buffer, maxOutputBytes: number, sessionStartTime: number, targetTimestampMs?: number): Promise<Buffer | null>;
+    selectScreenshotThumbnail?(input: Buffer, maxOutputBytes: number, sessionStartTime: number, targetTimestampMs?: number): Promise<Buffer | null>;
     summarizeBinaryScreenshotArchive?: (input: Buffer, maxOutputBytes: number) => Promise<BinaryScreenshotSummary | null>;
     inspectIngestJsonArtifact?: (
         input: Buffer,
@@ -182,7 +183,7 @@ export function summarizeNativeBinaryScreenshotArchive(input: Buffer): Promise<B
     return loadBinding()?.summarizeBinaryScreenshotArchive?.(input, NATIVE_ARTIFACT_OUTPUT_LIMIT);
 }
 
-export function selectNativeBinaryScreenshotThumbnail(
+export function selectNativeScreenshotThumbnail(
     input: Buffer,
     sessionStartTime: number,
     targetTimestampMs?: number,
@@ -190,7 +191,9 @@ export function selectNativeBinaryScreenshotThumbnail(
     if (input.length < 1024 * 1024 || input[0] !== 0x1f || input[1] !== 0x8b
         || process.env.RJ_NATIVE_REPLAY_ARCHIVE === 'false' || !Number.isFinite(sessionStartTime)
         || (targetTimestampMs !== undefined && !Number.isFinite(targetTimestampMs))) return undefined;
-    return loadBinding()?.selectBinaryScreenshotThumbnail?.(
+    const binding = loadBinding();
+    const select = binding?.selectScreenshotThumbnail ?? binding?.selectBinaryScreenshotThumbnail;
+    return select?.(
         input,
         NATIVE_ARTIFACT_OUTPUT_LIMIT,
         sessionStartTime,

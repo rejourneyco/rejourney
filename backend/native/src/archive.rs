@@ -5,6 +5,8 @@ use flate2::{
 };
 use std::io::{self, BufRead, BufReader, Read, Write};
 
+mod tar_thumbnail;
+
 const MAX_JPEG_BYTES: usize = 10 * 1024 * 1024;
 const FRAME_HEADER_BYTES: usize = 12;
 const TAR_BLOCK_BYTES: usize = 512;
@@ -186,37 +188,84 @@ pub(super) fn summarize_binary(input: &[u8], limit: u32) -> Option<BinarySummary
     }
 }
 
-/// Keep only the selected JPEG while validating the entire gzip stream.
-/// The full parser handles legacy and partially valid archives.
+struct ThumbnailRank {
+    target: Option<f64>,
+    timestamp: f64,
+    distance: f64,
+}
+
+impl ThumbnailRank {
+    fn new(target: Option<f64>) -> Self {
+        Self {
+            target,
+            timestamp: f64::INFINITY,
+            distance: f64::INFINITY,
+        }
+    }
+
+    fn accept(&mut self, timestamp: f64) -> bool {
+        let distance = self
+            .target
+            .map_or(timestamp, |target| (timestamp - target).abs());
+        // The full parser orders frames chronologically and keeps the first exact tie.
+        if distance < self.distance || (distance == self.distance && timestamp < self.timestamp) {
+            self.timestamp = timestamp;
+            self.distance = distance;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn select_binary_frame(
+    reader: impl BufRead,
+    limit: u32,
+    session_start: f64,
+    target: Option<f64>,
+) -> Option<Vec<u8>> {
+    let mut jpeg = Vec::new();
+    let mut rank = ThumbnailRank::new(target);
+    scan_binary_frames(reader, limit, |reader, offset, magic, len| {
+        if rank.accept(session_start + offset) {
+            jpeg.resize(magic.len() + len, 0);
+            jpeg[..magic.len()].copy_from_slice(magic);
+            reader.read_exact(&mut jpeg[magic.len()..]).ok()
+        } else {
+            discard_jpeg_bytes(reader, len)
+        }
+    })?;
+    Some(jpeg)
+}
+
+/// Keep the selected JPEG while validating the entire gzip stream.
 pub(super) fn select_binary_thumbnail(
     input: &[u8],
     limit: u32,
     session_start: f64,
     target: Option<f64>,
 ) -> Option<Vec<u8>> {
-    let mut jpeg = Vec::new();
-    let mut best_timestamp = f64::INFINITY;
-    let mut best_distance = f64::INFINITY;
-    scan_binary_frames(
+    select_binary_frame(
         screenshot_reader(input, limit),
         limit,
-        |reader, offset, magic, len| {
-            let timestamp = session_start + offset;
-            let distance = target.map_or(timestamp, |target| (timestamp - target).abs());
-            // The full parser orders frames chronologically and keeps the first exact tie.
-            if distance < best_distance || (distance == best_distance && timestamp < best_timestamp)
-            {
-                best_timestamp = timestamp;
-                best_distance = distance;
-                jpeg.resize(magic.len() + len, 0);
-                jpeg[..magic.len()].copy_from_slice(magic);
-                reader.read_exact(&mut jpeg[magic.len()..]).ok()
-            } else {
-                discard_jpeg_bytes(reader, len)
-            }
-        },
-    )?;
-    Some(jpeg)
+        session_start,
+        target,
+    )
+}
+
+pub(super) fn select_screenshot_thumbnail(
+    input: &[u8],
+    limit: u32,
+    session_start: f64,
+    target: Option<f64>,
+) -> Option<Vec<u8>> {
+    let mut reader = screenshot_reader(input, limit);
+    let prefix = reader.fill_buf().ok()?;
+    if prefix.get(12..15) == Some(&[0xff, 0xd8, 0xff]) {
+        select_binary_frame(reader, limit, session_start, target)
+    } else {
+        tar_thumbnail::select(reader, limit, session_start, target)
+    }
 }
 
 fn binary_entries(bytes: &[u8]) -> io::Result<Vec<Entry>> {
