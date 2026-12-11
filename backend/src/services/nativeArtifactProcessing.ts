@@ -182,7 +182,7 @@ export function summarizeNativeBinaryScreenshotArchive(input: Buffer): Promise<B
 export async function decodeArtifactBytes(data: Buffer): Promise<Buffer> {
     if (data[0] !== 0x1f || data[1] !== 0x8b) return data;
     const reportedSize = data.length >= 18 ? data.readUInt32LE(data.length - 4) : 0;
-    if (Math.max(data.length, reportedSize) >= 32 * 1024 && process.env.RJ_NATIVE_REPLAY_JSON !== 'false') {
+    if (Math.max(data.length, reportedSize) >= 8 * 1024 && process.env.RJ_NATIVE_REPLAY_JSON !== 'false') {
         const native = loadBinding()?.inspectIngestJsonArtifact?.(data, NATIVE_ARTIFACT_OUTPUT_LIMIT, undefined);
         if (native) {
             try {
