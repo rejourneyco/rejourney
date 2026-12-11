@@ -1,13 +1,9 @@
-import { promisify } from 'node:util';
-import { gzip } from 'node:zlib';
 import {
     downloadRawFromS3ForArtifact,
     uploadToS3ForArtifact,
 } from '../db/s3.js';
 import { logger } from '../logger.js';
-import { decodeArtifactBytes } from './nativeArtifactProcessing.js';
-
-const gzipAsync = promisify(gzip);
+import { compressArtifactGzip, decodeArtifactBytes } from './nativeArtifactProcessing.js';
 
 export interface HierarchyArtifactNormalizationResult {
     repaired: boolean;
@@ -62,7 +58,7 @@ export async function normalizeHierarchyArtifactBuffer(
 
     return {
         repaired: true,
-        normalizedBuffer: await gzipAsync(buffer, { level: 9 }),
+        normalizedBuffer: await compressArtifactGzip(buffer),
         contentType: 'application/gzip',
         reason: 'recompressed_raw_json',
     };

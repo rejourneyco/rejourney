@@ -25,7 +25,7 @@
  */
 
 import { eq, and } from 'drizzle-orm';
-import { gzip, gunzip, gzipSync, gunzipSync } from 'node:zlib';
+import { gunzip, gzipSync, gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { db, recordingArtifacts, sessions } from '../db/client.js';
 import {
@@ -37,7 +37,7 @@ import {
 import { getRedis } from '../db/redis.js';
 import { acquireLock, type HeldLock } from './distributedLock.js';
 import { logger } from '../logger.js';
-import { extractNativeScreenshotArchive } from './nativeArtifactProcessing.js';
+import { compressArtifactGzip, extractNativeScreenshotArchive } from './nativeArtifactProcessing.js';
 
 // ============================================================================
 // Types
@@ -154,7 +154,6 @@ const JPEG_MAGIC = [0xFF, 0xD8, 0xFF];
 // Current screenshot uploads are limited to 25 MiB and contain compressed JPEGs.
 const SCREENSHOT_ARCHIVE_OUTPUT_LIMIT = 256 * 1024 * 1024;
 const gunzipAsync = promisify(gunzip);
-const gzipAsync = promisify(gzip);
 
 type TarFile = { name: string; data: Buffer };
 
@@ -438,7 +437,7 @@ export async function normalizeScreenshotArchiveClockFieldsInStorage(params: {
         frames = tarFrames(parseTarArchive(raw), sessionStartTime);
         normalized = {
             data: isGzipArchive(params.data) || params.s3Key.endsWith('.gz')
-                ? await gzipAsync(raw, { level: 9 })
+                ? await compressArtifactGzip(raw)
                 : raw,
             normalized: true,
             normalizedFrameNameCount,

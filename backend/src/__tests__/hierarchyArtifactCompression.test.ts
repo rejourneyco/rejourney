@@ -42,6 +42,16 @@ describe('hierarchyArtifactCompression', () => {
         expect(gunzipSync(result.normalizedBuffer).toString('utf8')).toBe(raw.toString('utf8'));
     });
 
+    it('preserves the raw bytes when repairing a large hierarchy with legacy string escapes', async () => {
+        const raw = Buffer.from(JSON.stringify({
+            root: { type: 'View', children: Array(256).fill({ type: 'Label', text: 'é\ud800' }) },
+        }));
+        const repaired = await normalizeHierarchyArtifactBuffer('hierarchy/large.json.gz', raw);
+
+        expect(repaired.reason).toBe('recompressed_raw_json');
+        expect(gunzipSync(repaired.normalizedBuffer)).toEqual(raw);
+    });
+
     it('keeps already-gzipped hierarchy payloads unchanged', async () => {
         const gzipped = gzipSync(Buffer.from('{"timestamp":2}', 'utf8'));
         const result = await normalizeHierarchyArtifactBuffer('tenant/team/project/sessions/id/hierarchy/124.json.gz', gzipped);
