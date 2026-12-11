@@ -19,11 +19,23 @@ enum Shape {
     SdkEvents,
     SdkEvent,
     SdkEventMetadata,
+    DomEnvelope,
+    DomEvents,
+    DomEvent,
+    DomEventData,
+    DomAdds,
+    DomAdd,
+    DomNodes,
+    DomNode,
+    DomAttributes,
+    ArrayLength,
 }
 
 enum Field {
     Raw,
     Project(Shape),
+    AttributePresence,
+    KeyOnly,
 }
 
 impl Shape {
@@ -101,6 +113,35 @@ impl Shape {
                 "gestureType" | "frustrationKind" | "timestamp" | "label" | "targetLabel"
                 | "target" | "x" | "y" | "touches" | "gameplayId",
             ) => Some(Field::Raw),
+            (Self::DomEnvelope, "events") => Some(Field::Project(Self::DomEvents)),
+            (Self::DomEnvelope, "page" | "viewport") => Some(Field::Raw),
+            (Self::DomEvent, "timestamp" | "type") => Some(Field::Raw),
+            (Self::DomEvent, "data") => Some(Field::Project(Self::DomEventData)),
+            (Self::DomEventData, "source" | "width" | "height") => Some(Field::Raw),
+            (Self::DomEventData | Self::DomAdd, "node") => Some(Field::Project(Self::DomNode)),
+            (Self::DomEventData, "adds") => Some(Field::Project(Self::DomAdds)),
+            (Self::DomEventData, "removes" | "texts" | "attributes") => {
+                Some(Field::Project(Self::ArrayLength))
+            }
+            // The export hashes the event-data keys, including fields it never reads.
+            (Self::DomEventData, _) => Some(Field::KeyOnly),
+            (Self::DomNode, "type" | "tagName") => Some(Field::Raw),
+            (Self::DomNode, "childNodes") => Some(Field::Project(Self::DomNodes)),
+            (Self::DomNode, "attributes") => Some(Field::Project(Self::DomAttributes)),
+            (Self::DomAttributes, "class") => Some(Field::Raw),
+            (
+                Self::DomAttributes,
+                "value" | "placeholder" | "src" | "srcset" | "poster" | "href" | "xlink:href"
+                | "data" | "rr_dataURL" | "alt" | "title" | "aria-label",
+            ) => Some(Field::AttributePresence),
+            (
+                Self::DomAttributes,
+                "data-rj-mask"
+                | "data-rejourney-mask"
+                | "data-private"
+                | "data-rj-mask-media"
+                | "data-rejourney-mask-media",
+            ) => Some(Field::KeyOnly),
             _ => None,
         }
     }
@@ -116,11 +157,13 @@ impl<'de> DeserializeSeed<'de> for Project<'_> {
 
     fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
         match self.shape {
-            Shape::Events | Shape::SdkEvents => de.deserialize_seq(self),
-            Shape::Envelope | Shape::Event | Shape::SdkEnvelope | Shape::SdkEvent => {
-                de.deserialize_map(self)
-            }
-            Shape::EventData | Shape::SdkEventMetadata => de.deserialize_option(self),
+            Shape::Events | Shape::SdkEvents | Shape::DomEvents => de.deserialize_seq(self),
+            Shape::Envelope
+            | Shape::Event
+            | Shape::SdkEnvelope
+            | Shape::SdkEvent
+            | Shape::DomEnvelope => de.deserialize_map(self),
+            _ => de.deserialize_option(self),
         }
     }
 }
@@ -138,7 +181,10 @@ impl<'de> Visitor<'de> for Project<'_> {
     }
 
     fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
-        de.deserialize_map(self)
+        match self.shape {
+            Shape::DomAdds | Shape::DomNodes | Shape::ArrayLength => de.deserialize_seq(self),
+            _ => de.deserialize_map(self),
+        }
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
@@ -153,12 +199,32 @@ impl<'de> Visitor<'de> for Project<'_> {
                 self.output.push(',');
             }
             first = false;
-            // Only literal keys listed in Shape::field reach the output.
-            self.output.push('"');
-            self.output.push_str(&key);
-            self.output.push_str("\":");
+            if matches!(field, Field::KeyOnly) {
+                let encoded = serde_json::to_string(&key).map_err(serde::de::Error::custom)?;
+                self.output.push_str(&encoded);
+                self.output.push(':');
+            } else {
+                self.output.push('"');
+                self.output.push_str(&key);
+                self.output.push_str("\":");
+            }
             match field {
                 Field::Raw => self.output.push_str(map.next_value::<&RawValue>()?.get()),
+                Field::KeyOnly => {
+                    map.next_value::<IgnoredAny>()?;
+                    self.output.push_str("null");
+                }
+                Field::AttributePresence => {
+                    let value = map.next_value::<&RawValue>()?.get();
+                    // Only nonempty strings and the exact mask marker affect these flags.
+                    // An escaped three-character mask can occupy up to twenty bytes.
+                    let projected = match value.as_bytes().first() {
+                        Some(b'"') if value.len() > 20 => "\"x\"",
+                        Some(b'"') => value,
+                        _ => "null",
+                    };
+                    self.output.push_str(projected);
+                }
                 Field::Project(shape) => map.next_value_seed(Project {
                     shape,
                     output: self.output,
@@ -172,10 +238,22 @@ impl<'de> Visitor<'de> for Project<'_> {
     fn visit_seq<S: SeqAccess<'de>>(self, mut events: S) -> Result<(), S::Error> {
         self.output.push('[');
         let array_start = self.output.len();
-        let event_shape = if matches!(self.shape, Shape::SdkEvents) {
-            Shape::SdkEvent
-        } else {
-            Shape::Event
+        let element_shape = match self.shape {
+            Shape::SdkEvents => Shape::SdkEvent,
+            Shape::DomEvents => Shape::DomEvent,
+            Shape::DomAdds => Shape::DomAdd,
+            Shape::DomNodes => Shape::DomNode,
+            Shape::ArrayLength => {
+                while events.next_element::<IgnoredAny>()?.is_some() {
+                    if self.output.len() != array_start {
+                        self.output.push(',');
+                    }
+                    self.output.push_str("null");
+                }
+                self.output.push(']');
+                return Ok(());
+            }
+            _ => Shape::Event,
         };
         loop {
             let previous_len = self.output.len();
@@ -183,7 +261,7 @@ impl<'de> Visitor<'de> for Project<'_> {
                 self.output.push(',');
             }
             let event = Project {
-                shape: event_shape,
+                shape: element_shape,
                 output: self.output,
             };
             if events.next_element_seed(event)?.is_none() {
@@ -202,6 +280,10 @@ pub fn project_web_attention(input: &[u8]) -> Option<String> {
 
 pub fn project_sdk_events(input: &[u8]) -> Option<String> {
     project(input, Shape::SdkEnvelope, Shape::SdkEvents)
+}
+
+pub fn project_research_dom(input: &[u8]) -> Option<String> {
+    project(input, Shape::DomEnvelope, Shape::DomEvents)
 }
 
 fn project(input: &[u8], envelope: Shape, events: Shape) -> Option<String> {
@@ -224,7 +306,30 @@ fn project(input: &[u8], envelope: Shape, events: Shape) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{project_sdk_events, project_web_attention as project};
+    use super::{project_research_dom, project_sdk_events, project_web_attention as project};
+
+    #[test]
+    fn preserves_dom_paths_and_mask_comparisons_while_discarding_unused_values() {
+        let raw = br#"{"events":[null,{"type":"3","timestamp":5,"data":{"source":"0",
+            "adds":[null,{"node":{"type":2,"tagName":"img","attributes":{
+                "src":"\u002a\u002a\u002a","alt":"something much longer than the mask marker",
+                "title":123,"data-private":false,"style":"omit style"},"childNodes":[null,
+                {"type":3,"textContent":"omit text"}]}}],
+            "attributes":[{"key":"omit value"}],"changed\u0022key":true,"texts":null}}]}"#;
+        let projected = project_research_dom(raw).unwrap();
+        let actual: serde_json::Value = serde_json::from_str(&projected).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!({"events":[null,{"type":"3","timestamp":5,"data":{
+            "source":"0","adds":[null,{"node":{"type":2,"tagName":"img","attributes":{
+                "src":"***","alt":"x","title":null,"data-private":null},"childNodes":[null,{"type":3}]}}],
+            "attributes":[null],"changed\"key":null,"texts":null}}]})
+        );
+        assert_eq!(
+            project_research_dom(br#"[{"data":{"adds":"legacy"}}]"#),
+            None
+        );
+    }
 
     #[test]
     fn keeps_sdk_metadata_aliases_and_drops_unused_event_details() {
