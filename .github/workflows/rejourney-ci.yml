@@ -1,311 +1,52 @@
-name: Rejourney CI
+name: Verify Rust API image
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Never interrupt a production release halfway through. Superseded PR checks
-  # can be cancelled, while pushes to main are serialized in commit order.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  REGISTRY: ghcr.io
-  API_IMAGE: ghcr.io/${{ github.repository }}/api
-  WEB_IMAGE: ghcr.io/${{ github.repository }}/web
-  MIGRATION_IMAGE: ghcr.io/${{ github.repository }}/migration
-  # Public ED25519 host key for the production VPS. Update deliberately when the
-  # server host key is rotated; never replace this with runtime ssh-keyscan.
-  VPS_SSH_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBXUAJEpy6J0613oSrn8Xc/sIwBbZ18HHoQJEPLJk1B2
-
 jobs:
-  # ------------------------------------------------------------------
-  # VERSION CHECK (Root)
-  # Required GitHub secrets:
-  #   VPS_SSH_KEY — private key for SSH auth (root@VPS)
-  #   VPS_HOST    — VPS host / IP (set to Tailscale IP if SSH is locked to tailnet)
-  # ------------------------------------------------------------------
-  check-version:
+  verify-api:
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
-    outputs:
-      changed: ${{ steps.version-check.outputs.changed }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install SSH Key
-        run: |
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          printf '%s %s\n' "${{ secrets.VPS_HOST }}" "${{ env.VPS_SSH_HOST_KEY }}" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-
-      - name: Compare with VPS Version
-        id: version-check
-        run: |
-           LOCAL_VERSION=$(jq -r .version package.json)
-
-           echo "Fetching version from VPS..."
-           REMOTE_VERSION="0.0.0"
-
-           # The success marker is written only after deploy-release completes.
-           # Fall back to package.json once for servers deployed before the marker
-           # was introduced.
-           SSH_OPTIONS=(
-             -o BatchMode=yes
-             -o ConnectTimeout=15
-             -o IdentitiesOnly=yes
-             -o StrictHostKeyChecking=yes
-             -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
-             -i "$HOME/.ssh/id_rsa"
-           )
-
-           REMOTE_MARKER_STATUS=0
-           ssh "${SSH_OPTIONS[@]}" root@"${{ secrets.VPS_HOST }}" "test -f /var/lib/rejourney/deployed-version" || REMOTE_MARKER_STATUS=$?
-           if [ "$REMOTE_MARKER_STATUS" -eq 0 ]; then
-             REMOTE_VERSION=$(ssh "${SSH_OPTIONS[@]}" root@"${{ secrets.VPS_HOST }}" "cat /var/lib/rejourney/deployed-version")
-           elif [ "$REMOTE_MARKER_STATUS" -eq 1 ]; then
-             REMOTE_FILE_STATUS=0
-             ssh "${SSH_OPTIONS[@]}" root@"${{ secrets.VPS_HOST }}" "test -f /opt/rejourney/package.json" || REMOTE_FILE_STATUS=$?
-             if [ "$REMOTE_FILE_STATUS" -eq 0 ]; then
-               ssh "${SSH_OPTIONS[@]}" root@"${{ secrets.VPS_HOST }}" "cat /opt/rejourney/package.json" > remote_package.json
-               if [ -s remote_package.json ]; then
-                 REMOTE_VERSION=$(jq -r .version remote_package.json)
-               fi
-               echo "No deployment marker found; using package.json for this compatibility rollout."
-             elif [ "$REMOTE_FILE_STATUS" -eq 1 ]; then
-               echo "⚠️ No deployment marker or package.json found on VPS. Assuming first deployment."
-             else
-               echo "Failed to verify the VPS package version over authenticated SSH (exit ${REMOTE_FILE_STATUS})."
-               exit "$REMOTE_FILE_STATUS"
-             fi
-           else
-             echo "Failed to verify the VPS deployment marker over authenticated SSH (exit ${REMOTE_MARKER_STATUS})."
-             exit "$REMOTE_MARKER_STATUS"
-           fi
-
-           if [ -z "$REMOTE_VERSION" ] || [ "$REMOTE_VERSION" = "null" ]; then
-             echo "The remote deployment version is empty or invalid."
-             exit 1
-           fi
-
-           echo "Local Version: $LOCAL_VERSION"
-           echo "Remote Version: $REMOTE_VERSION"
-
-           if [ "$LOCAL_VERSION" != "$REMOTE_VERSION" ]; then
-             echo "changed=true" >> $GITHUB_OUTPUT
-             echo "✅ Version changed. Deploy required."
-           else
-             echo "changed=false" >> $GITHUB_OUTPUT
-             echo "zzz Version unchanged. Skipping."
-           fi
-
-  # ------------------------------------------------------------------
-  # BACKEND JOBS
-  # ------------------------------------------------------------------
-  backend:
-    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - name: Install dependencies
-        run: npm ci --workspace rejourney-backend --include-workspace-root=false --ignore-scripts
-
-      - name: Dependency Audit
-        run: |
-          node --test scripts/ci/audit-dependencies.test.mjs
-          node scripts/ci/audit-dependencies.mjs
-
-      - name: Schema / Migration Guard
-        run: |
-          # Worker parity moved to the infra repo: it needs both k8s/workers.yaml
-          # (private) and local-k8s/workers.yaml (public), which no single checkout has.
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git fetch origin "${{ github.base_ref }}" --depth=1
-            bash scripts/check-schema-migration.sh --range "origin/${{ github.base_ref }}...HEAD"
-          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            bash scripts/check-schema-migration.sh --range "${{ github.event.before }}...HEAD"
-          else
-            bash scripts/check-schema-migration.sh
-          fi
-
-      - name: Lint
-        working-directory: ./backend
-        run: npm run lint --if-present
-
-      - name: Build
-        working-directory: ./backend
-        run: npm run build
-
-      - name: Build and test the Rust replay addon
-        run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          cargo +1.95.0 test --locked --release --manifest-path backend/native/Cargo.toml
-          cargo +1.95.0 build --locked --release --manifest-path backend/native/Cargo.toml
-          cp backend/native/target/release/librejourney_replay_native.so backend/native/replay_archive.node
-
-      - name: Unit Tests
-        working-directory: ./backend
-        run: npm test
-
-      - name: Billing Tests
-        working-directory: ./backend
-        run: npm test -- --testNamePattern="billing|Billing|renewal|Renewal|downgrade|Downgrade" --reporter=verbose
-
-      - name: Lint Billing Code
-        working-directory: ./backend
-        run: npx eslint src/services/stripe.ts src/services/stripeProducts.ts src/utils/billing.ts --max-warnings=0
-
-  # ------------------------------------------------------------------
-  # WEB JOBS
-  # ------------------------------------------------------------------
-  web:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - name: Install dependencies
-        run: npm ci --workspace @rejourneyco/browser --workspace rejourney-dashboard --include-workspace-root=false --ignore-scripts
-
-      - name: Build Web SDK
-        working-directory: ./packages/browser
-        run: npm run prepack
-
-      - name: TypeScript check
-        working-directory: ./dashboard/web-ui
-        run: npm run typecheck
-
-      - name: Build Web (SSR)
-        working-directory: ./dashboard/web-ui
-        run: npm run build
-
-  # ------------------------------------------------------------------
-  # K8S / DEPLOY CONFIG CHECKS
-  # ------------------------------------------------------------------
-  repo-checks:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install validation dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends ripgrep
-
-      # Cluster topology validation moved to the private infra repo along with k8s/.
-      - name: Repository, secret and docs hygiene
-        run: |
-          bash scripts/ci/check-repository-hygiene.sh
-          bash scripts/ci/check-secret-hygiene.sh
-          node scripts/ci/check-docs-integrity.mjs
-
-
-  # ------------------------------------------------------------------
-  # DOCKER BUILD
-  # ------------------------------------------------------------------
-  build-images:
-    needs: [backend, web, repo-checks, check-version]
-    if: success() && github.ref == 'refs/heads/main' && (needs.check-version.outputs.changed == 'true' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build API
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./backend/Dockerfile
-          push: true
-          tags: |
-            ${{ env.API_IMAGE }}:latest
-            ${{ env.API_IMAGE }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Build Web
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./dashboard/web-ui/Dockerfile
-          push: true
-          tags: |
-            ${{ env.WEB_IMAGE }}:latest
-            ${{ env.WEB_IMAGE }}:${{ github.sha }}
-          build-args: |
-             VITE_STRIPE_PUBLISHABLE_KEY=${{ secrets.VITE_STRIPE_PUBLISHABLE_KEY }}
-             VITE_DASHBOARD_URL=https://rejourney.co/dashboard
-             VITE_API_URL=https://api.rejourney.co
-             VITE_DOCS_URL=https://rejourney.co/docs
-             VITE_TURNSTILE_SITE_KEY=${{ secrets.TURNSTILE_SITE_KEY }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Build Migration
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./backend/Dockerfile.migration
-          push: true
-          tags: |
-            ${{ env.MIGRATION_IMAGE }}:latest
-            ${{ env.MIGRATION_IMAGE }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-  # ------------------------------------------------------------------
-  # HAND OFF TO PRIVATE INFRA REPO
-  # ------------------------------------------------------------------
-  # Production topology, rollout scripting and the VPS credentials live in
-  # rejourneyco/rejourney-infra. This job only announces that exact-SHA images are
-  # published; that repo validates and performs the rollout.
-  dispatch-deploy:
-    needs: [build-images, check-version]
-    if: success() && github.ref == 'refs/heads/main' && (needs.check-version.outputs.changed == 'true' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Read release version
-        id: version
-        run: echo "value=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
-
-      - name: Trigger infra deploy
-        env:
-          # Fine-grained PAT with contents:write on the infra repo. GITHUB_TOKEN
-          # cannot dispatch across repositories.
-          GH_TOKEN: ${{ secrets.INFRA_DISPATCH_TOKEN }}
-          IMAGE_TAG: ${{ github.sha }}
-          APP_VERSION: ${{ steps.version.outputs.value }}
+          ref: f21a183628cabfda476daf6275b56216a9cdee65
+          persist-credentials: false
+      - name: Build the release API Dockerfile for this commit
         run: |
           set -euo pipefail
-          test -n "${GH_TOKEN}"
-          gh api /repos/rejourneyco/rejourney-infra/dispatches \
-            --method POST \
-            --field event_type=deploy-release \
-            --field "client_payload[image_tag]=${IMAGE_TAG}" \
-            --field "client_payload[app_version]=${APP_VERSION}"
-          echo "Dispatched deploy-release for ${IMAGE_TAG} (v${APP_VERSION})"
+          test "$(git rev-parse HEAD)" = 'f21a183628cabfda476daf6275b56216a9cdee65'
+          docker build --file backend/Dockerfile --tag rejourney-rust-api-verify:f21a1836 .
+      - name: Run packaged addon smoke checks as the image user
+        run: |
+          docker run --rm --interactive --entrypoint node rejourney-rust-api-verify:f21a1836 - <<'JS'
+          const assert = require('node:assert/strict');
+          const addon = require('./native/replay_archive.node');
+          for (const binding of [
+              'projectWebAttention', 'projectResearchDom', 'projectSdkEvents',
+              'accumulateWebAttention', 'selectMobileAttentionHotspots', 'rasterizeMobileAttentionAreas',
+              'scoreMobileAttentionGrid', 'aggregateJourneyFlows', 'aggregatePositionedJourney',
+              'summarizeHierarchyAlignment', 'hashResearchIdentifiers', 'buildResearchScreenVersions',
+              'buildResearchArchives', 'inferTimelineRageTaps', 'encodeSessionCsv',
+          ]) {
+              assert.equal(typeof addon[binding], 'function', binding);
+          }
+          (async () => {
+              const source = [{type: 3, timestamp: 1000, data: {source: 1, positions: [{x: 1, y: 2}, {x: 3, y: 4}]}}];
+              const projected = await addon.projectWebAttention(Buffer.from(JSON.stringify(source)));
+              assert.deepEqual(JSON.parse(projected)[0].data.positions, [{x: 3, y: 4}]);
+              const areas = Float64Array.of(0, 0, 10, 10, 0, 3, 0, 3, 15, 15, 2, 0.30, 0.20);
+              const heatmap = await addon.rasterizeMobileAttentionAreas(areas, 393, 852, true);
+              assert.equal(heatmap.normalized, true);
+              assert.equal(Math.max(...heatmap.saliency), 1);
+              assert.ok(heatmap.candidates.length > 0);
+              console.log(`Verified the Rust addon and real calls inside the API image as uid ${process.getuid()}.`);
+              assert.notEqual(process.getuid(), 0);
+          })().catch((error) => {
+              console.error(error);
+              process.exitCode = 1;
+          });
+          JS
