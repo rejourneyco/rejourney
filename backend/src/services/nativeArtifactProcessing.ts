@@ -88,7 +88,19 @@ type NativeAttentionGridInput = {
     useSeparableTouchScores: boolean;
 };
 
+export type HierarchyTiming = {
+    medianIntervalMs?: number;
+    nearestScreenshotMedianDeltaMs?: number;
+    alignedSnapshots: number;
+    coveredScreenshots: number;
+};
+
 type ReplayNativeBinding = {
+    summarizeHierarchyAlignment?: (
+        hierarchy: Float64Array,
+        screenshots: Float64Array,
+        toleranceMs: number,
+    ) => HierarchyTiming | null;
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
     summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
@@ -204,6 +216,22 @@ export function computeNativeMobileAttentionTouchScores(
     radius: number,
 ): Promise<Float64Array> | undefined {
     return loadBinding()?.computeMobileAttentionTouchScores?.(tiles, touches, width, height, radius);
+}
+
+export function summarizeNativeHierarchyAlignment(
+    hierarchy: number[],
+    screenshots: number[],
+    toleranceMs: number,
+): HierarchyTiming | undefined {
+    const count = hierarchy.length + screenshots.length;
+    if (count < 512 || count > 65_536 || process.env.RJ_NATIVE_HIERARCHY_ALIGNMENT === 'false') return;
+    const summarize = loadBinding()?.summarizeHierarchyAlignment;
+    if (!summarize) return;
+    try {
+        return summarize(Float64Array.from(hierarchy), Float64Array.from(screenshots), toleranceMs) ?? undefined;
+    } catch {
+        return undefined;
+    }
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
