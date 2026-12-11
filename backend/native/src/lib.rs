@@ -7,6 +7,7 @@ mod hierarchy_summary;
 mod network_rollup;
 mod research_archive;
 mod research_jpeg;
+mod web_attention;
 
 pub use attention::compute_mobile_attention_touch_scores;
 
@@ -15,6 +16,26 @@ use napi::{
     bindgen_prelude::{AsyncTask, Buffer},
 };
 use napi_derive::napi;
+
+pub struct ProjectWebAttention(Buffer);
+
+impl Task for ProjectWebAttention {
+    type Output = Option<String>;
+    type JsValue = Option<String>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        Ok(web_attention::project(&self.0))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi]
+pub fn project_web_attention(input: Buffer) -> AsyncTask<ProjectWebAttention> {
+    AsyncTask::new(ProjectWebAttention(input))
+}
 
 #[napi(object)]
 pub struct ArchiveEntry {

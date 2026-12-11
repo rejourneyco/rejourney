@@ -44,7 +44,7 @@ import {
 import {
     buildWebAttentionHeatmap,
     dimensionsFromRrwebEnvelope,
-    extractRrwebEventsFromArtifact,
+    extractRrwebAttentionEvents,
     type WebAttentionHeatmapDimensions,
     type WebAttentionTouchPrior,
 } from '../utils/webAttentionHeatmap.js';
@@ -1808,7 +1808,7 @@ async function loadWebAttentionHeatmap(projectId: string, screenName: string, ti
                 try {
                     const data = await downloadFromS3ForArtifact(projectId, artifact.s3ObjectKey, artifact.endpointId);
                     if (!data) continue;
-                    const extracted = await extractRrwebEventsFromArtifact(data, artifact.s3ObjectKey);
+                    const extracted = await extractRrwebAttentionEvents(data);
                     events.push(...extracted.events);
                     const rrwebDimensions = dimensionsFromRrwebEnvelope(extracted.page, extracted.viewport);
                     dimensions = {

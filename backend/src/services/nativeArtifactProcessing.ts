@@ -63,6 +63,7 @@ type NativeNetworkRollup = {
 };
 
 type ReplayNativeBinding = {
+    projectWebAttention?: (input: Buffer) => Promise<string | null>;
     summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
     decodeResearchJpegFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer | null>;
     sampleResearchFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer>;
@@ -128,6 +129,16 @@ export function summarizeNativeNetworkArtifact(input: Buffer): Promise<NativeNet
 
 const gunzipAsync = promisify(gunzip);
 const NATIVE_ARTIFACT_OUTPUT_LIMIT = 256 * 1024 * 1024;
+
+export function projectNativeWebAttention(input: Buffer): Promise<string | null> | undefined {
+    if (input.length < 128 * 1024 || input.length > NATIVE_ARTIFACT_OUTPUT_LIMIT
+        || process.env.RJ_NATIVE_WEB_ATTENTION_PROJECTION === 'false') return undefined;
+    // The browser SDK writes compact JSON. Skip batches that lack DOM data.
+    if (!input.includes('"childNodes":[{') && !input.includes('"adds":[{')
+        && !input.includes('"texts":[{') && !input.includes('"attributes":[{')
+        && !input.includes('"removes":[{')) return undefined;
+    return loadBinding()?.projectWebAttention?.(input);
+}
 
 export function summarizeNativeBinaryScreenshotArchive(input: Buffer): Promise<BinaryScreenshotSummary | null> | undefined {
     if (process.env.RJ_NATIVE_REPLAY_ARCHIVE === 'false') return undefined;
