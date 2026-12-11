@@ -4,6 +4,8 @@ import {
     compressNativeResearchGzip,
     decodeNativeResearchJpegFeatureGrid,
     hashNativeResearchIdentifiers,
+    summarizeNativeHierarchyAlignment,
+    type HierarchyTiming,
     RESEARCH_IDENTIFIER_BATCH_LIMIT,
     sampleNativeResearchFeatureGrid,
     type ResearchArchiveInput,
@@ -2984,51 +2986,58 @@ function gridShapeCounts(frames: ResearchUiFrameRow[]): Record<string, number> {
     return counts;
 }
 
-function medianNumber(values: number[]): number | null {
-    if (values.length === 0) return null;
-    const sorted = [...values].sort((a, b) => a - b);
-    const middle = Math.floor(sorted.length / 2);
-    if (sorted.length % 2 === 1) return sorted[middle];
-    return Math.round((sorted[middle - 1] + sorted[middle]) / 2);
+function medianTiming(values: number[]): number | undefined {
+    if (values.length === 0) return;
+    values.sort((a, b) => a - b);
+    const middle = Math.floor(values.length / 2);
+    return values.length % 2 === 1
+        ? values[middle]
+        : Math.round((values[middle - 1] + values[middle]) / 2);
 }
 
-function elapsedBucketsForKind(frames: ResearchUiFrameRow[], sourceKind: ResearchUiFrameRow['source_kind']): number[] {
-    return frames
-        .filter((frame) => frame.source_kind === sourceKind)
-        .map((frame) => numberValue(frame.elapsed_ms_bucket))
-        .filter((value): value is number => value !== null)
-        .sort((a, b) => a - b);
-}
-
-function medianIntervalMs(elapsedMs: number[]): number | null {
-    if (elapsedMs.length < 2) return null;
-    const deltas: number[] = [];
-    for (let index = 1; index < elapsedMs.length; index++) {
-        const delta = elapsedMs[index] - elapsedMs[index - 1];
-        if (delta > 0) deltas.push(delta);
+// With both arrays sorted, only the timestamps on either side can be closest.
+function countNearbyTimes(source: number[], target: number[], toleranceMs: number, deltas?: number[]): number {
+    if (target.length === 0) return 0;
+    let count = 0;
+    let next = 0;
+    for (const time of source) {
+        while (next < target.length && target[next] <= time) next++;
+        const earlier = next > 0 ? time - target[next - 1] : Infinity;
+        const later = next < target.length ? target[next] - time : Infinity;
+        const delta = Math.abs(Math.min(earlier, later));
+        if (delta <= toleranceMs) count++;
+        if (deltas && Number.isFinite(delta)) deltas.push(delta);
     }
-    return medianNumber(deltas);
+    return count;
 }
 
-function medianNearestDeltaMs(sourceElapsedMs: number[], targetElapsedMs: number[]): number | null {
-    if (sourceElapsedMs.length === 0 || targetElapsedMs.length === 0) return null;
-    const deltas = sourceElapsedMs.map((source) => (
-        targetElapsedMs.reduce((best, target) => Math.min(best, Math.abs(source - target)), Number.POSITIVE_INFINITY)
-    ));
-    return medianNumber(deltas.filter((value) => Number.isFinite(value)));
-}
+function summarizeHierarchyAlignment(hierarchy: number[], screenshots: number[]): HierarchyTiming {
+    hierarchy.sort((a, b) => a - b);
+    screenshots.sort((a, b) => a - b);
+    const intervals: number[] = [];
+    for (let index = 1; index < hierarchy.length; index++) {
+        const delta = hierarchy[index] - hierarchy[index - 1];
+        if (delta > 0) intervals.push(delta);
+    }
 
-function nearTargetRatio(sourceElapsedMs: number[], targetElapsedMs: number[], toleranceMs: number): number | null {
-    if (sourceElapsedMs.length === 0 || targetElapsedMs.length === 0) return null;
-    const nearCount = sourceElapsedMs.filter((source) => (
-        targetElapsedMs.some((target) => Math.abs(source - target) <= toleranceMs)
-    )).length;
-    return Math.round((nearCount / sourceElapsedMs.length) * 100) / 100;
+    const deltas: number[] = [];
+    return {
+        medianIntervalMs: medianTiming(intervals),
+        alignedSnapshots: countNearbyTimes(hierarchy, screenshots, HIERARCHY_ALIGNMENT_TOLERANCE_MS, deltas),
+        coveredScreenshots: countNearbyTimes(screenshots, hierarchy, HIERARCHY_ALIGNMENT_TOLERANCE_MS),
+        nearestScreenshotMedianDeltaMs: medianTiming(deltas),
+    };
 }
 
 function buildHierarchyCaptureProfile(frames: ResearchUiFrameRow[]): Record<string, unknown> {
-    const hierarchyElapsedMs = elapsedBucketsForKind(frames, 'hierarchy');
-    const screenshotElapsedMs = elapsedBucketsForKind(frames, 'screenshots');
+    const hierarchyElapsedMs: number[] = [];
+    const screenshotElapsedMs: number[] = [];
+    for (const frame of frames) {
+        if (frame.source_kind !== 'hierarchy' && frame.source_kind !== 'screenshots') continue;
+        const elapsed = numberValue(frame.elapsed_ms_bucket);
+        if (elapsed === null) continue;
+        (frame.source_kind === 'hierarchy' ? hierarchyElapsedMs : screenshotElapsedMs).push(elapsed);
+    }
     const observedSnapshotCount = hierarchyElapsedMs.length;
     if (observedSnapshotCount === 0) {
         return {
@@ -3047,19 +3056,18 @@ function buildHierarchyCaptureProfile(frames: ResearchUiFrameRow[]): Record<stri
         };
     }
 
-    const observedMedianIntervalMs = medianIntervalMs(hierarchyElapsedMs);
-    const nearestScreenshotMedianDeltaMs = medianNearestDeltaMs(hierarchyElapsedMs, screenshotElapsedMs);
-    const hierarchyScreenshotAlignmentRatio = nearTargetRatio(
-        hierarchyElapsedMs,
-        screenshotElapsedMs,
-        HIERARCHY_ALIGNMENT_TOLERANCE_MS,
-    );
-    const screenshotHierarchyCoverageRatio = nearTargetRatio(
-        screenshotElapsedMs,
-        hierarchyElapsedMs,
-        HIERARCHY_ALIGNMENT_TOLERANCE_MS,
-    );
+    const timing = summarizeNativeHierarchyAlignment(
+        hierarchyElapsedMs, screenshotElapsedMs, HIERARCHY_ALIGNMENT_TOLERANCE_MS,
+    ) ?? summarizeHierarchyAlignment(hierarchyElapsedMs, screenshotElapsedMs);
+    const observedMedianIntervalMs = timing.medianIntervalMs ?? null;
+    const nearestScreenshotMedianDeltaMs = timing.nearestScreenshotMedianDeltaMs ?? null;
     const screenshotFrameCount = screenshotElapsedMs.length;
+    const hierarchyScreenshotAlignmentRatio = screenshotFrameCount > 0
+        ? Math.round((timing.alignedSnapshots / observedSnapshotCount) * 100) / 100
+        : null;
+    const screenshotHierarchyCoverageRatio = screenshotFrameCount > 0
+        ? Math.round((timing.coveredScreenshots / screenshotFrameCount) * 100) / 100
+        : null;
     const hierarchyToScreenshotRatio = screenshotFrameCount > 0
         ? Math.round((observedSnapshotCount / screenshotFrameCount) * 100) / 100
         : null;

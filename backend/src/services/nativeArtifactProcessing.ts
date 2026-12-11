@@ -113,7 +113,19 @@ export type NativeJourneyStats = {
     sampleSessionRows: number[];
 };
 
+export type HierarchyTiming = {
+    medianIntervalMs?: number;
+    nearestScreenshotMedianDeltaMs?: number;
+    alignedSnapshots: number;
+    coveredScreenshots: number;
+};
+
 type ReplayNativeBinding = {
+    summarizeHierarchyAlignment?: (
+        hierarchy: Float64Array,
+        screenshots: Float64Array,
+        toleranceMs: number,
+    ) => HierarchyTiming | null;
     aggregatePositionedJourney?: (
         paths: Uint8Array,
         metrics: Float64Array,
@@ -364,6 +376,22 @@ export function getNativeTimelineRageTapInference(): ReplayNativeBinding['inferT
 export function getNativePositionedJourneyAggregation(): ReplayNativeBinding['aggregatePositionedJourney'] {
     if (process.env.RJ_NATIVE_POSITIONED_JOURNEY === 'false') return undefined;
     return loadBinding()?.aggregatePositionedJourney;
+}
+
+export function summarizeNativeHierarchyAlignment(
+    hierarchy: number[],
+    screenshots: number[],
+    toleranceMs: number,
+): HierarchyTiming | undefined {
+    const count = hierarchy.length + screenshots.length;
+    if (count < 512 || count > 65_536 || process.env.RJ_NATIVE_HIERARCHY_ALIGNMENT === 'false') return;
+    const summarize = loadBinding()?.summarizeHierarchyAlignment;
+    if (!summarize) return;
+    try {
+        return summarize(Float64Array.from(hierarchy), Float64Array.from(screenshots), toleranceMs) ?? undefined;
+    } catch {
+        return undefined;
+    }
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
