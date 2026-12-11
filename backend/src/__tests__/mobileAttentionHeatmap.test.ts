@@ -74,6 +74,7 @@ describe('mobileAttentionHeatmap', () => {
             ],
             screenshotTimestamps: Array.from({ length: 16 }, (_, index) => time + index * 400),
         }];
+        const rasterize = nativeArtifacts.rasterizeNativeMobileAttentionAreas;
         const raster = vi.spyOn(nativeArtifacts, 'rasterizeNativeMobileAttentionAreas');
         vi.useFakeTimers({ toFake: ['Date'] });
         try {
@@ -86,8 +87,11 @@ describe('mobileAttentionHeatmap', () => {
             expect(await buildMobileAttentionHeatmap(inputs, {}, null, 'Home')).toEqual(reference);
             expect(raster).toHaveBeenCalled();
             for (const call of raster.mock.results) {
-                if (call.value) expect(await call.value).toBeDefined();
+                if (call.value) expect((await call.value)?.normalized).toBe(true);
             }
+
+            raster.mockImplementationOnce((areas, width, height) => rasterize(areas, width, height, false));
+            expect(await buildMobileAttentionHeatmap(inputs, {}, null, 'Home')).toEqual(reference);
 
             raster.mockRejectedValueOnce(new Error('Rust raster unavailable'));
             expect(await buildMobileAttentionHeatmap(inputs, {}, null, 'Home')).toEqual(reference);
