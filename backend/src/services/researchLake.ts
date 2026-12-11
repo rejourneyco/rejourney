@@ -4,6 +4,7 @@ import {
     compressNativeResearchGzip,
     decodeNativeResearchJpegFeatureGrid,
     hashNativeResearchIdentifiers,
+    RESEARCH_IDENTIFIER_BATCH_LIMIT,
     sampleNativeResearchFeatureGrid,
     type ResearchArchiveInput,
     type ResearchZipEntry,
@@ -2213,6 +2214,7 @@ function collectRrwebSkeleton(
         path: string;
         depth: number;
         output: ResearchUiElementRow[];
+        elementIdentifiers: string[];
     },
 ): { nodeCount: number; interactiveCount: number } {
     const children = childNodes(node);
@@ -2220,14 +2222,16 @@ function collectRrwebSkeleton(
     const role = roleForNode(node);
     if (kind !== 'text') {
         const flags = attributeFlags(node);
+        const tag = safeTagName(node.tagName);
+        params.elementIdentifiers.push(`${params.frameKey}:dom:${params.path}:${tag}:${role}`);
         params.output.push({
-            element_key: hmac(`${params.frameKey}:dom:${params.path}:${safeTagName(node.tagName)}:${role}`, 20),
+            element_key: '',
             frame_key: params.frameKey,
             screen_key: params.screenKey,
             role,
             source_kind: 'rrweb',
             visual_modality: 'dom_event_stream',
-            tag_class: safeTagName(node.tagName),
+            tag_class: tag,
             depth_bucket: bucketNumber(params.depth, 2, 0, 40),
             child_count_bucket: bucketNumber(children.length, 2, 0, 200),
             ...flags,
@@ -2244,11 +2248,27 @@ function collectRrwebSkeleton(
             path: `${params.path}.${index}`,
             depth: params.depth + 1,
             output: params.output,
+            elementIdentifiers: params.elementIdentifiers,
         });
         nodeCount += result.nodeCount;
         interactiveCount += result.interactiveCount;
     });
     return { nodeCount, interactiveCount };
+}
+
+async function assignRrwebElementKeys(
+    rows: ResearchUiElementRow[],
+    firstElement: number,
+    identifiers: string[],
+): Promise<void> {
+    const secret = Buffer.from(getHashSecret());
+    for (let offset = 0; offset < identifiers.length; offset += RESEARCH_IDENTIFIER_BATCH_LIMIT) {
+        const chunk = identifiers.slice(offset, offset + RESEARCH_IDENTIFIER_BATCH_LIMIT);
+        const keys = await hashNativeResearchIdentifiers(secret, chunk).catch(() => undefined);
+        for (let index = 0; index < chunk.length; index++) {
+            rows[firstElement + offset + index].element_key = keys?.[index] ?? hmac(chunk[index], 20);
+        }
+    }
 }
 
 function rrwebMutationSummary(data: Record<string, unknown>): Record<string, number | null> {
@@ -2764,6 +2784,8 @@ async function buildRrwebVisualRows(
             viewportHeight: positiveNumber(envelopeDimensions.viewportHeight) ?? currentDimensions.viewportHeight,
         };
 
+        const firstElement = skeleton.length;
+        const elementIdentifiers: string[] = [];
         for (let eventIndex = 0; eventIndex < extracted.events.length; eventIndex++) {
             const event = extracted.events[eventIndex] as Record<string, unknown>;
             if (!event || typeof event !== 'object') continue;
@@ -2809,6 +2831,7 @@ async function buildRrwebVisualRows(
                         path: '0',
                         depth: 0,
                         output: skeleton,
+                        elementIdentifiers,
                     });
                     nodeCount = result.nodeCount;
                     interactiveCount = result.interactiveCount;
@@ -2831,6 +2854,7 @@ async function buildRrwebVisualRows(
                         path: `add.${addIndex}`,
                         depth: 0,
                         output: skeleton,
+                        elementIdentifiers,
                     });
                     nodeCount += result.nodeCount;
                     interactiveCount += result.interactiveCount;
@@ -2864,6 +2888,7 @@ async function buildRrwebVisualRows(
             });
             sourceIndex++;
         }
+        if (elementIdentifiers.length) await assignRrwebElementKeys(skeleton, firstElement, elementIdentifiers);
     }
 
     return { frames, skeleton };

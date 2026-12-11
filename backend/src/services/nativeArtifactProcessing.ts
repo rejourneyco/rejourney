@@ -322,8 +322,10 @@ export function encodeNativeSessionCsv(packed: Buffer, columns: number, rows: nu
     return loadBinding()?.encodeSessionCsv?.(packed, columns, rows);
 }
 
+export const RESEARCH_IDENTIFIER_BATCH_LIMIT = 4096;
+
 export async function hashNativeResearchIdentifiers(secret: Buffer, messages: string[]): Promise<string[] | undefined> {
-    if (messages.length < 64 || messages.length > 4096 || process.env.RJ_NATIVE_RESEARCH_IDENTIFIERS === 'false') return undefined;
+    if (messages.length < 64 || messages.length > RESEARCH_IDENTIFIER_BATCH_LIMIT || process.env.RJ_NATIVE_RESEARCH_IDENTIFIERS === 'false') return undefined;
     const bytes = await loadBinding()?.hashResearchIdentifiers?.(secret, messages);
     const hexLength = 20;
     if (bytes?.length !== messages.length * (hexLength / 2)) return undefined;
