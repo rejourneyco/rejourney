@@ -1,6 +1,6 @@
 #include <jni.h>
 #include <limits.h>
-#include "gzip-frames.h"
+#include "RejourneyRustGzip.h"
 
 static jbyteArray copy_gzip_result(JNIEnv *env, RejourneyGzipBytes encoded) {
     if (!encoded.data) return NULL;
@@ -34,7 +34,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_rejourney_utility_NativeGzip_compressFrame
     jlong *timestamps = (*env)->GetLongArrayElements(env, offsets, NULL);
     if (!timestamps) return NULL;
 
-    AndroidFrameEncoder *encoder = rejourney_rust_frame_encoder_new();
+    FrameEncoder *encoder = rejourney_rust_frame_encoder_new();
     bool complete = true;
     for (jsize index = 0; index < count; index++) {
         jbyteArray frame = (jbyteArray)(*env)->GetObjectArrayElement(env, frames, index);
