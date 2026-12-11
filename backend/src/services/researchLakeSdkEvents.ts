@@ -48,6 +48,8 @@ export const SDK_EVENT_ARTIFACT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 export const SDK_EVENT_ARTIFACT_MAX_COMPRESSED_BYTES = 8 * 1024 * 1024;
 const SESSION_DAY_MS = 86_400_000;
 const FLOW_EDGE_ACTION_WINDOW_MS = 5_000;
+const MIN_IDENTIFIER_BATCH_EVENTS = 64;
+const MAX_IDENTIFIER_BATCH_EVENTS = 4096;
 const BYTES_BUCKET = 1024;
 const BYTES_BUCKET_MAX = 64 * 1024 * 1024;
 // Intervals listed in a sample manifest; the count and total cover all of them.
@@ -198,6 +200,7 @@ export type SdkEventTimelineParams = {
     artifacts: SdkEventArtifact[];
     projectKey: string;
     hash: (value: string, length?: number) => string;
+    hashIdentifiers?: (values: string[]) => Promise<string[] | undefined>;
     download: (artifact: SdkEventArtifact) => Promise<Buffer | null>;
     positionBuckets: (x: number, y: number, width: number | null, height: number | null) => SdkPositionBuckets;
     artifactConcurrency?: number;
@@ -467,7 +470,7 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
     let rowLimitReached = false;
     let carriedWidth: number | null = null;
     let carriedHeight: number | null = null;
-    let currentScreenKey: string | null = null;
+    let currentScreen: SdkEventRow | null = null;
 
     // Raw gameplay ids and names stay on the pending entry; rows carry keys only.
     type Pending = { row: SdkEventRow; deviceTs: number | null; marker: GameplayMarker | null; taggedGameplayId: string | null };
@@ -480,6 +483,22 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
         carriedWidth = entry.screenWidth ?? carriedWidth;
         carriedHeight = entry.screenHeight ?? carriedHeight;
         const artifactKey = params.hash(`${params.projectKey}:artifact:${artifact.id}`, 20);
+        const hashIdentifiers = entry.events.length >= MIN_IDENTIFIER_BATCH_EVENTS && entry.events.length <= MAX_IDENTIFIER_BATCH_EVENTS
+            ? params.hashIdentifiers
+            : undefined;
+        type IdentifierField = 'target_key' | 'screen_key' | 'view_key' | 'error_name_key' | 'scheme_key'
+            | 'host_key' | 'path_key' | 'event_name_key' | 'gameplay_name_key';
+        const deferred = new Map<string, Array<{ row: SdkEventRow; field: IdentifierField }>>();
+        const inheritedScreens: Array<{ row: SdkEventRow; navigation: SdkEventRow }> = [];
+        function setIdentifier(row: SdkEventRow, field: IdentifierField, value: string) {
+            if (!hashIdentifiers) {
+                row[field] = params.hash(value, 20);
+                return;
+            }
+            const targets = deferred.get(value);
+            if (targets) targets.push({ row, field });
+            else deferred.set(value, [{ row, field }]);
+        }
         entry.events.forEach((rawEvent, ordinal) => {
             const event = objectValue(rawEvent);
             if (!event) return;
@@ -515,7 +534,7 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
                     Object.assign(row, params.positionBuckets(x, y, carriedWidth, carriedHeight));
                 }
                 const label = typeof event.label === 'string' ? event.label.trim() : '';
-                row.target_key = label ? params.hash(`${params.projectKey}:sdk-target:${label}`, 20) : null;
+                if (label) setIdentifier(row, 'target_key', `${params.projectKey}:sdk-target:${label}`);
                 row.is_keyboard_surface = isKeyboardAreaTelemetryEvent(event);
                 row.tap_count = positiveInt(event.count);
                 const direction = lower(event.direction);
@@ -528,13 +547,12 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
                 const screen = (typeof event.screen === 'string' && event.screen) || (typeof event.screenName === 'string' && event.screenName) || '';
                 row.entering = booleanOrNull(event.entering);
                 if (screen) {
-                    const key = params.hash(`${params.projectKey}:screen:${screen}`, 20);
-                    row.screen_key = key;
-                    if (row.entering !== false) currentScreenKey = key;
+                    setIdentifier(row, 'screen_key', `${params.projectKey}:screen:${screen}`);
+                    if (row.entering !== false) currentScreen = row;
                 }
-                row.view_key = typeof event.viewId === 'string' && event.viewId
-                    ? params.hash(`${params.projectKey}:sdk-view:${event.viewId}`, 20)
-                    : null;
+                if (typeof event.viewId === 'string' && event.viewId) {
+                    setIdentifier(row, 'view_key', `${params.projectKey}:sdk-view:${event.viewId}`);
+                }
             } else if (classified === 'app_foreground') {
                 const background = finiteNumber(event.totalBackgroundTime);
                 row.total_background_ms = background !== null && background >= 0 ? Math.round(background) : null;
@@ -546,10 +564,10 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
                 row.duration_ms = duration !== null && duration >= 0 ? Math.round(duration) : null;
             } else if (classified === 'error' || classified === 'crash') {
                 const name = typeof event.name === 'string' ? event.name.trim() : '';
-                row.error_name_key = name ? params.hash(`${params.projectKey}:error-name:${name}`, 20) : null;
+                if (name) setIdentifier(row, 'error_name_key', `${params.projectKey}:error-name:${name}`);
             } else if (classified === 'external_url_opened') {
                 const scheme = lower(event.scheme);
-                row.scheme_key = scheme ? params.hash(`${params.projectKey}:url-scheme:${scheme}`, 20) : null;
+                if (scheme) setIdentifier(row, 'scheme_key', `${params.projectKey}:url-scheme:${scheme}`);
             } else if (classified === 'oauth') {
                 const raw = lower(event.type).replace('oauth_', '');
                 row.oauth_stage = raw === 'started' || raw === 'completed' || raw === 'returned' ? raw : null;
@@ -560,8 +578,8 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
                 const method = lower(event.method).toUpperCase();
                 row.method = method ? (METHOD_ALLOWLIST.has(method) ? method : 'OTHER') : null;
                 const { host, path } = hostAndPath(event);
-                row.host_key = host ? params.hash(`${params.projectKey}:host:${host}`, 20) : null;
-                row.path_key = path ? params.hash(`${params.projectKey}:path:${normalizeApiEndpointPath(path)}`, 20) : null;
+                if (host) setIdentifier(row, 'host_key', `${params.projectKey}:host:${host}`);
+                if (path) setIdentifier(row, 'path_key', `${params.projectKey}:path:${normalizeApiEndpointPath(path)}`);
                 const status = finiteNumber(event.statusCode ?? event.status);
                 row.status_code = status !== null ? Math.round(status) : null;
                 row.status_class = statusClass(row.status_code);
@@ -580,7 +598,7 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
                 row.log_level = level ? (LOG_LEVELS.has(level) ? level : level === 'warning' ? 'warn' : 'other') : null;
             } else if (classified === 'custom') {
                 const name = typeof event.name === 'string' ? event.name.trim() : '';
-                row.event_name_key = name ? params.hash(`${params.projectKey}:event-name:${name}`, 20) : null;
+                if (name) setIdentifier(row, 'event_name_key', `${params.projectKey}:event-name:${name}`);
             } else if (classified === 'keyboard') {
                 row.keyboard_action = lower(event.type) === 'keyboard_show' ? 'show' : 'hide';
             } else if (classified === 'gameplay') {
@@ -588,7 +606,7 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
                 const phase = lower(event.phase);
                 row.gameplay_phase = phase === 'start' || phase === 'end' ? phase : null;
                 const name = typeof event.name === 'string' ? event.name.trim() : '';
-                row.gameplay_name_key = name ? params.hash(`${params.projectKey}:gameplay-name:${name}`, 20) : null;
+                if (name) setIdentifier(row, 'gameplay_name_key', `${params.projectKey}:gameplay-name:${name}`);
                 if (row.gameplay_phase === 'start') row.gameplay_continued = event.continued === true;
                 if (row.gameplay_phase === 'end') {
                     row.gameplay_outcome = normalizeGameplayOutcome(typeof event.outcome === 'string' ? event.outcome : null);
@@ -596,9 +614,30 @@ export async function buildSdkEventTimeline(params: SdkEventTimelineParams): Pro
                     row.duration_ms = duration !== null && duration >= 0 ? Math.round(duration) : null;
                 }
             }
-            if (classified !== 'navigation') row.screen_key = currentScreenKey;
+            if (classified !== 'navigation' && currentScreen) {
+                if (currentScreen.screen_key === null) inheritedScreens.push({ row, navigation: currentScreen });
+                else row.screen_key = currentScreen.screen_key;
+            }
             pending.push({ row, deviceTs, marker, taggedGameplayId });
         });
+        if (hashIdentifiers && deferred.size > 0) {
+            const values = [...deferred.keys()];
+            let hashes: string[] | undefined;
+            try {
+                hashes = await hashIdentifiers(values);
+            } catch {
+                // Keep the same identifiers if the native batch is unavailable.
+            }
+            let index = 0;
+            for (const [value, targets] of deferred) {
+                const identifier = (hashes?.length === values.length ? hashes[index] : undefined) ?? params.hash(value, 20);
+                for (const { row, field } of targets) row[field] = identifier;
+                index += 1;
+            }
+        }
+        // Navigation is ordered by artifact before rows are sorted by timestamp.
+        // Resolve these references once the owning navigation rows have keys.
+        for (const { row, navigation } of inheritedScreens) row.screen_key = navigation.screen_key;
     }
 
     // Stable merge across artifacts: device timestamp first, then artifact

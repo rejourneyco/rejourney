@@ -1,4 +1,4 @@
-import { buildNativeResearchZip, compressNativeResearchGzip, decodeNativeResearchJpegFeatureGrid, sampleNativeResearchFeatureGrid } from './nativeArtifactProcessing.js';
+import { buildNativeResearchZip, compressNativeResearchGzip, decodeNativeResearchJpegFeatureGrid, hashNativeResearchIdentifiers, sampleNativeResearchFeatureGrid } from './nativeArtifactProcessing.js';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { gzip } from 'node:zlib';
@@ -625,6 +625,7 @@ async function buildSessionSdkEventTimeline(
         artifacts,
         projectKey,
         hash: hmac,
+        hashIdentifiers: (values) => hashNativeResearchIdentifiers(Buffer.from(getHashSecret()), values),
         download: (artifact) => downloadArtifactData(session.project_id, artifact as ArtifactContext),
         positionBuckets: sdkPositionBuckets,
         artifactConcurrency: options.artifactConcurrency,
