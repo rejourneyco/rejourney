@@ -1281,7 +1281,7 @@ public final class VisualCapture: NSObject {
     private func _packageAndShip(images: [(Data, UInt64)], sessionEpoch: UInt64, sessionId: String?) {
         let batchStart = CFAbsoluteTimeGetCurrent()
         
-        guard let bundle = _packageFrameBundle(images: images, sessionEpoch: sessionEpoch) else { return }
+        guard let bundle = gzipReplayFrames(images, sessionEpoch: sessionEpoch) else { return }
         
         let rid = sessionId ?? "unknown"
         let endTs = images.last?.1 ?? sessionEpoch
@@ -1361,7 +1361,7 @@ public final class VisualCapture: NSObject {
         }
         
         let recoveryEpoch = sessionEpoch ?? frames.first?.1 ?? 0
-        guard !frames.isEmpty, let bundle = _packageFrameBundle(images: frames, sessionEpoch: recoveryEpoch) else {
+        guard !frames.isEmpty, let bundle = gzipReplayFrames(frames, sessionEpoch: recoveryEpoch) else {
             completion?(frames.isEmpty)
             return
         }
@@ -1402,40 +1402,6 @@ public final class VisualCapture: NSObject {
             guard let self else { return }
             self._packageAndShip(images: frames, sessionEpoch: sessionEpoch, sessionId: captureSessionId)
         }
-    }
-    
-    /// Android-compatible binary format: [8-byte BE timestamp offset][4-byte BE size][jpeg] per frame. Backend auto-detects.
-    private func _packageFrameBundle(images: [(Data, UInt64)], sessionEpoch: UInt64) -> Data? {
-        var archive = Data()
-        for (jpeg, timestamp) in images {
-            let tsOffset = timestamp >= sessionEpoch ? timestamp - sessionEpoch : 0
-            archive.append(_uint64BigEndian(tsOffset))
-            archive.append(_uint32BigEndian(UInt32(jpeg.count)))
-            archive.append(jpeg)
-        }
-        return archive.gzipCompress()
-    }
-    
-    private func _uint64BigEndian(_ value: UInt64) -> Data {
-        Data([
-            UInt8((value >> 56) & 0xff),
-            UInt8((value >> 48) & 0xff),
-            UInt8((value >> 40) & 0xff),
-            UInt8((value >> 32) & 0xff),
-            UInt8((value >> 24) & 0xff),
-            UInt8((value >> 16) & 0xff),
-            UInt8((value >> 8) & 0xff),
-            UInt8(value & 0xff)
-        ])
-    }
-    
-    private func _uint32BigEndian(_ value: UInt32) -> Data {
-        Data([
-            UInt8((value >> 24) & 0xff),
-            UInt8((value >> 16) & 0xff),
-            UInt8((value >> 8) & 0xff),
-            UInt8(value & 0xff)
-        ])
     }
 }
 

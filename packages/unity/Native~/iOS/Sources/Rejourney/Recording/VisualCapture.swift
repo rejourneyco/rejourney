@@ -99,15 +99,8 @@ final class VisualCapture {
     /// Android-compatible format: [8-byte BE offset][4-byte BE size][jpeg] per frame, gzipped.
     private func ship(_ batch: Batch) {
         worker.async {
-            var archive = Data()
-            for frame in batch.frames {
-                var offset = (frame.timestamp >= batch.epoch ? frame.timestamp - batch.epoch : 0).bigEndian
-                var length = UInt32(frame.jpeg.count).bigEndian
-                withUnsafeBytes(of: &offset) { archive.append(contentsOf: $0) }
-                withUnsafeBytes(of: &length) { archive.append(contentsOf: $0) }
-                archive.append(frame.jpeg)
-            }
-            guard let gzip = archive.gzipCompress(), let first = batch.frames.first, let last = batch.frames.last else {
+            let frames = batch.frames.map { ($0.jpeg, $0.timestamp) }
+            guard let gzip = gzipReplayFrames(frames, sessionEpoch: batch.epoch), let first = batch.frames.first, let last = batch.frames.last else {
                 self.finish(batch, accepted: false); return
             }
             SegmentDispatcher.shared.transmitFrameBundle(for: batch.session, payload: gzip, startMs: first.timestamp,
@@ -166,15 +159,8 @@ final class VisualCapture {
                 return Frame(jpeg: jpeg, timestamp: timestamp)
             }.sorted { $0.timestamp < $1.timestamp }
             guard !frames.isEmpty else { completion(true); return }
-            var archive = Data()
-            for frame in frames {
-                var offset = (frame.timestamp >= sessionEpoch ? frame.timestamp - sessionEpoch : 0).bigEndian
-                var length = UInt32(frame.jpeg.count).bigEndian
-                withUnsafeBytes(of: &offset) { archive.append(contentsOf: $0) }
-                withUnsafeBytes(of: &length) { archive.append(contentsOf: $0) }
-                archive.append(frame.jpeg)
-            }
-            guard let gzip = archive.gzipCompress() else { completion(false); return }
+            let replayFrames = frames.map { ($0.jpeg, $0.timestamp) }
+            guard let gzip = gzipReplayFrames(replayFrames, sessionEpoch: sessionEpoch) else { completion(false); return }
             SegmentDispatcher.shared.transmitFrameBundle(for: sessionId, payload: gzip, startMs: frames[0].timestamp,
                                                          endMs: frames[frames.count - 1].timestamp, frameCount: frames.count) { ok in
                 if ok { try? FileManager.default.removeItem(at: directory) }
