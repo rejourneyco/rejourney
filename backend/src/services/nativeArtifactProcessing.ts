@@ -91,6 +91,7 @@ type NativeAttentionGridInput = {
 type WebAttentionSurface = { buckets: Float64Array; depth: Float64Array };
 
 type ReplayNativeBinding = {
+    hashResearchIdentifiers?: (secret: Buffer, messages: string[]) => Promise<Buffer>;
     accumulateWebAttention?: (signals: Float64Array, readCells: Float64Array, normalizer: number) => Promise<WebAttentionSurface>;
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
@@ -219,6 +220,15 @@ export function accumulateNativeWebAttention(
     normalizer: number,
 ): Promise<WebAttentionSurface> | undefined {
     return loadBinding()?.accumulateWebAttention?.(signals, readCells, normalizer);
+}
+
+export async function hashNativeResearchIdentifiers(secret: Buffer, messages: string[]): Promise<string[] | undefined> {
+    if (messages.length < 64 || messages.length > 4096 || process.env.RJ_NATIVE_RESEARCH_IDENTIFIERS === 'false') return undefined;
+    const bytes = await loadBinding()?.hashResearchIdentifiers?.(secret, messages);
+    const hexLength = 20;
+    if (bytes?.length !== messages.length * (hexLength / 2)) return undefined;
+    const hex = bytes.toString('hex');
+    return messages.map((_, index) => hex.slice(index * hexLength, (index + 1) * hexLength));
 }
 
 export function buildNativeResearchZip(

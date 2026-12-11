@@ -11,6 +11,7 @@ import {
     type SdkPositionBuckets,
 } from '../services/researchLakeSdkEvents.js';
 import { __researchLakeTestInternals } from '../services/researchLake.js';
+import { hashNativeResearchIdentifiers } from '../services/nativeArtifactProcessing.js';
 
 const hash = (value: string, length = 24): string => createHmac('sha256', 'test-secret').update(value).digest('hex').slice(0, length);
 const positionBuckets = (x: number, y: number, width: number | null, height: number | null): SdkPositionBuckets => ({
@@ -88,6 +89,48 @@ describe('SDK event timeline builder', () => {
         expect(timeline.rows[9].source_artifact_index).toBe(1);
         expect(timeline.summary.sdk_event_unrecognized_count).toBe(1);
         expect(timeline.summary.sdk_event_type_counts.touch).toBe(2);
+    });
+
+    it('preserves privacy-safe identifiers and navigation across artifacts when batching HMAC', async () => {
+        const artifacts = [artifact('later', t(50_000)), artifact('earlier', t(0))];
+        const entries = Array.from({ length: 80 }, (_, idx) => ({
+            type: 'custom', name: `Unique test identifier 🌈 ${idx}`, timestamp: t(80 * idx + 2_000),
+        }));
+        const bodies = {
+            earlier: envelope([
+                { type: 'navigation', screen: 'Test screen 🌈', viewId: 'test-view', entering: true, timestamp: t(25) },
+                { type: 'navigation', screen: 'Leaving screen', entering: false, timestamp: t(50) },
+                { type: 'touch', label: 'Test button', x: 4, y: 9, timestamp: t(300) },
+                ...entries,
+            ]),
+            later: envelope(entries.map((event) => ({ ...event, timestamp: event.timestamp + 50_000 }))),
+        };
+        const options = {
+            session: { started_at: startedAt }, artifacts, projectKey: 'test-project', positionBuckets, hash,
+            download: async (item: SdkEventArtifact) => bodies[item.id as keyof typeof bodies],
+        };
+        const reference = await buildSdkEventTimeline(options);
+        const expectedScreen = hash('test-project:screen:Test screen 🌈', 20);
+        expect(reference.rows.at(-1)?.screen_key).toBe(expectedScreen);
+        expect(JSON.stringify(reference)).not.toContain('Unique test identifier');
+
+        let batches = 0;
+        const batched = await buildSdkEventTimeline({
+            ...options,
+            hashIdentifiers: async (values) => {
+                batches += 1;
+                const native = await hashNativeResearchIdentifiers(Buffer.from('test-secret'), values);
+                if (native) expect(native).toEqual(values.map((value) => hash(value, 20)));
+                return native;
+            },
+        });
+        expect(batches).toBe(2);
+        expect(batched).toEqual(reference);
+        const recovered = await buildSdkEventTimeline({
+            ...options,
+            hashIdentifiers: async () => { throw new Error('simulated native failure'); },
+        });
+        expect(recovered).toEqual(reference);
     });
 
     it('consumes sequentially downloaded artifacts before fetching the next one', async () => {
