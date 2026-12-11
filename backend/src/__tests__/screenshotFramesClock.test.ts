@@ -143,10 +143,20 @@ describe('screenshot frame clock normalization', () => {
             extractThumbnailFromScreenshotArchive(corrupt, {}, normalizedSessionStartMs),
         ]);
         const expected = [first, first, last, filler, null];
-        expect(await extract()).toEqual(expected);
+        const expectSelectedFrames = async () => {
+            const frames = await extract();
+            for (const [index, reference] of expected.entries()) {
+                if (reference === null) {
+                    expect(frames[index]).toBeNull();
+                } else {
+                    expect(frames[index]?.equals(reference)).toBe(true);
+                }
+            }
+        };
+        await expectSelectedFrames();
         vi.stubEnv('RJ_NATIVE_REPLAY_ARCHIVE', 'false');
         try {
-            expect(await extract()).toEqual(expected);
+            await expectSelectedFrames();
         } finally {
             vi.unstubAllEnvs();
         }
