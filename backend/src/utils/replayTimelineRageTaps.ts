@@ -123,6 +123,7 @@ function inferWithRust(commands: RageTapCommand[]): Uint32Array | null | undefin
             MOBILE_RAGE_TAP_WINDOW_MS,
             MOBILE_RAGE_TAP_RADIUS_PX,
             MOBILE_RAGE_TAP_THRESHOLD,
+            (dx, dy) => Math.hypot(dx, dy) <= MOBILE_RAGE_TAP_RADIUS_PX,
         );
     } catch {
         return undefined;

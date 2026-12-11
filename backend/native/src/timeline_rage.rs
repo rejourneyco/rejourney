@@ -1,13 +1,14 @@
 use napi::{
     Error, Result,
-    bindgen_prelude::{Float64Array, Uint32Array},
+    bindgen_prelude::{Float64Array, FnArgs, Function, Uint32Array},
 };
 use napi_derive::napi;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 const COMMAND_FIELDS: usize = 5;
 // Keep the synchronous native call bounded on unusually dense inputs.
 const MAX_COMPARISONS: usize = 1_000_000;
+const MAX_BOUNDARY_CHECKS: usize = 256;
 const RESET: f64 = 0.0;
 const TAP: f64 = 1.0;
 const EXPLICIT: f64 = 2.0;
@@ -24,7 +25,12 @@ impl Tap {
         Self { time, x, y }
     }
 
-    fn near(self, other: Self, radius: f64) -> Option<bool> {
+    fn near(
+        self,
+        other: Self,
+        radius: f64,
+        exact_boundary: &mut impl FnMut(f64, f64) -> Option<bool>,
+    ) -> Option<bool> {
         let dx = (self.x - other.x).abs();
         let dy = (self.y - other.y).abs();
         if dx > radius || dy > radius {
@@ -37,7 +43,7 @@ impl Tap {
         let squared = dx * dx + dy * dy;
         // V8's Math.hypot can round differently right on the boundary.
         if (squared - limit).abs() <= limit * 8.0 * f64::EPSILON {
-            return None;
+            return exact_boundary(dx, dy);
         }
         Some(squared < limit)
     }
@@ -48,6 +54,7 @@ fn infer(
     window_ms: f64,
     radius: f64,
     threshold: usize,
+    mut exact_boundary: impl FnMut(f64, f64) -> Option<bool>,
 ) -> Option<Vec<u32>> {
     let mut explicit: Vec<_> = commands
         .iter()
@@ -77,7 +84,7 @@ fn infer(
         let mut nearby = 0;
         for point in &recent {
             remaining = remaining.checked_sub(1)?;
-            nearby += usize::from(tap.near(*point, radius)?);
+            nearby += usize::from(tap.near(*point, radius, &mut exact_boundary)?);
             if nearby == threshold {
                 break;
             }
@@ -94,7 +101,7 @@ fn infer(
             .take_while(|point| point.time - tap.time <= window_ms)
         {
             remaining = remaining.checked_sub(1)?;
-            if tap.near(*point, radius)? {
+            if tap.near(*point, radius, &mut exact_boundary)? {
                 has_marker = true;
                 break;
             }
@@ -112,8 +119,11 @@ pub fn infer_timeline_rage_taps(
     window_ms: f64,
     radius: f64,
     threshold: u32,
+    within_radius: Function<'_, FnArgs<(f64, f64)>, bool>,
 ) -> Result<Option<Uint32Array>> {
-    let (commands, remainder) = commands.as_chunks::<COMMAND_FIELDS>();
+    // Copy the input before a JavaScript callback can run.
+    let input = commands.to_vec();
+    let (commands, remainder) = input.as_chunks::<COMMAND_FIELDS>();
     if !remainder.is_empty()
         || !window_ms.is_finite()
         || window_ms <= 0.0
@@ -129,7 +139,27 @@ pub fn infer_timeline_rage_taps(
     {
         return Err(Error::from_reason("Invalid timeline tap input"));
     }
-    Ok(infer(commands, window_ms, radius, threshold as usize).map(Uint32Array::from))
+    let mut boundary_results = HashMap::new();
+    let exact_boundary = |dx: f64, dy: f64| {
+        let key = (dx.to_bits(), dy.to_bits());
+        if let Some(&result) = boundary_results.get(&key) {
+            return Some(result);
+        }
+        if boundary_results.len() == MAX_BOUNDARY_CHECKS {
+            return None;
+        }
+        let result = within_radius.call((dx, dy).into()).ok()?;
+        boundary_results.insert(key, result);
+        Some(result)
+    };
+    Ok(infer(
+        commands,
+        window_ms,
+        radius,
+        threshold as usize,
+        exact_boundary,
+    )
+    .map(Uint32Array::from))
 }
 
 #[cfg(test)]
@@ -151,16 +181,27 @@ mod tests {
             [RESET, 9.0, 0.0, 0.0, 0.0],
             [TAP, 10.0, 5300.0, 125.0, 125.0],
         ];
-        assert_eq!(infer(&commands, 1000.0, 50.0, 3), Some(vec![6]));
+        assert_eq!(
+            infer(&commands, 1000.0, 50.0, 3, |_, _| None),
+            Some(vec![6])
+        );
     }
 
     #[test]
-    fn defers_diagonal_radius_boundaries_to_javascript() {
+    fn resolves_diagonal_radius_boundaries_with_the_exact_predicate() {
         let commands = [
             [TAP, 0.0, 100.0, 0.0, 0.0],
             [TAP, 1.0, 200.0, 30.0, 40.0],
             [TAP, 2.0, 300.0, 30.0, 40.0],
         ];
-        assert_eq!(infer(&commands, 1000.0, 50.0, 3), None);
+        assert_eq!(
+            infer(&commands, 1000.0, 50.0, 3, |_, _| Some(true)),
+            Some(vec![2])
+        );
+        assert_eq!(
+            infer(&commands, 1000.0, 50.0, 3, |_, _| Some(false)),
+            Some(vec![])
+        );
+        assert_eq!(infer(&commands, 1000.0, 50.0, 3, |_, _| None), None);
     }
 }

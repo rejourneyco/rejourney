@@ -122,12 +122,12 @@ describe('normalizeTimelineEvents', () => {
             const offset = index * 2000;
             return [
                 tapAt(offset, 100, 150),
-                tapAt(offset + 220, 105, 147),
-                tapAt(offset + 420, 102, 150, index % 17 === 0 ? { gameplayId: 'game' } : {}),
+                tapAt(offset + 220, 130, 190),
+                tapAt(offset + 420, 130, 190, index % 17 === 0 ? { gameplayId: 'game' } : {}),
                 ...(index % 3 === 0 ? [{
                     id: `recorded-${index}`, type: 'gesture', gestureType: 'rage_tap',
                     timestamp: START + offset + 700,
-                    touches: [{ x: 100, y: 150, timestamp: START + offset + 180 }],
+                    touches: [{ x: 130, y: 190, timestamp: START + offset + 180 }],
                 }] : []),
             ];
         }).flat();
