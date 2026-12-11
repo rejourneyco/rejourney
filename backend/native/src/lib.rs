@@ -399,6 +399,38 @@ pub fn compress_artifact_gzip(input: Buffer) -> AsyncTask<CompressGzip> {
     AsyncTask::new(CompressGzip(input, Compression::best()))
 }
 
+#[napi(object)]
+pub struct ArtifactTarFile {
+    pub name: String,
+    pub data: Buffer,
+}
+
+pub struct WriteArtifactTar(Vec<ArtifactTarFile>);
+
+impl Task for WriteArtifactTar {
+    type Output = Buffer;
+    type JsValue = Buffer;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        archive::gzip_tar(
+            self.0
+                .iter()
+                .map(|file| (file.name.as_str(), file.data.as_ref())),
+        )
+        .map(Buffer::from)
+        .map_err(|error| Error::from_reason(error.to_string()))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi]
+pub fn gzip_artifact_tar(files: Vec<ArtifactTarFile>) -> AsyncTask<WriteArtifactTar> {
+    AsyncTask::new(WriteArtifactTar(files))
+}
+
 pub struct ResearchFeatureGrid {
     pixels: Buffer,
     width: u32,
