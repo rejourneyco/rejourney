@@ -236,6 +236,54 @@ describe('artifactPayloadClockNormalization', () => {
         expect(legacy.parsed).toEqual(legacyEvents);
     });
 
+    it('verifies small gzipped replays with the native verifier and preserves its fallbacks', async ({ skip }) => {
+        const now = Date.now();
+        const params = {
+            kind: 'rrweb',
+            inspectFor: 'rrweb' as const,
+            projectId: 'project',
+            s3Key: 'rrweb.json.gz',
+            session: { startedAt: new Date(now - 2000) },
+        };
+        const events = [{ timestamp: now - 1000, data: { text: 'replay'.repeat(256) } }];
+        const payload = { format: 'rrweb', events };
+        const raw = Buffer.from(JSON.stringify(payload));
+        const data = gzipSync(raw);
+        expect(raw.length).toBeGreaterThan(1024);
+        expect(raw.length).toBeLessThan(32 * 1024);
+        expect(data.length).toBeLessThan(1024);
+        if (!(await inspectNativeIngestJsonArtifact(data, 32768, now + 60000, 'rrweb'))) return skip();
+
+        const verified = await normalizeArtifactPayloadClockFieldsInStorage({ ...params, data });
+        expect(verified).toMatchObject({
+            normalized: false, parsed: null, decodedSizeBytes: raw.length, verifiedRrwebEventCount: 1,
+        });
+        expect(verified.data).toBe(data);
+
+        const legacyEvents = [{ ...events[0], timestamp: String(events[0].timestamp) }];
+        const legacy = await normalizeArtifactPayloadClockFieldsInStorage({
+            ...params, data: gzipSync(JSON.stringify(legacyEvents)),
+        });
+        expect(legacy.verifiedRrwebEventCount).toBeUndefined();
+        expect(legacy.parsed).toEqual(legacyEvents);
+
+        const futureEvents = [{ ...events[0], timestamp: now + MAX_FUTURE_CLIENT_CLOCK_SKEW_MS + 60000 }];
+        const corrected = await normalizeArtifactPayloadClockFieldsInStorage({
+            ...params, data: gzipSync(JSON.stringify({ format: 'rrweb', events: futureEvents })),
+        });
+        expect(corrected.normalized).toBe(true);
+        expect(corrected.verifiedRrwebEventCount).toBeUndefined();
+
+        vi.stubEnv('RJ_NATIVE_SMALL_COMPRESSED_RRWEB_VERIFY', 'false');
+        try {
+            const disabled = await normalizeArtifactPayloadClockFieldsInStorage({ ...params, data });
+            expect(disabled).toMatchObject({ parsed: payload, decodedSizeBytes: raw.length });
+            expect(disabled.verifiedRrwebEventCount).toBeUndefined();
+        } finally {
+            vi.unstubAllEnvs();
+        }
+    });
+
     it('summarizes large numeric event artifacts without a payload rewrite', async () => {
         const epoch = SERVER_NOW.getTime();
         const events = Array.from({ length: 80 }, (_, index) => ({
