@@ -1,10 +1,13 @@
 use std::io::{Cursor, Write};
 use zip::{CompressionMethod, ZipWriter, result::ZipResult, write::SimpleFileOptions};
 
-pub(crate) fn create_zip<'a>(
-    files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+pub(crate) fn create_zip<'a, Chunks>(
+    files: impl IntoIterator<Item = (&'a str, Chunks)>,
     store: bool,
-) -> ZipResult<Vec<u8>> {
+) -> ZipResult<Vec<u8>>
+where
+    Chunks: IntoIterator<Item = &'a [u8]>,
+{
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
     let options = if store {
         SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
@@ -14,9 +17,11 @@ pub(crate) fn create_zip<'a>(
             .compression_level(Some(6))
     };
 
-    for (name, bytes) in files {
+    for (name, chunks) in files {
         archive.start_file(name, options)?;
-        archive.write_all(bytes)?;
+        for chunk in chunks {
+            archive.write_all(chunk)?;
+        }
     }
     Ok(archive.finish()?.into_inner())
 }
@@ -33,8 +38,8 @@ mod tests {
         for store in [true, false] {
             let output = create_zip(
                 [
-                    ("frames/sample.jpg", file.as_slice()),
-                    ("manifest.json", b"{}"),
+                    ("frames/sample.jpg", file.chunks(1024)),
+                    ("manifest.json", b"{}".chunks(1024)),
                 ],
                 store,
             )

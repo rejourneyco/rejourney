@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { __researchLakeTestInternals } from '../services/researchLake.js';
 import { unavailableSdkEventTimeline } from '../services/researchLakeSdkEvents.js';
@@ -29,9 +30,20 @@ describe('research lake anonymized payload shape', () => {
         expect(__researchLakeTestInternals.indexInteractionTimes(rows.slice(0, 1) as any)(3)).toBe(rows[0]);
     });
 
-    it('preserves JSONL bytes across UTF-8 batch boundaries and empty exports', () => {
+    it('preserves JSONL bytes across UTF-8 batch boundaries and empty exports', async () => {
         for (const rows of [[], [undefined], Array.from({ length: 3000 }, (_, i) => ({ i, value: '🎮\n'.repeat(7) }))]) {
-            expect(__researchLakeTestInternals.jsonlBuffer(rows)).toEqual(Buffer.from(rows.map(row => JSON.stringify(row)).join('\n') + '\n'));
+            const input = __researchLakeTestInternals.encodeJsonl(rows);
+            const expected = Buffer.from(rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+            const gzip = await __researchLakeTestInternals.gzipBuffer(input);
+            expect(gunzipSync(gzip).equals(expected)).toBe(true);
+            if (rows.length === 3000) {
+                expect(Array.isArray(input)).toBe(true);
+                const archive = await __researchLakeTestInternals.createZipArchiveBuffer(
+                    [{ name: 'events.jsonl', buffer: input }],
+                    { store: true },
+                );
+                expect(archive.includes(expected)).toBe(true);
+            }
         }
     });
 
@@ -172,8 +184,9 @@ describe('research lake anonymized payload shape', () => {
         expect(features?.lumaGrid.every((value) => value >= 0 && value <= 15)).toBe(true);
         expect(features?.edgeGrid.every((value) => value >= 0 && value <= 15)).toBe(true);
         expect(features?.lumaGrid.at(-1)).toBeGreaterThan(0);
-        const line = __researchLakeTestInternals.jsonlBuffer([{ luma_grid: features!.lumaGrid }]);
-        expect(JSON.parse(line.toString('utf8')).luma_grid).toEqual(Array.from(features!.lumaGrid));
+        const line = __researchLakeTestInternals.encodeJsonl([{ luma_grid: features!.lumaGrid }]);
+        const bytes = Array.isArray(line) ? Buffer.concat(line) : line;
+        expect(JSON.parse(bytes.toString('utf8')).luma_grid).toEqual(Array.from(features!.lumaGrid));
     });
 
     it('matches the established feature signature for an odd-sized RGB screenshot', async () => {
@@ -230,7 +243,7 @@ describe('research lake anonymized payload shape', () => {
     it('generates a valid ZIP archive containing multiple files', async () => {
         const files = [
             { name: 'manifest.json', buffer: Buffer.from('{"test":true}', 'utf8') },
-            { name: 'quality.json', buffer: Buffer.from('{"usable":true}', 'utf8') },
+            { name: 'quality.json', buffer: [Buffer.from('{"usable":'), Buffer.from('true}')] },
         ];
         const zipBuffer = await __researchLakeTestInternals.createZipArchiveBuffer(files);
         const storedZipBuffer = await __researchLakeTestInternals.createZipArchiveBuffer(files, { store: true });

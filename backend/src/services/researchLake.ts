@@ -1,7 +1,15 @@
-import { buildNativeResearchZip, compressNativeResearchGzip, decodeNativeResearchJpegFeatureGrid, sampleNativeResearchFeatureGrid } from './nativeArtifactProcessing.js';
+import {
+    buildNativeResearchZip,
+    compressNativeResearchGzip,
+    decodeNativeResearchJpegFeatureGrid,
+    sampleNativeResearchFeatureGrid,
+    type ResearchArchiveInput,
+    type ResearchZipEntry,
+} from './nativeArtifactProcessing.js';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
-import { gzip } from 'node:zlib';
+import { Readable } from 'node:stream';
+import { createGzip, gzip } from 'node:zlib';
 import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { ZipArchive } from 'archiver';
 import { pool } from '../db/client.js';
@@ -410,7 +418,7 @@ function jsonBuffer(value: unknown): Buffer {
     return Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
 }
 
-function jsonlBuffer(rows: unknown[]): Buffer {
+function encodeJsonl(rows: unknown[]): ResearchArchiveInput {
     if (!rows.length) return Buffer.from('\n');
     // Both the gzip and ZIP writers need the same bytes. Encode in bounded
     // batches so a large export never needs a session-sized JavaScript string.
@@ -428,10 +436,10 @@ function jsonlBuffer(rows: unknown[]): Buffer {
         }
     }
     if (lines.length) chunks.push(Buffer.from(lines.join('')));
-    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+    return chunks.length === 1 ? chunks[0] : chunks;
 }
 
-async function gzipBuffer(buffer: Buffer): Promise<Buffer> {
+async function gzipBuffer(buffer: ResearchArchiveInput): Promise<Buffer> {
     const native = compressNativeResearchGzip(buffer);
     if (native) {
         try {
@@ -439,6 +447,14 @@ async function gzipBuffer(buffer: Buffer): Promise<Buffer> {
         } catch (err) {
             logger.warn({ err }, 'Rust research gzip writer failed; using the existing gzip writer');
         }
+    }
+
+    if (Array.isArray(buffer)) {
+        const compressed: Buffer[] = [];
+        for await (const chunk of Readable.from(buffer).pipe(createGzip())) {
+            compressed.push(chunk as Buffer);
+        }
+        return Buffer.concat(compressed);
     }
 
     return new Promise((resolve, reject) => {
@@ -450,7 +466,7 @@ async function gzipBuffer(buffer: Buffer): Promise<Buffer> {
 }
 
 async function createZipArchiveBuffer(
-    files: { name: string; buffer: Buffer }[],
+    files: ResearchZipEntry[],
     options: { store?: boolean } = {},
 ): Promise<Buffer> {
     const native = buildNativeResearchZip(files, options.store === true);
@@ -473,7 +489,8 @@ async function createZipArchiveBuffer(
         archive.on('end', () => resolve(Buffer.concat(buffers)));
         archive.on('error', (err: any) => reject(err));
         for (const file of files) {
-            archive.append(file.buffer, { name: file.name });
+            const contents = Array.isArray(file.buffer) ? Readable.from(file.buffer) : file.buffer;
+            archive.append(contents, { name: file.name });
         }
         archive.finalize();
     });
@@ -5122,17 +5139,17 @@ async function processInteractionJob(
 
     const manifestBuf = jsonBuffer(manifest);
     const qualityBuf = jsonBuffer(quality);
-    const interactionsJsonlBuf = jsonlBuffer(exportedInteractions);
-    const uiFramesJsonlBuf = jsonlBuffer(exportedFrames);
-    const uiSkeletonJsonlBuf = jsonlBuffer(skeleton);
-    const sdkEventsJsonlBuf = jsonlBuffer(sdkTimeline.rows);
+    const interactionsJsonl = encodeJsonl(exportedInteractions);
+    const uiFramesJsonl = encodeJsonl(exportedFrames);
+    const uiSkeletonJsonl = encodeJsonl(skeleton);
+    const sdkEventsJsonl = encodeJsonl(sdkTimeline.rows);
     const zipFiles = [
         { name: 'manifest.json', buffer: manifestBuf },
         { name: 'quality.json', buffer: qualityBuf },
-        { name: 'interactions.jsonl', buffer: interactionsJsonlBuf },
-        { name: 'ui_frames.jsonl', buffer: uiFramesJsonlBuf },
-        { name: 'ui_skeleton.jsonl', buffer: uiSkeletonJsonlBuf },
-        { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonlBuf },
+        { name: 'interactions.jsonl', buffer: interactionsJsonl },
+        { name: 'ui_frames.jsonl', buffer: uiFramesJsonl },
+        { name: 'ui_skeleton.jsonl', buffer: uiSkeletonJsonl },
+        { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonl },
     ];
     const [
         interactionsBuf,
@@ -5141,10 +5158,10 @@ async function processInteractionJob(
         sdkEventsBuf,
         zipBuffer,
     ] = await Promise.all([
-        gzipBuffer(interactionsJsonlBuf),
-        gzipBuffer(uiFramesJsonlBuf),
-        gzipBuffer(uiSkeletonJsonlBuf),
-        gzipBuffer(sdkEventsJsonlBuf),
+        gzipBuffer(interactionsJsonl),
+        gzipBuffer(uiFramesJsonl),
+        gzipBuffer(uiSkeletonJsonl),
+        gzipBuffer(sdkEventsJsonl),
         createZipArchiveBuffer(zipFiles),
     ]);
     await putResearchObjects([
@@ -5267,22 +5284,22 @@ async function processBehavioralJob(
 
     const manifestBuf = jsonBuffer(manifest);
     const qualityBuf = jsonBuffer(quality);
-    const eventsJsonlBuf = jsonlBuffer(exportedEvents);
+    const eventsJsonl = encodeJsonl(exportedEvents);
     const metricsBuf = jsonBuffer(metrics);
     const labelsBuf = jsonBuffer(labels);
-    const sdkEventsJsonlBuf = jsonlBuffer(sdkTimeline.rows);
+    const sdkEventsJsonl = encodeJsonl(sdkTimeline.rows);
 
     const zipFiles = [
         { name: 'manifest.json', buffer: manifestBuf },
         { name: 'quality.json', buffer: qualityBuf },
-        { name: 'events.jsonl', buffer: eventsJsonlBuf },
+        { name: 'events.jsonl', buffer: eventsJsonl },
         { name: 'session_metrics.json', buffer: metricsBuf },
         { name: 'labels.json', buffer: labelsBuf },
-        { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonlBuf },
+        { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonl },
     ];
     const [eventsBuf, sdkEventsBuf, zipBuffer] = await Promise.all([
-        gzipBuffer(eventsJsonlBuf),
-        gzipBuffer(sdkEventsJsonlBuf),
+        gzipBuffer(eventsJsonl),
+        gzipBuffer(sdkEventsJsonl),
         createZipArchiveBuffer(zipFiles),
     ]);
     await putResearchObjects([
@@ -5800,13 +5817,13 @@ async function processV2InteractionJob(
 
     const manifestBuf = jsonBuffer(manifest);
     const qualityBuf = jsonBuffer(quality);
-    const interactionsJsonlBuf = jsonlBuffer(exportedInteractions);
-    const uiFramesJsonlBuf = jsonlBuffer(exportedFrames);
-    const uiSkeletonJsonlBuf = jsonlBuffer(skeleton);
-    const screenVersionsJsonlBuf = jsonlBuffer(exportedScreenVersions);
-    const flowEdgesJsonlBuf = jsonlBuffer(flowEdges);
-    const frameIndexJsonlBuf = jsonlBuffer(exportedFrameIndex);
-    const sdkEventsJsonlBuf = jsonlBuffer(sdkTimeline.rows);
+    const interactionsJsonl = encodeJsonl(exportedInteractions);
+    const uiFramesJsonl = encodeJsonl(exportedFrames);
+    const uiSkeletonJsonl = encodeJsonl(skeleton);
+    const screenVersionsJsonl = encodeJsonl(exportedScreenVersions);
+    const flowEdgesJsonl = encodeJsonl(flowEdges);
+    const frameIndexJsonl = encodeJsonl(exportedFrameIndex);
+    const sdkEventsJsonl = encodeJsonl(sdkTimeline.rows);
     const [
         interactionsBuf,
         uiFramesBuf,
@@ -5817,23 +5834,23 @@ async function processV2InteractionJob(
         sdkEventsBuf,
         zipBuffer,
     ] = await Promise.all([
-        gzipBuffer(interactionsJsonlBuf),
-        gzipBuffer(uiFramesJsonlBuf),
-        gzipBuffer(uiSkeletonJsonlBuf),
-        gzipBuffer(screenVersionsJsonlBuf),
-        gzipBuffer(flowEdgesJsonlBuf),
-        gzipBuffer(frameIndexJsonlBuf),
-        gzipBuffer(sdkEventsJsonlBuf),
+        gzipBuffer(interactionsJsonl),
+        gzipBuffer(uiFramesJsonl),
+        gzipBuffer(uiSkeletonJsonl),
+        gzipBuffer(screenVersionsJsonl),
+        gzipBuffer(flowEdgesJsonl),
+        gzipBuffer(frameIndexJsonl),
+        gzipBuffer(sdkEventsJsonl),
         createZipArchiveBuffer([
             { name: 'manifest.json', buffer: manifestBuf },
             { name: 'quality.json', buffer: qualityBuf },
-            { name: 'interactions.jsonl', buffer: interactionsJsonlBuf },
-            { name: 'ui_frames.jsonl', buffer: uiFramesJsonlBuf },
-            { name: 'ui_skeleton.jsonl', buffer: uiSkeletonJsonlBuf },
-            { name: 'screen_versions.jsonl', buffer: screenVersionsJsonlBuf },
-            { name: 'flow_edges.jsonl', buffer: flowEdgesJsonlBuf },
-            { name: 'frame_index.jsonl', buffer: frameIndexJsonlBuf },
-            { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonlBuf },
+            { name: 'interactions.jsonl', buffer: interactionsJsonl },
+            { name: 'ui_frames.jsonl', buffer: uiFramesJsonl },
+            { name: 'ui_skeleton.jsonl', buffer: uiSkeletonJsonl },
+            { name: 'screen_versions.jsonl', buffer: screenVersionsJsonl },
+            { name: 'flow_edges.jsonl', buffer: flowEdgesJsonl },
+            { name: 'frame_index.jsonl', buffer: frameIndexJsonl },
+            { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonl },
         ]),
     ]);
     await putResearchObjects([
@@ -5954,20 +5971,20 @@ async function processV2BehavioralJob(
     }
     const manifestBuf = jsonBuffer(manifest);
     const qualityBuf = jsonBuffer(quality);
-    const eventsJsonlBuf = jsonlBuffer(exportedEvents);
+    const eventsJsonl = encodeJsonl(exportedEvents);
     const metricsBuf = jsonBuffer(metrics);
     const labelsBuf = jsonBuffer(labels);
-    const sdkEventsJsonlBuf = jsonlBuffer(sdkTimeline.rows);
+    const sdkEventsJsonl = encodeJsonl(sdkTimeline.rows);
     const [eventsBuf, sdkEventsBuf, zipBuffer] = await Promise.all([
-        gzipBuffer(eventsJsonlBuf),
-        gzipBuffer(sdkEventsJsonlBuf),
+        gzipBuffer(eventsJsonl),
+        gzipBuffer(sdkEventsJsonl),
         createZipArchiveBuffer([
             { name: 'manifest.json', buffer: manifestBuf },
             { name: 'quality.json', buffer: qualityBuf },
-            { name: 'events.jsonl', buffer: eventsJsonlBuf },
+            { name: 'events.jsonl', buffer: eventsJsonl },
             { name: 'session_metrics.json', buffer: metricsBuf },
             { name: 'labels.json', buffer: labelsBuf },
-            { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonlBuf },
+            { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonl },
         ]),
     ]);
     await putResearchObjects([
@@ -6097,7 +6114,7 @@ export async function applySdkEventTimelineToExportedSamples(params: {
         artifactConcurrency: params.artifactConcurrency,
     });
     const unavailable = timeline.summary.sdk_event_timeline === 'unavailable';
-    const sdkEventsBuf = unavailable ? null : await gzipBuffer(jsonlBuffer(timeline.rows));
+    const sdkEventsBuf = unavailable ? null : await gzipBuffer(encodeJsonl(timeline.rows));
     let applied = 0;
     for (const lane of lanes.rows) {
         const manifest = await getResearchObjectJson(`${lane.lake_path}/manifest.json`);
@@ -6882,7 +6899,8 @@ async function backfillV2JobPurgeAt(batch = 5_000, maxBatches = 10): Promise<num
 
 export const __researchLakeTestInternals = {
     indexInteractionTimes,
-    jsonlBuffer,
+    encodeJsonl,
+    gzipBuffer,
     containsIdentifierRisk,
     visualGridSpecForDimensions,
     imageFeatureGrid,
