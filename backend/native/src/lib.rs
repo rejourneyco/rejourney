@@ -433,6 +433,49 @@ pub fn build_chunked_research_zip(
     AsyncTask::new(BuildResearchZip { files, store })
 }
 
+#[napi(object)]
+pub struct ResearchArchives {
+    pub zip: Buffer,
+    pub gzips: Vec<Buffer>,
+}
+
+pub struct BuildResearchArchives {
+    files: Vec<ChunkedResearchZipFile>,
+    gzip_names: Vec<String>,
+}
+
+impl Task for BuildResearchArchives {
+    type Output = (Vec<u8>, Vec<Vec<u8>>);
+    type JsValue = ResearchArchives;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let files = self
+            .files
+            .iter()
+            .map(|file| (file.name.as_str(), file.chunks.iter().map(Buffer::as_ref)));
+        let zip = research_archive::create_zip(files, false)
+            .map_err(|err| Error::from_reason(err.to_string()))?;
+        let gzips = research_archive::gzip_zip_entries(&zip, &self.gzip_names)
+            .map_err(|err| Error::from_reason(err.to_string()))?;
+        Ok((zip, gzips))
+    }
+
+    fn resolve(&mut self, _env: Env, (zip, gzips): Self::Output) -> Result<Self::JsValue> {
+        Ok(ResearchArchives {
+            zip: Buffer::from(zip),
+            gzips: gzips.into_iter().map(Buffer::from).collect(),
+        })
+    }
+}
+
+#[napi]
+pub fn build_research_archives(
+    files: Vec<ChunkedResearchZipFile>,
+    gzip_names: Vec<String>,
+) -> AsyncTask<BuildResearchArchives> {
+    AsyncTask::new(BuildResearchArchives { files, gzip_names })
+}
+
 pub struct CompressGzip(Vec<Buffer>, Compression);
 
 impl Task for CompressGzip {
