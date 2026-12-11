@@ -12,6 +12,7 @@ import { db, recordingArtifacts, sessions } from '../db/client.js';
 import { getRedis } from '../db/redis.js';
 import { downloadFromS3ForArtifact } from '../db/s3.js';
 import { logger } from '../logger.js';
+import { selectNativeBinaryScreenshotThumbnail } from './nativeArtifactProcessing.js';
 import { extractFramesFromArchive } from './screenshotFrames.js';
 
 export interface ThumbnailOptions {
@@ -64,6 +65,9 @@ export async function extractThumbnailFromScreenshotArchive(
     options: ThumbnailOptions = {},
     sessionStartTime: number = 0
 ): Promise<Buffer | null> {
+    const thumbnail = await selectNativeBinaryScreenshotThumbnail(archiveBuffer, sessionStartTime);
+    if (thumbnail) return thumbnail;
+
     const opts = { ...DEFAULT_OPTIONS, ...options };
     const files = await extractImagesFromArchive(archiveBuffer, sessionStartTime);
 
@@ -114,6 +118,9 @@ export async function extractThumbnailAtTimestampFromArchive(
     options: ThumbnailOptions = {},
     sessionStartTime: number = 0
 ): Promise<Buffer | null> {
+    const thumbnail = await selectNativeBinaryScreenshotThumbnail(archiveBuffer, sessionStartTime, targetTimestampMs);
+    if (thumbnail) return thumbnail;
+
     const opts = { ...DEFAULT_OPTIONS, ...options };
     const files = await extractImagesFromArchive(archiveBuffer, sessionStartTime);
 
