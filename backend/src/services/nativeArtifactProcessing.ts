@@ -201,7 +201,7 @@ export function projectNativeResearchDom(input: Buffer): Promise<string | null> 
         const start = Math.floor(input.length * fraction);
         const sample = input.subarray(start, start + 4096);
         let offset = 0;
-        for (let quotes = 0; quotes < 96; quotes++) {
+        for (let quotes = 0; quotes < 128; quotes++) {
             const next = sample.indexOf(0x22, offset);
             if (next === -1) {
                 sparseWindows++;
