@@ -12,7 +12,7 @@ import { db, recordingArtifacts, sessions } from '../db/client.js';
 import { getRedis } from '../db/redis.js';
 import { decodeDownloadedArtifact, downloadRawFromS3ForArtifact } from '../db/s3.js';
 import { logger } from '../logger.js';
-import { selectNativeBinaryScreenshotThumbnail } from './nativeArtifactProcessing.js';
+import { selectNativeScreenshotThumbnail } from './nativeArtifactProcessing.js';
 import { extractFramesFromArchive } from './screenshotFrames.js';
 
 export interface ThumbnailOptions {
@@ -70,7 +70,7 @@ export async function extractThumbnailFromScreenshotArchive(
     sessionStartTime: number = 0,
     artifactKey?: string,
 ): Promise<Buffer | null> {
-    const thumbnail = await selectNativeBinaryScreenshotThumbnail(archiveBuffer, sessionStartTime);
+    const thumbnail = await selectNativeScreenshotThumbnail(archiveBuffer, sessionStartTime);
     if (thumbnail) return thumbnail;
 
     const opts = { ...DEFAULT_OPTIONS, ...options };
@@ -124,7 +124,7 @@ export async function extractThumbnailAtTimestampFromArchive(
     sessionStartTime: number = 0,
     artifactKey?: string,
 ): Promise<Buffer | null> {
-    const thumbnail = await selectNativeBinaryScreenshotThumbnail(archiveBuffer, sessionStartTime, targetTimestampMs);
+    const thumbnail = await selectNativeScreenshotThumbnail(archiveBuffer, sessionStartTime, targetTimestampMs);
     if (thumbnail) return thumbnail;
 
     const opts = { ...DEFAULT_OPTIONS, ...options };

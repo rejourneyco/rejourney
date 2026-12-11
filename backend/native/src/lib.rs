@@ -202,19 +202,25 @@ pub fn summarize_binary_screenshot_archive(
     AsyncTask::new(SummarizeBinaryScreenshotArchive { input, limit })
 }
 
-pub struct SelectBinaryScreenshotThumbnail {
+pub struct SelectScreenshotThumbnail {
     input: Buffer,
     limit: u32,
     session_start: f64,
     target: Option<f64>,
+    include_tar: bool,
 }
 
-impl Task for SelectBinaryScreenshotThumbnail {
+impl Task for SelectScreenshotThumbnail {
     type Output = Option<Vec<u8>>;
     type JsValue = Option<Buffer>;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        Ok(archive::select_binary_thumbnail(
+        let select = if self.include_tar {
+            archive::select_screenshot_thumbnail
+        } else {
+            archive::select_binary_thumbnail
+        };
+        Ok(select(
             &self.input,
             self.limit,
             self.session_start,
@@ -233,12 +239,29 @@ pub fn select_binary_screenshot_thumbnail(
     limit: u32,
     session_start: f64,
     target: Option<f64>,
-) -> AsyncTask<SelectBinaryScreenshotThumbnail> {
-    AsyncTask::new(SelectBinaryScreenshotThumbnail {
+) -> AsyncTask<SelectScreenshotThumbnail> {
+    AsyncTask::new(SelectScreenshotThumbnail {
         input,
         limit,
         session_start,
         target,
+        include_tar: false,
+    })
+}
+
+#[napi]
+pub fn select_screenshot_thumbnail(
+    input: Buffer,
+    limit: u32,
+    session_start: f64,
+    target: Option<f64>,
+) -> AsyncTask<SelectScreenshotThumbnail> {
+    AsyncTask::new(SelectScreenshotThumbnail {
+        input,
+        limit,
+        session_start,
+        target,
+        include_tar: true,
     })
 }
 
