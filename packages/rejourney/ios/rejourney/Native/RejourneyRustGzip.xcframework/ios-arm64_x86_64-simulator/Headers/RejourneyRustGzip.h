@@ -1,6 +1,7 @@
 #ifndef REJOURNEY_RUST_GZIP_H
 #define REJOURNEY_RUST_GZIP_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -17,6 +18,15 @@ typedef struct {
 // A null data pointer in the result indicates compression failed.
 RejourneyGzipBytes rejourney_rust_gzip(const uint8_t *data, size_t len);
 void rejourney_rust_gzip_free(uint8_t *data, size_t len);
+
+typedef struct FrameEncoder FrameEncoder;
+
+// Push each frame in order. The encoder does not retain the input.
+FrameEncoder *rejourney_rust_frame_encoder_new(void);
+bool rejourney_rust_frame_encoder_push(FrameEncoder *encoder, const uint8_t *data, size_t len, uint64_t offset_ms);
+// Both operations consume the encoder. Release a successful result with rejourney_rust_gzip_free.
+RejourneyGzipBytes rejourney_rust_frame_encoder_finish(FrameEncoder *encoder);
+void rejourney_rust_frame_encoder_free(FrameEncoder *encoder);
 
 #ifdef __cplusplus
 }

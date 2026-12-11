@@ -2,7 +2,7 @@ use super::RejourneyGzipBytes;
 use flate2::{Compression, write::GzEncoder};
 use std::{io::Write, ptr, slice};
 
-pub struct AndroidFrameEncoder(GzEncoder<Vec<u8>>);
+pub struct FrameEncoder(GzEncoder<Vec<u8>>);
 
 const EMPTY: RejourneyGzipBytes = RejourneyGzipBytes {
     data: ptr::null_mut(),
@@ -10,8 +10,8 @@ const EMPTY: RejourneyGzipBytes = RejourneyGzipBytes {
 };
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rejourney_rust_frame_encoder_new() -> *mut AndroidFrameEncoder {
-    Box::into_raw(Box::new(AndroidFrameEncoder(GzEncoder::new(
+pub extern "C" fn rejourney_rust_frame_encoder_new() -> *mut FrameEncoder {
+    Box::into_raw(Box::new(FrameEncoder(GzEncoder::new(
         Vec::new(),
         Compression::best(),
     ))))
@@ -22,7 +22,7 @@ pub extern "C" fn rejourney_rust_frame_encoder_new() -> *mut AndroidFrameEncoder
 /// readable for `len` bytes until this call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rejourney_rust_frame_encoder_push(
-    encoder: *mut AndroidFrameEncoder,
+    encoder: *mut FrameEncoder,
     data: *const u8,
     len: usize,
     offset_ms: u64,
@@ -53,7 +53,7 @@ pub unsafe extern "C" fn rejourney_rust_frame_encoder_push(
 /// `rejourney_rust_gzip_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rejourney_rust_frame_encoder_finish(
-    encoder: *mut AndroidFrameEncoder,
+    encoder: *mut FrameEncoder,
 ) -> RejourneyGzipBytes {
     if encoder.is_null() {
         return EMPTY;
@@ -72,7 +72,7 @@ pub unsafe extern "C" fn rejourney_rust_frame_encoder_finish(
 /// # Safety
 /// Discards the exclusively owned encoder. A null pointer is ignored.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rejourney_rust_frame_encoder_free(encoder: *mut AndroidFrameEncoder) {
+pub unsafe extern "C" fn rejourney_rust_frame_encoder_free(encoder: *mut FrameEncoder) {
     if !encoder.is_null() {
         drop(unsafe { Box::from_raw(encoder) });
     }

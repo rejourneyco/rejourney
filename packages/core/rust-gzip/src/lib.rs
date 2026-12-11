@@ -88,5 +88,4 @@ mod tests {
     }
 }
 
-#[cfg(any(target_os = "android", test))]
-mod android_frames;
+mod frames;

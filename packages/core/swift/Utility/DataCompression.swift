@@ -18,19 +18,17 @@ import Foundation
 import zlib
 import RejourneyRustGzip
 
+private let rustGzipMinimumSize = 8 * 1024
+
 extension Data {
     /// Compress data using gzip
     func gzipCompress() -> Data? {
         // On small payloads, the platform compressor has comparable cost.
-        if count >= 8 * 1024 {
+        if count >= rustGzipMinimumSize {
             let encoded = withUnsafeBytes { bytes in
                 rejourney_rust_gzip(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
             }
-            if let address = encoded.data {
-                return Data(bytesNoCopy: address, count: encoded.len, deallocator: .custom { address, length in
-                    rejourney_rust_gzip_free(address.assumingMemoryBound(to: UInt8.self), length)
-                })
-            }
+            if let gzip = rustGzipData(encoded) { return gzip }
         }
         return self.withUnsafeBytes { (sourceBytes: UnsafeRawBufferPointer) -> Data? in
             var stream = z_stream()
@@ -64,4 +62,48 @@ extension Data {
             return output
         }
     }
+}
+
+/// Gzip a replay bundle containing big-endian offsets, JPEG lengths, and JPEGs.
+func gzipReplayFrames(_ frames: [(Data, UInt64)], sessionEpoch: UInt64) -> Data? {
+    let size = frames.reduce(0) { $0 + 12 + $1.0.count }
+    if size >= rustGzipMinimumSize, let gzip = streamReplayFrames(frames, sessionEpoch: sessionEpoch) {
+        return gzip
+    }
+
+    var archive = Data(capacity: size)
+    for (jpeg, timestamp) in frames {
+        var offset = frameOffset(timestamp, sessionEpoch: sessionEpoch).bigEndian
+        var length = UInt32(jpeg.count).bigEndian
+        withUnsafeBytes(of: &offset) { archive.append(contentsOf: $0) }
+        withUnsafeBytes(of: &length) { archive.append(contentsOf: $0) }
+        archive.append(jpeg)
+    }
+    return archive.gzipCompress()
+}
+
+private func streamReplayFrames(_ frames: [(Data, UInt64)], sessionEpoch: UInt64) -> Data? {
+    guard let encoder = rejourney_rust_frame_encoder_new() else { return nil }
+    for (jpeg, timestamp) in frames {
+        let offset = frameOffset(timestamp, sessionEpoch: sessionEpoch)
+        let accepted = jpeg.withUnsafeBytes { bytes in
+            rejourney_rust_frame_encoder_push(encoder, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, offset)
+        }
+        if !accepted {
+            rejourney_rust_frame_encoder_free(encoder)
+            return nil
+        }
+    }
+    return rustGzipData(rejourney_rust_frame_encoder_finish(encoder))
+}
+
+private func frameOffset(_ timestamp: UInt64, sessionEpoch: UInt64) -> UInt64 {
+    timestamp >= sessionEpoch ? timestamp - sessionEpoch : 0
+}
+
+private func rustGzipData(_ encoded: RejourneyGzipBytes) -> Data? {
+    guard let address = encoded.data else { return nil }
+    return Data(bytesNoCopy: address, count: encoded.len, deallocator: .custom { address, length in
+        rejourney_rust_gzip_free(address.assumingMemoryBound(to: UInt8.self), length)
+    })
 }

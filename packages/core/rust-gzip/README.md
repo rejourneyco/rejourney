@@ -2,6 +2,8 @@
 
 The Apple SDKs link a static XCFramework. The React Native, Flutter, and Unity Android packages ship the JNI library. Rust compresses payloads of at least 8 KiB. The platform compressor handles smaller payloads and serves as the fallback.
 
+Screenshot batches feed each JPEG and its big-endian offset and length into the gzip stream.
+
 ## iOS
 
 Rebuild the checked-in XCFramework with Xcode and Rust 1.100.1. From the repository root, run the following commands.
@@ -30,8 +32,6 @@ xcodebuild -scheme Rejourney -destination 'platform=iOS Simulator,id=<simulator-
 The native headers and Rust ownership contract live in `include/`. Update the `Notices` next to each XCFramework when dependencies or the Rust toolchain change.
 
 ## Android
-
-Screenshot batches feed each JPEG and its big-endian offset and length into the gzip stream. Android uses the same streaming layout with the platform compressor when the JNI library is unavailable.
 
 Rebuild with Android NDK r27c and the same Rust toolchain.
 
