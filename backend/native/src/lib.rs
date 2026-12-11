@@ -10,12 +10,14 @@ mod network_rollup;
 mod research_archive;
 mod research_identifiers;
 mod research_jpeg;
+mod session_csv;
 mod web_attention;
 mod web_attention_grid;
 
 pub use attention::compute_mobile_attention_touch_scores;
 pub use attention_grid::score_mobile_attention_grid;
 pub use research_identifiers::hash_research_identifiers;
+pub use session_csv::encode_session_csv;
 pub use web_attention_grid::accumulate_web_attention;
 
 use napi::{

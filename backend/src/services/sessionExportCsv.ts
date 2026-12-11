@@ -1,3 +1,8 @@
+import { encodeNativeSessionCsv } from './nativeArtifactProcessing.js';
+
+const CSV_BATCH_ROWS = 256;
+const NATIVE_CSV_MIN_ROWS = 32;
+
 export const SESSION_EXPORT_CSV_HEADERS = [
     'Health',
     'Session ID',
@@ -154,6 +159,30 @@ export function encodeCsvRow(values: readonly unknown[]): string {
             return `"${text.replace(/"/g, '""')}"`;
         })
         .join(',');
+}
+
+async function encodeCsvBatch(rows: ReadonlyArray<readonly string[]>): Promise<string | Buffer> {
+    const columns = SESSION_EXPORT_CSV_HEADERS.length;
+    if (rows.length >= NATIVE_CSV_MIN_ROWS && process.env.RJ_NATIVE_SESSION_CSV !== 'false'
+        && rows.every((row) => row.length === columns)) {
+        const packed = Buffer.from(rows.map((row) => row.join('\0')).join('\0'));
+        const native = await encodeNativeSessionCsv(packed, columns, rows.length)?.catch(() => undefined);
+        if (native) return native;
+    }
+    return `${rows.map(encodeCsvRow).join('\n')}\n`;
+}
+
+export async function* streamSessionExportCsv(rows: Iterable<readonly string[]>): AsyncGenerator<string | Buffer> {
+    yield `${encodeCsvRow(SESSION_EXPORT_CSV_HEADERS)}\n`;
+    const batch: Array<readonly string[]> = [];
+    for (const row of rows) {
+        batch.push(row);
+        if (batch.length === CSV_BATCH_ROWS) {
+            yield await encodeCsvBatch(batch);
+            batch.length = 0;
+        }
+    }
+    if (batch.length > 0) yield await encodeCsvBatch(batch);
 }
 
 function text(value: string | null | undefined): string {
