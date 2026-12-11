@@ -33,6 +33,7 @@ enum Shape {
 
 enum Field {
     Raw,
+    CursorPositions,
     Project(Shape),
     AttributePresence,
     KeyOnly,
@@ -50,10 +51,11 @@ impl Shape {
                 Self::Event,
                 "timestamp" | "type" | "href" | "url" | "route" | "screen" | "screenName",
             ) => Some(Field::Raw),
+            (Self::EventData, "positions") => Some(Field::CursorPositions),
             (
                 Self::EventData,
-                "source" | "type" | "x" | "y" | "width" | "height" | "positions" | "payload"
-                | "href" | "url" | "location" | "route" | "screen" | "screenName",
+                "source" | "type" | "x" | "y" | "width" | "height" | "payload" | "href" | "url"
+                | "location" | "route" | "screen" | "screenName",
             ) => Some(Field::Raw),
             (Self::SdkEnvelope, "events") => Some(Field::Project(Self::SdkEvents)),
             (Self::SdkEnvelope, "deviceInfo" | "device_info") => Some(Field::Raw),
@@ -210,6 +212,16 @@ impl<'de> Visitor<'de> for Project<'_> {
             }
             match field {
                 Field::Raw => self.output.push_str(map.next_value::<&RawValue>()?.get()),
+                Field::CursorPositions => {
+                    let positions = map.next_value::<&RawValue>()?.get();
+                    if let Some(last) = numeric_cursor_tail(positions) {
+                        self.output.push('[');
+                        self.output.push_str(last);
+                        self.output.push(']');
+                    } else {
+                        self.output.push_str(positions);
+                    }
+                }
                 Field::KeyOnly => {
                     map.next_value::<IgnoredAny>()?;
                     self.output.push_str("null");
@@ -274,6 +286,23 @@ impl<'de> Visitor<'de> for Project<'_> {
     }
 }
 
+fn numeric_cursor_tail(positions: &str) -> Option<&str> {
+    #[derive(Deserialize)]
+    struct Coordinates {
+        x: f64,
+        y: f64,
+    }
+
+    // RawValue already validates the JSON. Only accept a complete object after
+    // a comma that also ends the array. A nested object leaves a closing delimiter,
+    // and a legacy coordinate that needs JavaScript coercion fails to deserialize.
+    let contents = positions.strip_prefix('[')?.strip_suffix(']')?.trim_end();
+    let (earlier, object) = contents.split_at(contents.rfind('{')?);
+    earlier.trim_end().strip_suffix(',')?;
+    let coordinates: Coordinates = serde_json::from_str(object).ok()?;
+    (coordinates.x.is_finite() && coordinates.y.is_finite()).then_some(object)
+}
+
 pub fn project_web_attention(input: &[u8]) -> Option<String> {
     project(input, Shape::Envelope, Shape::Events)
 }
@@ -306,7 +335,33 @@ fn project(input: &[u8], envelope: Shape, events: Shape) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{project_research_dom, project_sdk_events, project_web_attention as project};
+    use super::{
+        numeric_cursor_tail, project_research_dom, project_sdk_events,
+        project_web_attention as project,
+    };
+
+    #[test]
+    fn reduces_only_paths_with_an_unambiguous_numeric_tail() {
+        let input = r#"[{"x":1,"y":2}, {"x":-1.25,"y":2e3,"id":7,"timeOffset":0} ]"#;
+        assert_eq!(
+            numeric_cursor_tail(input),
+            Some(r#"{"x":-1.25,"y":2e3,"id":7,"timeOffset":0}"#)
+        );
+        for raw in [
+            r#"[{"x":1,"y":2}]"#,
+            r#"[{"x":1,"y":2},{"x":"3","y":4}]"#,
+            r#"[{"x":1,"y":2},{"x":null,"y":4}]"#,
+            r#"[{"x":1,"y":2},{"y":4}]"#,
+            r#"[{"x":1,"y":2},{"x":3,"y":4,"x":"invalid"}]"#,
+            r#"[{"x":1,"y":2},{"x":1e400,"y":4}]"#,
+            r#"[{"x":1,"y":2},{"extra":0,"inner":{"x":3,"y":4}}]"#,
+            r#"[{"x":1,"y":2},[0,{"x":3,"y":4}]]"#,
+            r#"[{"x":1,"y":2},",{\"x\":3,\"y\":4}"]"#,
+            r#"[{"x":1,"y":2},{"x":3,"y":4},null]"#,
+        ] {
+            assert_eq!(numeric_cursor_tail(raw), None, "{raw}");
+        }
+    }
 
     #[test]
     fn preserves_dom_paths_and_mask_comparisons_while_discarding_unused_values() {

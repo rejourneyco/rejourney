@@ -592,9 +592,13 @@ function collectWebAttentionSignals(
                     // so we no longer flood the whole trail with attention points.
                     const positions = Array.isArray(event.data.positions) ? event.data.positions : [];
                     let lastValid: { x: number; y: number } | null = null;
-                    for (const position of positions) {
-                        if (Number.isFinite(Number(position?.x)) && Number.isFinite(Number(position?.y))) {
-                            lastValid = { x: Number(position.x), y: Number(position.y) };
+                    for (let index = positions.length - 1; index >= 0; index--) {
+                        const x = Number(positions[index]?.x);
+                        if (!Number.isFinite(x)) continue;
+                        const y = Number(positions[index]?.y);
+                        if (Number.isFinite(y)) {
+                            lastValid = { x, y };
+                            break;
                         }
                     }
                     if (lastValid) {
