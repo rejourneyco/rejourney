@@ -60,10 +60,6 @@ The core reaches `VisualCapture` only through a 12-member interface
 `unregisterRedaction`, `captureGeneration`) and shares no types with it. That
 seam is what makes the split possible — keep it intact.
 
-The native iOS Swift Package owns its `Utility/DataCompression.swift` because
-it links the Rust gzip XCFramework. The other Swift SDKs still use the shared
-platform gzip source. `sync-sdk-core.mjs` records the native iOS exception.
-
 `RejourneySdkInfo.kt` is also platform-owned: it is just the version constant,
 which differs per published package.
 

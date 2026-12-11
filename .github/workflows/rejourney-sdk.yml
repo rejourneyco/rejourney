@@ -39,6 +39,7 @@ jobs:
         run: |
           node scripts/sync-sdk-core.mjs --check
           shasum -a 256 -c packages/core/rust-gzip/android-checksums.sha256
+          shasum -a 256 -c packages/ios/Native/gzip-checksums.sha256
 
       - name: TypeScript check
         working-directory: ./packages/react-native

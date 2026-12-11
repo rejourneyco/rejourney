@@ -1,6 +1,6 @@
 # Rejourney SDK gzip
 
-The native iOS Swift package links a static XCFramework. The React Native, Flutter, and Unity Android packages ship the JNI library. On these paths, Rust compresses payloads of at least 8 KiB when the native library is available. The platform compressor handles smaller payloads and serves as the fallback.
+The Apple SDKs link a static XCFramework. The React Native, Flutter, and Unity Android packages ship the JNI library. Rust compresses payloads of at least 8 KiB. The platform compressor handles smaller payloads and serves as the fallback.
 
 ## iOS
 
@@ -11,7 +11,7 @@ rustup target add --toolchain 1.100.1 aarch64-apple-ios aarch64-apple-ios-sim x8
 RUSTUP_TOOLCHAIN=1.100.1 packages/core/rust-gzip/build-ios.sh /tmp/RejourneyRustGzip.xcframework
 ```
 
-Replace `packages/ios/Native/RejourneyRustGzip.xcframework` with the rebuilt artifact. Refresh the recorded source and archive checksums from the repository root and run the iOS package tests.
+Replace the XCFramework in `packages/ios/Native`, `packages/react-native/native`, `packages/rejourney/ios/rejourney/Native`, and `packages/unity/Native~/iOS/Native`. Rebuild the Unity wrapper with `packages/unity/Tools~/build-native.sh ios` after copying the artifact. Refresh the recorded source and archive checksums from the repository root and run the iOS package tests.
 
 ```sh
 checksums=$(mktemp)
@@ -27,7 +27,7 @@ Use the `Rejourney` scheme in Xcode with an available iPhone simulator. The comm
 xcodebuild -scheme Rejourney -destination 'platform=iOS Simulator,id=<simulator-id>' test CODE_SIGNING_ALLOWED=NO
 ```
 
-The native headers and Rust ownership contract live in `include/`. Update the notices in `packages/ios/Native/Notices` when dependencies or the Rust toolchain change.
+The native headers and Rust ownership contract live in `include/`. Update the `Notices` next to each XCFramework when dependencies or the Rust toolchain change.
 
 ## Android
 
