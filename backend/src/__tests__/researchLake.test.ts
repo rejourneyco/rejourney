@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { gunzipSync } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { describe, expect, it, vi } from 'vitest';
+import * as storage from '../db/s3.js';
+import { projectNativeResearchDom } from '../services/nativeArtifactProcessing.js';
 import { __researchLakeTestInternals } from '../services/researchLake.js';
 import { unavailableSdkEventTimeline } from '../services/researchLakeSdkEvents.js';
 import {
@@ -44,6 +46,80 @@ describe('research lake anonymized payload shape', () => {
                 );
                 expect(archive.includes(expected)).toBe(true);
             }
+        }
+    });
+
+    it('keeps full research replay rows and masking flags with the Rust DOM projection', async ({ skip }) => {
+        const timestamp = 1_790_100_000_000;
+        const pane = { type: 2, tagName: 'input', attributes: { placeholder: '***' }, childNodes: [] };
+        const image = {
+            type: 2,
+            tagName: 'img',
+            attributes: { src: '***', alt: 'description', 'data-private': false },
+        };
+        const nested = {
+            type: 2,
+            tagName: 'a',
+            attributes: { href: 'https://example.test/' + 'raw-path'.repeat(20), class: 'RR-MASK' },
+            childNodes: [null, pane, image, { type: 3, textContent: 'fixture DOM text '.repeat(150_000) }],
+        };
+        const raw = Buffer.from(JSON.stringify({
+            page: { pageWidth: '1536', pageHeight: 1000 },
+            viewport: { width: 1080, height: 720 },
+            events: [
+                { type: 4, timestamp, data: { width: '1200', height: 720, href: 'https://example.test' } },
+                null,
+                { type: '2', timestamp: timestamp + 500, data: { node: nested, initialOffset: { x: 2, y: 3 } } },
+                { type: 3, timestamp: timestamp + 1000, data: {
+                    source: '0', adds: [null, { node: pane }], removes: [{ id: 2 }, null, { id: 3 }],
+                    texts: [{ value: 'discard me' }], attributes: [{ attributes: { value: 'discard me' } }],
+                    'escaped"key': { private: true },
+                } },
+                { type: 3, timestamp: timestamp + 1642, data: { source: 4, width: '840', height: 560 } },
+            ],
+        }));
+        const projected = await projectNativeResearchDom(raw);
+        if (projected === undefined) return skip();
+        expect(projected).not.toBeNull();
+        expect(projected!.length).toBeLessThan(2048);
+        expect(projected).not.toContain('raw-path');
+        expect(projected).not.toContain('fixture DOM text');
+        const text = 'Near a park. Tabs are open. 📄 A second line has an escaped newline.\n';
+        const repeatedText = Array.from({ length: 2400 }, (_, index) => ({
+            type: 2, id: index * 2 + 2, tagName: index % 3 === 0 ? 'input' : 'a',
+            attributes: { class: 'control', title: 'Summary', placeholder: '***' },
+            childNodes: [{ type: 3, id: index * 2 + 3, textContent: (index + ' ' + text).repeat(15) }],
+        }));
+        const textHeavy = Buffer.from(JSON.stringify({
+            events: [{ type: 2, timestamp, data: { node: { type: 0, childNodes: repeatedText } } }],
+        }));
+        const textProjection = await projectNativeResearchDom(textHeavy);
+        expect(textProjection).toBeTypeOf('string');
+        expect(textProjection!.length).toBeLessThan(textHeavy.length / 4);
+
+        const dense = Buffer.from('[' + Array(60_000).fill('{"type":2,"data":{"node":{"type":2,"tagName":"input","attributes":{"placeholder":"***"}}}}').join(',') + ']');
+        expect(projectNativeResearchDom(dense)).toBeUndefined();
+
+        const fixture = { project_id: 'project', started_at: new Date(timestamp) };
+        const artifacts = [{ id: 'artifact', kind: 'rrweb', s3ObjectKey: 'segment.json.gz' }];
+        const download = vi.spyOn(storage, 'downloadFromS3ForArtifact').mockResolvedValue(gzipSync(raw));
+        const exportRows = () => __researchLakeTestInternals.buildRrwebVisualRows(
+            fixture as Parameters<typeof __researchLakeTestInternals.buildRrwebVisualRows>[0],
+            artifacts as Parameters<typeof __researchLakeTestInternals.buildRrwebVisualRows>[1],
+            () => null,
+            'fixture-project-key',
+            true,
+        );
+        try {
+            const native = await exportRows();
+            vi.stubEnv('RJ_NATIVE_RESEARCH_DOM_PROJECTION', 'false');
+            const fallback = await exportRows();
+            expect(native).toEqual(fallback);
+            expect(native.frames.map((frame) => frame.source_event_index)).toEqual([0, 2, 3, 4]);
+            expect(native.skeleton.filter((element) => element.is_masked)).toHaveLength(4);
+        } finally {
+            vi.unstubAllEnvs();
+            download.mockRestore();
         }
     });
 
