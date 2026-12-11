@@ -23,9 +23,14 @@ pub(crate) struct Archive {
     pub entries: Vec<Entry>,
 }
 
-pub(crate) fn gzip_bytes(bytes: &[u8], compression: Compression) -> io::Result<Vec<u8>> {
+pub(crate) fn gzip_chunks<'a>(
+    chunks: impl IntoIterator<Item = &'a [u8]>,
+    compression: Compression,
+) -> io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), compression);
-    encoder.write_all(bytes)?;
+    for chunk in chunks {
+        encoder.write_all(chunk)?;
+    }
     encoder.finish()
 }
 
@@ -335,7 +340,7 @@ mod tests {
     use super::*;
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {
-        gzip_bytes(bytes, Compression::fast()).unwrap()
+        gzip_chunks([bytes], Compression::fast()).unwrap()
     }
 
     #[test]
@@ -353,10 +358,10 @@ mod tests {
     }
 
     #[test]
-    fn preserves_bytes_at_research_and_artifact_compression_levels() {
+    fn preserves_chunked_bytes_at_research_and_artifact_compression_levels() {
         let input = b"synthetic replay artifact contents".repeat(8192);
         for level in [Compression::default(), Compression::best()] {
-            let compressed = gzip_bytes(&input, level).unwrap();
+            let compressed = gzip_chunks(input.chunks(1024), level).unwrap();
             let mut decoded = Vec::new();
             flate2::read::GzDecoder::new(compressed.as_slice())
                 .read_to_end(&mut decoded)

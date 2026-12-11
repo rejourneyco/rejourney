@@ -383,8 +383,14 @@ pub struct ResearchZipFile {
     pub buffer: Buffer,
 }
 
+#[napi(object)]
+pub struct ChunkedResearchZipFile {
+    pub name: String,
+    pub chunks: Vec<Buffer>,
+}
+
 pub struct BuildResearchZip {
-    files: Vec<ResearchZipFile>,
+    files: Vec<ChunkedResearchZipFile>,
     store: bool,
 }
 
@@ -396,7 +402,7 @@ impl Task for BuildResearchZip {
         let files = self
             .files
             .iter()
-            .map(|f| (f.name.as_str(), f.buffer.as_ref()));
+            .map(|file| (file.name.as_str(), file.chunks.iter().map(Buffer::as_ref)));
         research_archive::create_zip(files, self.store)
             .map(Buffer::from)
             .map_err(|err| Error::from_reason(err.to_string()))
@@ -409,17 +415,32 @@ impl Task for BuildResearchZip {
 
 #[napi]
 pub fn build_research_zip(files: Vec<ResearchZipFile>, store: bool) -> AsyncTask<BuildResearchZip> {
+    let files = files
+        .into_iter()
+        .map(|file| ChunkedResearchZipFile {
+            name: file.name,
+            chunks: vec![file.buffer],
+        })
+        .collect();
+    build_chunked_research_zip(files, store)
+}
+
+#[napi]
+pub fn build_chunked_research_zip(
+    files: Vec<ChunkedResearchZipFile>,
+    store: bool,
+) -> AsyncTask<BuildResearchZip> {
     AsyncTask::new(BuildResearchZip { files, store })
 }
 
-pub struct CompressGzip(Buffer, Compression);
+pub struct CompressGzip(Vec<Buffer>, Compression);
 
 impl Task for CompressGzip {
     type Output = Buffer;
     type JsValue = Buffer;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        archive::gzip_bytes(&self.0, self.1)
+        archive::gzip_chunks(self.0.iter().map(Buffer::as_ref), self.1)
             .map(Buffer::from)
             .map_err(|err| Error::from_reason(err.to_string()))
     }
@@ -431,12 +452,17 @@ impl Task for CompressGzip {
 
 #[napi]
 pub fn compress_research_gzip(input: Buffer) -> AsyncTask<CompressGzip> {
+    compress_research_gzip_chunks(vec![input])
+}
+
+#[napi]
+pub fn compress_research_gzip_chunks(input: Vec<Buffer>) -> AsyncTask<CompressGzip> {
     AsyncTask::new(CompressGzip(input, Compression::default()))
 }
 
 #[napi]
 pub fn compress_artifact_gzip(input: Buffer) -> AsyncTask<CompressGzip> {
-    AsyncTask::new(CompressGzip(input, Compression::best()))
+    AsyncTask::new(CompressGzip(vec![input], Compression::best()))
 }
 
 #[napi(object)]
