@@ -6,10 +6,10 @@ mod event_summary;
 mod feature_grid;
 mod geoip;
 mod hierarchy_summary;
+mod json_projection;
 mod network_rollup;
 mod research_archive;
 mod research_jpeg;
-mod web_attention;
 
 pub use attention::compute_mobile_attention_touch_scores;
 pub use attention_grid::score_mobile_attention_grid;
@@ -56,14 +56,14 @@ pub fn lookup_geo_ip(database_path: String, ip: String) -> AsyncTask<LookupGeoIp
     AsyncTask::new(LookupGeoIp { database_path, ip })
 }
 
-pub struct ProjectWebAttention(Buffer);
+pub struct ProjectArtifactJson(Buffer, fn(&[u8]) -> Option<String>);
 
-impl Task for ProjectWebAttention {
+impl Task for ProjectArtifactJson {
     type Output = Option<String>;
     type JsValue = Option<String>;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        Ok(web_attention::project(&self.0))
+        Ok((self.1)(&self.0))
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -72,8 +72,19 @@ impl Task for ProjectWebAttention {
 }
 
 #[napi]
-pub fn project_web_attention(input: Buffer) -> AsyncTask<ProjectWebAttention> {
-    AsyncTask::new(ProjectWebAttention(input))
+pub fn project_web_attention(input: Buffer) -> AsyncTask<ProjectArtifactJson> {
+    AsyncTask::new(ProjectArtifactJson(
+        input,
+        json_projection::project_web_attention,
+    ))
+}
+
+#[napi]
+pub fn project_sdk_events(input: Buffer) -> AsyncTask<ProjectArtifactJson> {
+    AsyncTask::new(ProjectArtifactJson(
+        input,
+        json_projection::project_sdk_events,
+    ))
 }
 
 #[napi(object)]

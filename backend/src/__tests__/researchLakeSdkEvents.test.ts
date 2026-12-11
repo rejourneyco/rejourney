@@ -1,6 +1,6 @@
 import { gzipSync } from 'node:zlib';
 import { createHmac } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
     buildSdkEventTimeline,
     buildSdkFlowEdges,
@@ -72,6 +72,53 @@ async function buildFixture(options: { gzip?: boolean; bare?: boolean; missing?:
 }
 
 describe('SDK event timeline builder', () => {
+    it('projects large SDK artifacts without changing rows, provenance, or the size budget', async () => {
+        const richEvents = [
+            ...baseEvents,
+            {
+                type: 'gesture',
+                properties: {
+                    x: '33',
+                    y: '42',
+                    timestamp: t(6900),
+                    frustrationKind: 'dead_tap',
+                    gameplayId: 'game-1',
+                    discarded: 'x'.repeat(2_300_000),
+                },
+                payload: { timestamp: t(6900), secret: 'should not be exported' },
+            },
+        ];
+        const raw = envelope(richEvents);
+        const compressed = gzipSync(raw);
+        const options = {
+            session: { started_at: startedAt },
+            artifacts: [artifact('rich')],
+            projectKey: 'projkey',
+            hash,
+            positionBuckets,
+        };
+        const projected = await buildSdkEventTimeline({ ...options, download: async () => raw });
+        const projectedGzip = await buildSdkEventTimeline({ ...options, download: async () => compressed });
+        let reference;
+        vi.stubEnv('RJ_NATIVE_SDK_EVENT_PROJECTION', 'false');
+        try {
+            reference = await buildSdkEventTimeline({ ...options, download: async () => raw });
+        } finally {
+            vi.unstubAllEnvs();
+        }
+
+        expect(projected).toEqual(reference);
+        expect(projectedGzip).toEqual(reference);
+        const gesture = projected.rows.find((row) => row.source_event_ordinal === baseEvents.length);
+        expect(gesture).toMatchObject({ elapsed_ms: 6900, x: 33, y: 42, gesture_kind: 'dead_tap' });
+        const oversized = await buildSdkEventTimeline({
+            ...options,
+            maxDecompressedBytes: 2 * 1024 * 1024,
+            download: async () => raw,
+        });
+        expect(oversized.summary.sdk_event_artifact_oversized_count).toBe(1);
+    });
+
     it('reads gzipped envelopes without a .gz key and orders rows across artifacts', async () => {
         const timeline = await buildFixture();
         expect(timeline.summary.sdk_event_timeline).toBe('observed');
