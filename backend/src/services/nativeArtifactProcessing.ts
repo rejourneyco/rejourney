@@ -120,7 +120,23 @@ export type HierarchyTiming = {
     coveredScreenshots: number;
 };
 
+export type JourneyFlowMetrics = {
+    count: number;
+    apiErrors: number;
+    apiTotal: number;
+    latencySum: number;
+    rageTaps: number;
+    crashes: number;
+    anrs: number;
+    replayCount: number;
+};
+
 type ReplayNativeBinding = {
+    aggregateJourneyFlows?: (
+        screens: Uint32Array,
+        offsets: Uint32Array,
+        metrics: Float64Array,
+    ) => Promise<(JourneyFlowMetrics & { from: number; to: number; sampleRows: number[] })[] | null>;
     summarizeHierarchyAlignment?: (
         hierarchy: Float64Array,
         screenshots: Float64Array,
@@ -392,6 +408,11 @@ export function summarizeNativeHierarchyAlignment(
     } catch {
         return undefined;
     }
+}
+
+export function getNativeJourneyFlowAggregation(): ReplayNativeBinding['aggregateJourneyFlows'] {
+    if (process.env.RJ_NATIVE_JOURNEY_FLOWS === 'false') return undefined;
+    return loadBinding()?.aggregateJourneyFlows;
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
