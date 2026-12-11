@@ -94,6 +94,48 @@ describe('mobileAttentionHeatmap', () => {
         }
     });
 
+    it('preserves hotspot coordinates, ordering, intensities and dwell with native selection', async () => {
+        const start = 10_000;
+        const input = [{
+            platform: 'android',
+            hierarchySnapshots: [
+                hierarchy(start + 800, [
+                    imageNode(0, 0, 393, 852, 'ImageView'),
+                    buttonNode(22, 530, 220, 230),
+                ]),
+                hierarchy(start + 2400, [
+                    textNode(40, 40, 330, 700, 70),
+                    { ...imageNode(40, 20, 150, 270), masked: true },
+                ]),
+            ],
+            events: [
+                { type: 'touch', timestamp: start, screenName: 'Home', x: 80, y: 600 },
+                { type: 'rage_tap', timestamp: start + 1840, screenName: 'Home', x: 140, y: 600 },
+            ],
+            screenshotTimestamps: Array.from({ length: 10 }, (_, index) => start + index * 500),
+        }];
+        const binding = nativeArtifacts.getNativeMobileAttentionHotspotSelection();
+        const getter = vi.spyOn(nativeArtifacts, 'getNativeMobileAttentionHotspotSelection').mockReturnValue(undefined);
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            const expected = await buildMobileAttentionHeatmap(input, {}, null, 'Home');
+            expect(expected.hotspots.length).toBeGreaterThan(720);
+            expect(expected.hotspots.length).toBeLessThanOrEqual(1200);
+            if (binding) {
+                const select = vi.fn(binding);
+                getter.mockReturnValue(select);
+                expect(await buildMobileAttentionHeatmap(input, {}, null, 'Home')).toEqual(expected);
+                expect(select).toHaveBeenCalledOnce();
+                expect(select.mock.results[0].value).toHaveLength(expected.hotspots.length * 2);
+            }
+            getter.mockReturnValue(() => { throw new Error('native hotspot selection unavailable'); });
+            expect(await buildMobileAttentionHeatmap(input, {}, null, 'Home')).toEqual(expected);
+        } finally {
+            vi.useRealTimers();
+            getter.mockRestore();
+        }
+    });
+
     it('preserves the visible result when Rust scores dense touch windows', async () => {
         const timestamp = 10_000;
         const events = Array.from({ length: 18 }, (_, index) => ({
