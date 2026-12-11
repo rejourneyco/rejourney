@@ -10,7 +10,14 @@ const _livePublicKey = String.fromEnvironment('REJOURNEY_PUBLIC_KEY');
 const _liveApiUrl = String.fromEnvironment('REJOURNEY_API_URL');
 
 void main() {
-  IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+
+  if (defaultTargetPlatform == TargetPlatform.iOS) {
+    // XCTest can enable accessibility after the test records its initial
+    // handles. Keep the platform setting fixed; testWidgets owns its handle.
+    setUp(() => binding.platformDispatcher.semanticsEnabledTestValue = false);
+    tearDown(binding.platformDispatcher.clearSemanticsEnabledTestValue);
+  }
 
   testWidgets('native bridge and real example flow work together', (
     WidgetTester tester,
