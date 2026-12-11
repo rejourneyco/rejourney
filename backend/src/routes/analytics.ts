@@ -38,6 +38,7 @@ import {
     type ProductAnalyticsDailyStatsRow,
 } from '../services/productRollupsClickHouse.js';
 import { canOpenReplayFromSessionFields } from '../services/replayAvailability.js';
+import { buildJourneyFlows } from '../services/journeyFlows.js';
 import { buildPositionedJourneyGraph } from '../services/positionedJourneyGraph.js';
 import { gradeEngagementByCountry, gradeEngagementByDay } from '../services/engagementSegments.js';
 import { readRefreshableCache } from '../services/dashboardRefreshCache.js';
@@ -3035,32 +3036,20 @@ router.get(
             .where(and(...conditions))
             .limit(5000);
 
-        // Compute health for each session
+        const journeySessions = sessionsWithMetrics.map((session) => ({
+            id: session.id,
+            screensVisited: session.screensVisited,
+            replayAvailable: canOpenReplayFromSessionFields(session),
+            duration: Number(session.durationSeconds || 0),
+            crashCount: Number(session.crashCount || 0),
+            anrCount: Number(session.anrCount || 0),
+            rageTapCount: Number(session.rageTapCount || 0),
+            apiErrorCount: Number(session.apiErrorCount || 0),
+            apiTotalCount: Number(session.apiTotalCount || 0),
+            apiAvgResponseMs: Number(session.apiAvgResponseMs || 0),
+        }));
         type HealthStatus = 'healthy' | 'degraded' | 'problematic';
-
-        const computeHealth = (s: (typeof sessionsWithMetrics)[0]): HealthStatus => {
-            const crashes = Number(s.crashCount || 0);
-            const anrs = Number(s.anrCount || 0);
-            const rageTaps = Number(s.rageTapCount || 0);
-            const apiErrors = Number(s.apiErrorCount || 0);
-            const apiTotal = Number(s.apiTotalCount || 0);
-            const apiLatency = Number(s.apiAvgResponseMs || 0);
-            const apiErrorRate = apiTotal > 0 ? (apiErrors / apiTotal) * 100 : 0;
-
-            if (crashes > 0 || anrs > 0) return 'problematic';
-            if (rageTaps >= 2 || apiErrorRate > 5 || apiLatency > 1000) return 'degraded';
-            return 'healthy';
-        };
-
-        // Health summary
         const healthSummary = { healthy: 0, degraded: 0, problematic: 0 };
-        const sessionHealthMap = new Map<string, HealthStatus>();
-
-        for (const s of sessionsWithMetrics) {
-            const health = computeHealth(s);
-            sessionHealthMap.set(s.id, health);
-            healthSummary[health]++;
-        }
 
         // Screen-level stats with observability signals
         type ScreenStats = {
@@ -3073,21 +3062,6 @@ router.get(
             hasReplay: boolean;
         };
         const screenStats: Record<string, ScreenStats> = {};
-
-        // Transition-level stats with failure signals
-        type TransitionStats = {
-            count: number;
-            apiErrors: number;
-            apiTotal: number;
-            latencySum: number;
-            rageTaps: number;
-            crashes: number;
-            anrs: number;
-            replayCount: number;
-            sampleSessionIds: string[];
-            replaySessionIds: string[];
-        };
-        const transitionStats: Record<string, TransitionStats> = {};
 
         // Entry/Exit breakdowns
         const entryCounts: Record<string, number> = {};
@@ -3116,17 +3090,16 @@ router.get(
         };
         const journeyMap: Record<string, JourneyStats> = {};
 
-        for (const s of sessionsWithMetrics) {
+        for (const s of journeySessions) {
             const screens = s.screensVisited || [];
-            const crashes = Number(s.crashCount || 0);
-            const anrs = Number(s.anrCount || 0);
-            const rageTaps = Number(s.rageTapCount || 0);
-            const apiErrors = Number(s.apiErrorCount || 0);
-            const apiTotal = Number(s.apiTotalCount || 0);
-            const apiLatency = Number(s.apiAvgResponseMs || 0);
-            const duration = Number(s.durationSeconds || 0);
-            const hasReplay = canOpenReplayFromSessionFields(s);
+            const { crashCount: crashes, anrCount: anrs, rageTapCount: rageTaps, apiErrorCount: apiErrors } = s;
+            const { duration, replayAvailable: hasReplay } = s;
             const hasError = crashes > 0 || anrs > 0 || apiErrors > 0;
+            const apiErrorRate = s.apiTotalCount > 0 ? (apiErrors / s.apiTotalCount) * 100 : 0;
+            const health: HealthStatus = crashes > 0 || anrs > 0 ? 'problematic'
+                : rageTaps >= 2 || apiErrorRate > 5 || s.apiAvgResponseMs > 1000 ? 'degraded'
+                : 'healthy';
+            healthSummary[health]++;
 
             // Time to failure metrics
             if (hasError && duration > 0) {
@@ -3159,46 +3132,6 @@ router.get(
                     screenStats[screen].sessionIds.push(s.id);
                 }
                 if (hasReplay) screenStats[screen].hasReplay = true;
-            }
-
-            // Process transitions
-            for (let i = 0; i < screens.length - 1; i++) {
-                const from = screens[i];
-                const to = screens[i + 1];
-                const key = `${from}→${to}`;
-
-                if (!transitionStats[key]) {
-                    transitionStats[key] = {
-                        count: 0,
-                        apiErrors: 0,
-                        apiTotal: 0,
-                        latencySum: 0,
-                        rageTaps: 0,
-                        crashes: 0,
-                        anrs: 0,
-                        replayCount: 0,
-                        sampleSessionIds: [],
-                        replaySessionIds: [],
-                    };
-                }
-                transitionStats[key].count++;
-                // Distribute metrics across transitions
-                const transitionShare = 1 / Math.max(1, screens.length - 1);
-                transitionStats[key].apiErrors += apiErrors * transitionShare;
-                transitionStats[key].apiTotal += apiTotal * transitionShare;
-                transitionStats[key].latencySum += apiLatency;
-                transitionStats[key].rageTaps += rageTaps * transitionShare;
-                transitionStats[key].crashes += crashes * transitionShare;
-                transitionStats[key].anrs += anrs * transitionShare;
-                if (!transitionStats[key].sampleSessionIds.includes(s.id) && transitionStats[key].sampleSessionIds.length < 20) {
-                    transitionStats[key].sampleSessionIds.push(s.id);
-                }
-                if (hasReplay) {
-                    transitionStats[key].replayCount++;
-                    if (!transitionStats[key].replaySessionIds.includes(s.id) && transitionStats[key].replaySessionIds.length < 10) {
-                        transitionStats[key].replaySessionIds.push(s.id);
-                    }
-                }
             }
 
             // Entry/Exit tracking
@@ -3238,37 +3171,6 @@ router.get(
                 }
             }
         }
-
-        // Build response
-        const flows = Object.entries(transitionStats)
-            .map(([key, stats]) => {
-                const [from, to] = key.split('→');
-                const apiErrorRate = stats.apiTotal > 0 ? (stats.apiErrors / stats.apiTotal) * 100 : 0;
-                const avgLatency = stats.count > 0 ? stats.latencySum / stats.count : 0;
-                const sampleSessionIds = stats.replaySessionIds.length > 0 ? stats.replaySessionIds : stats.sampleSessionIds;
-
-                // Compute transition health
-                let health: HealthStatus = 'healthy';
-                if (stats.crashes > 0 || stats.anrs > 0) health = 'problematic';
-                else if (stats.rageTaps >= 2 || apiErrorRate > 5 || avgLatency > 1000) health = 'degraded';
-
-                return {
-                    from,
-                    to,
-                    count: stats.count,
-                    apiErrors: Math.round(stats.apiErrors),
-                    apiErrorRate: Math.round(apiErrorRate * 10) / 10,
-                    avgApiLatencyMs: Math.round(avgLatency),
-                    rageTapCount: Math.round(stats.rageTaps),
-                    crashCount: Math.round(stats.crashes),
-                    anrCount: Math.round(stats.anrs),
-                    health,
-                    replayCount: stats.replayCount,
-                    sampleSessionIds: sampleSessionIds.slice(0, 6),
-                };
-            })
-            .sort((a, b) => b.count - a.count)
-            .slice(0, 50);
 
         const allJourneys = Object.entries(journeyMap).map(([path, stats]) => {
             const failureScore = stats.crashes * 5 + stats.anrs * 4 + stats.apiErrors * 2 + stats.rageTaps;
@@ -3390,20 +3292,10 @@ router.get(
         const result = {
             healthSummary,
             positionedGraph: buildPositionedJourneyGraph(
-                sessionsWithMetrics.map((session) => ({
-                    id: session.id,
-                    screensVisited: session.screensVisited,
-                    replayAvailable: canOpenReplayFromSessionFields(session),
-                    crashCount: Number(session.crashCount || 0),
-                    anrCount: Number(session.anrCount || 0),
-                    rageTapCount: Number(session.rageTapCount || 0),
-                    apiErrorCount: Number(session.apiErrorCount || 0),
-                    apiTotalCount: Number(session.apiTotalCount || 0),
-                    apiAvgResponseMs: Number(session.apiAvgResponseMs || 0),
-                })),
+                journeySessions,
                 configuredHappyPath?.path || happyPathJourney?.path || null,
             ),
-            flows,
+            flows: await buildJourneyFlows(journeySessions),
             problematicJourneys,
             happyPathJourney,
             configuredHappyPath,
