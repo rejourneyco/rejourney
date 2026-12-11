@@ -82,6 +82,7 @@ const RELATIVE_TIME_FIELD_RE = /(duration|elapsed|offset|latency|timeout|interva
 const EPOCH_MS_FIELD_RE = /(?:^|[_-])(?:timestamp|time|date)s?(?:ms)?$|(?:^|[_-])(?:started|ended|created|updated|saved|captured|observed|reported|occurred|detected|received|sent|firstseen|lastseen|lastoccurred)at(?:ms)?$/i;
 const MIN_EPOCH_MS = 10_000_000_000;
 const NATIVE_CLOCK_SCAN_MIN_BYTES = 32 * 1024;
+const NATIVE_COMPRESSED_EVENT_VERIFY_MIN_BYTES = 1024;
 const NATIVE_JSON_OUTPUT_LIMIT = 256 * 1024 * 1024;
 const gunzipAsync = promisify(gunzip);
 const gzipAsync = promisify(gzip);
@@ -297,12 +298,20 @@ async function normalizeStoredPayload(params: ClockNormalizationInput, inspectFo
     const input = { ...params, serverNow };
     let raw: Buffer | undefined;
     let mayHaveFutureTimestamp = true;
-    if (Math.max(data.length, expandedSizeHint) >= NATIVE_CLOCK_SCAN_MIN_BYTES) {
+    const largeArtifact = Math.max(data.length, expandedSizeHint) >= NATIVE_CLOCK_SCAN_MIN_BYTES;
+    // Compressed event batches benefit from a single native task even when
+    // the expanded JSON is small. Noncanonical events still use the JS parser.
+    const smallCompressedEvents = compressed && inspectFor === 'events'
+        && expandedSizeHint >= NATIVE_COMPRESSED_EVENT_VERIFY_MIN_BYTES
+        && process.env.RJ_NATIVE_SMALL_COMPRESSED_EVENT_VERIFY !== 'false';
+    if (largeArtifact || smallCompressedEvents) {
         const threshold = serverNow.getTime() + MAX_FUTURE_CLIENT_CLOCK_SKEW_MS;
         const safeToSkipCorrection = Boolean(inspectFor)
             && !extractSessionClockMetadata(params.session)?.clamped
             && (!params.session.startedAt || new Date(params.session.startedAt).getTime() <= threshold);
-        const native = inspectNativeIngestJsonArtifact(data, NATIVE_JSON_OUTPUT_LIMIT, threshold, safeToSkipCorrection ? inspectFor : undefined);
+        const native = largeArtifact || safeToSkipCorrection
+            ? inspectNativeIngestJsonArtifact(data, NATIVE_JSON_OUTPUT_LIMIT, threshold, safeToSkipCorrection ? inspectFor : undefined)
+            : undefined;
         if (native) {
             try {
                 const inspected = await native;
