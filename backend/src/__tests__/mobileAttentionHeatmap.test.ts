@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import * as nativeArtifacts from '../services/nativeArtifactProcessing.js';
 import { buildMobileAttentionHeatmap, type MobileHierarchySnapshot } from '../utils/mobileAttentionHeatmap.js';
 
 const hierarchy = (
@@ -52,6 +53,47 @@ const containerNode = (
 });
 
 describe('mobileAttentionHeatmap', () => {
+    it('preserves hotspots and dwell across Rust interval batches and hierarchy changes', async () => {
+        const timestamp = 10_000;
+        const changedAt = timestamp + 148 * 400;
+        const inputs = [{
+            platform: 'ios',
+            events: [
+                { type: 'touch', timestamp: timestamp + 1_337, screenName: 'Home', x: 150, y: 150 },
+                { type: 'gesture', gestureType: 'scroll', timestamp: changedAt + 200, screenName: 'Home' },
+                { type: 'touch', timestamp: changedAt + 1_337, screenName: 'Home', x: 230, y: 580 },
+            ],
+            hierarchySnapshots: [
+                hierarchy(timestamp, [buttonNode(20, 100, 350, 240), textNode(20, 520, 325, 140, 30)]),
+                hierarchy(changedAt, [imageNode(20, 100, 350, 240), buttonNode(20, 520, 325, 140)]),
+            ],
+            screenshotTimestamps: Array.from({ length: 158 }, (_, index) => timestamp + index * 400),
+        }];
+        const score = vi.spyOn(nativeArtifacts, 'scoreNativeMobileAttentionGrid');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            vi.stubEnv('RJ_NATIVE_ATTENTION_GRID', 'false');
+            const reference = await buildMobileAttentionHeatmap(inputs, {}, null, 'Home');
+            expect(score).not.toHaveBeenCalled();
+
+            vi.stubEnv('RJ_NATIVE_ATTENTION_GRID', 'true');
+            const result = await buildMobileAttentionHeatmap(inputs, {}, null, 'Home');
+            expect(score).toHaveBeenCalledTimes(3);
+            for (const call of score.mock.results) {
+                if (call.value) expect(await call.value).toBeDefined();
+            }
+            expect(result.hotspots.length).toBeGreaterThan(0);
+            expect(result).toEqual(reference);
+
+            score.mockRejectedValueOnce(new Error('Rust scorer unavailable'));
+            expect(await buildMobileAttentionHeatmap(inputs, {}, null, 'Home')).toEqual(reference);
+        } finally {
+            score.mockRestore();
+            vi.unstubAllEnvs();
+            vi.useRealTimers();
+        }
+    });
+
     it('preserves the visible result when Rust scores dense touch windows', async () => {
         const timestamp = 10_000;
         const events = Array.from({ length: 18 }, (_, index) => ({
@@ -74,6 +116,7 @@ describe('mobileAttentionHeatmap', () => {
         vi.useFakeTimers({ toFake: ['Date'] });
         vi.setSystemTime(now);
         try {
+            vi.stubEnv('RJ_NATIVE_ATTENTION_GRID', 'false');
             vi.stubEnv('RJ_NATIVE_ATTENTION_TOUCH', 'false');
             const reference = await buildMobileAttentionHeatmap(inputs, {}, null, 'Home');
             vi.stubEnv('RJ_NATIVE_ATTENTION_TOUCH', 'true');
