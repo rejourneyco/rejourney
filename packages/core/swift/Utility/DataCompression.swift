@@ -97,6 +97,24 @@ private func streamReplayFrames(_ frames: [(Data, UInt64)], sessionEpoch: UInt64
     return rustGzipData(rejourney_rust_frame_encoder_finish(encoder))
 }
 
+/// Compress already serialized event objects and their device metadata as one batch.
+func gzipSerializedTelemetry(_ events: [Data], deviceInfo: Data) -> Data? {
+    guard let encoder = rejourney_rust_telemetry_encoder_new() else { return nil }
+    for event in events {
+        let accepted = event.withUnsafeBytes { bytes in
+            rejourney_rust_telemetry_encoder_push(encoder, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+        }
+        if !accepted {
+            rejourney_rust_telemetry_encoder_free(encoder)
+            return nil
+        }
+    }
+    let encoded = deviceInfo.withUnsafeBytes { bytes in
+        rejourney_rust_telemetry_encoder_finish(encoder, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+    }
+    return rustGzipData(encoded)
+}
+
 private func frameOffset(_ timestamp: UInt64, sessionEpoch: UInt64) -> UInt64 {
     timestamp >= sessionEpoch ? timestamp - sessionEpoch : 0
 }
