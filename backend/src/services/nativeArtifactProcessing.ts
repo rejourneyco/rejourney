@@ -102,6 +102,7 @@ type ReplayNativeBinding = {
     encodeSessionCsv?: (packed: Buffer, columns: number, rows: number) => Promise<Buffer | null>;
     hashResearchIdentifiers?: (secret: Buffer, messages: string[]) => Promise<Buffer>;
     accumulateWebAttention?: (signals: Float64Array, readCells: Float64Array, normalizer: number) => Promise<WebAttentionSurface>;
+    inferTimelineRageTaps?: (commands: Float64Array, windowMs: number, radius: number, threshold: number) => Uint32Array | null;
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
     projectSdkEvents?: (input: Buffer) => Promise<string | null>;
@@ -324,6 +325,10 @@ export function rasterizeNativeMobileAttentionAreas(
     height: number,
 ): Promise<MobileAttentionRaster> | undefined {
     return loadBinding()?.rasterizeMobileAttentionAreas?.(areas, width, height);
+}
+
+export function getNativeTimelineRageTapInference(): ReplayNativeBinding['inferTimelineRageTaps'] {
+    return loadBinding()?.inferTimelineRageTaps;
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {

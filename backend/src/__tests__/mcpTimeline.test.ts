@@ -2,7 +2,8 @@
  * Timeline normalisation (ported from routes/sessions.ts), condensation and
  * moment detection. All pure functions.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as nativeArtifacts from '../services/nativeArtifactProcessing.js';
 import { SLOW_REQUEST_MS, TIMELINE_EVENT_TYPES, condenseTimeline } from '../mcp/timeline/condense.js';
 import type { CondensedTimelineEvent } from '../mcp/timeline/condense.js';
 import {
@@ -113,6 +114,46 @@ describe('normalizeTimelineEvents', () => {
         for (const extra of cases) {
             const events = normalizeTimelineEvents([tapAt(0, 100, 100, extra), tapAt(300, 100, 100, extra), tapAt(600, 100, 100, extra)], START, END).normalizedEvents;
             expect(events.some((event) => event.type === 'rage_tap'), JSON.stringify(extra)).toBe(false);
+        }
+    });
+
+    it('matches JavaScript inference for large replay timelines and survives native failure', () => {
+        const input = Array.from({ length: 420 }, (_, index) => {
+            const offset = index * 2000;
+            return [
+                tapAt(offset, 100, 150),
+                tapAt(offset + 220, 105, 147),
+                tapAt(offset + 420, 102, 150, index % 17 === 0 ? { gameplayId: 'game' } : {}),
+                ...(index % 3 === 0 ? [{
+                    id: `recorded-${index}`, type: 'gesture', gestureType: 'rage_tap',
+                    timestamp: START + offset + 700,
+                    touches: [{ x: 100, y: 150, timestamp: START + offset + 180 }],
+                }] : []),
+            ];
+        }).flat();
+        const getInference = vi.spyOn(nativeArtifacts, 'getNativeTimelineRageTapInference');
+        const normalize = () => normalizeTimelineEvents(input, START, START + 900_000).normalizedEvents;
+        try {
+            vi.stubEnv('RJ_NATIVE_TIMELINE_RAGE', 'false');
+            const reference = normalize();
+            expect(getInference).not.toHaveBeenCalled();
+            expect(reference.filter((event) => event.properties?.inferred).length).toBeGreaterThan(200);
+
+            vi.stubEnv('RJ_NATIVE_TIMELINE_RAGE', 'true');
+            const actual = getInference();
+            if (actual) {
+                const compute = vi.fn(actual);
+                getInference.mockReturnValue(compute);
+                expect(normalize()).toEqual(reference);
+                expect(compute).toHaveBeenCalledOnce();
+                expect(compute.mock.results[0]?.value).toBeInstanceOf(Uint32Array);
+            }
+
+            getInference.mockReturnValue(() => { throw new Error('native inference unavailable'); });
+            expect(normalize()).toEqual(reference);
+        } finally {
+            getInference.mockRestore();
+            vi.unstubAllEnvs();
         }
     });
 

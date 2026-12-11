@@ -20,32 +20,14 @@
 
 import { resolveAnrStackTrace } from '../../services/anrStack.js';
 import { normalizeReplayEventPayload } from '../../services/replayEventPayload.js';
-import { isGameplayTelemetryEvent } from '../../utils/gameplayIntervals.js';
 import {
-    MOBILE_RAGE_TAP_THRESHOLD,
-    getFirstTouchPointFromTelemetryEvent,
-    getFrustrationTapKind,
-    isKeyboardAreaTelemetryEvent,
-    registerTapForMobileRageInference,
-} from '../../utils/mobileFrustration.js';
-import type { MobileTapPoint } from '../../utils/mobileFrustration.js';
+    synthesizeTimelineRageTaps as synthesizeRageTapEvents,
+    type NormalizedTimelineEvent,
+} from '../../utils/replayTimelineRageTaps.js';
+
+export { synthesizeTimelineRageTaps as synthesizeRageTapEvents, type NormalizedTimelineEvent } from '../../utils/replayTimelineRageTaps.js';
 
 export type RawEvent = any;
-
-export interface NormalizedTimelineEvent {
-    [key: string]: any;
-    id: string;
-    type: string;
-    /** Epoch milliseconds. */
-    timestamp: number;
-    payload: any;
-    properties: any | null;
-    gestureType: string | null;
-    targetLabel: string | null;
-    touches: any[] | null;
-    frustrationKind: string | null;
-    screen: string | null;
-}
 
 export type TimestampCoercer = (raw: unknown, fallbackMs: number) => number;
 
@@ -75,85 +57,6 @@ export function createTimestampCoercer(sessionStartMs: number, sessionEndMs: num
 
         return Math.round(n * 1000);
     };
-}
-
-function isTapLikeTimelineEvent(event: any): boolean {
-    const type = (event?.type || '').toString().toLowerCase();
-    const gestureType = (event?.gestureType || event?.properties?.gestureType || event?.payload?.gestureType || '').toString().toLowerCase();
-
-    return (type === 'touch' || type === 'tap' || type === 'click' || type === 'gesture') &&
-        (gestureType === 'tap' || gestureType === 'single_tap' || gestureType === 'double_tap');
-}
-
-/**
- * Older SDKs upload plain taps only. Three nearby taps within a second become
- * an inferred rage-tap marker, unless the SDK already sent an explicit one for
- * the same spot and moment.
- */
-export function synthesizeRageTapEvents(normalizedEvents: NormalizedTimelineEvent[]): NormalizedTimelineEvent[] {
-    const explicitRagePoints = normalizedEvents
-        .filter((event) => getFrustrationTapKind(event) === 'rage_tap')
-        .map((event) => getFirstTouchPointFromTelemetryEvent(event))
-        .filter((point): point is MobileTapPoint => Boolean(point));
-
-    const recentTaps: MobileTapPoint[] = [];
-    const synthetic: NormalizedTimelineEvent[] = [];
-
-    for (const event of normalizedEvents) {
-        const frustrationKind = getFrustrationTapKind(event);
-        if (frustrationKind) {
-            recentTaps.length = 0;
-            continue;
-        }
-        if (!isTapLikeTimelineEvent(event)) continue;
-        if (event?.rageEligible === false || event?.properties?.rageEligible === false || event?.payload?.rageEligible === false) {
-            recentTaps.length = 0;
-            continue;
-        }
-        if (isGameplayTelemetryEvent(event)) {
-            recentTaps.length = 0;
-            continue;
-        }
-        if (isKeyboardAreaTelemetryEvent(event)) {
-            recentTaps.length = 0;
-            continue;
-        }
-
-        const tap = getFirstTouchPointFromTelemetryEvent(event);
-        if (!tap) continue;
-        const isRageTap = registerTapForMobileRageInference(recentTaps, tap);
-        if (!isRageTap) continue;
-
-        const alreadyHasExplicitMarker = explicitRagePoints.some((point) => (
-            Math.abs(point.timestamp - tap.timestamp) <= 1000 &&
-            Math.hypot(point.x - tap.x, point.y - tap.y) <= 50
-        ));
-        if (alreadyHasExplicitMarker) continue;
-
-        synthetic.push({
-            ...event,
-            id: `inferred_rage_${event.id || synthetic.length}_${tap.timestamp}`,
-            type: 'rage_tap',
-            name: event.name || 'Rage Tap',
-            gestureType: 'rage_tap',
-            frustrationKind: 'rage_tap',
-            x: tap.x,
-            y: tap.y,
-            count: MOBILE_RAGE_TAP_THRESHOLD,
-            touches: [{ x: tap.x, y: tap.y, timestamp: tap.timestamp }],
-            timestamp: tap.timestamp,
-            properties: {
-                ...(event.properties || {}),
-                inferred: true,
-                compatibility: 'mobile_tap_cluster',
-                gestureType: 'rage_tap',
-                frustrationKind: 'rage_tap',
-                count: MOBILE_RAGE_TAP_THRESHOLD,
-            },
-        });
-    }
-
-    return synthetic;
 }
 
 export function normalizeTimelineEvents(
