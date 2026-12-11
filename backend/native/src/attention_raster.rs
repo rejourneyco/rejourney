@@ -17,12 +17,14 @@ pub struct MobileAttentionRaster {
     pub aoi_exposure: Float64Array,
     pub saliency: Float64Array,
     pub suppression: Float64Array,
+    pub normalized: bool,
 }
 
 pub struct RasterizeMobileAttention {
     areas: Float64Array,
     width: f64,
     height: f64,
+    normalize: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -56,6 +58,15 @@ fn axis(
             overlap: (end.min(start + tile_size) - origin.max(start)).max(0.0),
             distance_squared: normalized * normalized,
         };
+    }
+}
+
+fn normalize_signal(signal: &mut [f64]) {
+    let max = signal.iter().copied().fold(0.0, f64::max);
+    if max > 0.0 {
+        for value in signal {
+            *value /= max;
+        }
     }
 }
 
@@ -156,12 +167,17 @@ impl Task for RasterizeMobileAttention {
                 }
             }
         }
+        if self.normalize {
+            normalize_signal(&mut saliency);
+            normalize_signal(&mut suppression);
+        }
         Ok(MobileAttentionRaster {
             candidates: candidates.indices.into(),
             exposure: exposure.into(),
             aoi_exposure: aoi_exposure.into(),
             saliency: saliency.into(),
             suppression: suppression.into(),
+            normalized: self.normalize,
         })
     }
 
@@ -175,10 +191,12 @@ pub fn rasterize_mobile_attention_areas(
     areas: Float64Array,
     width: f64,
     height: f64,
+    normalize: Option<bool>,
 ) -> AsyncTask<RasterizeMobileAttention> {
     AsyncTask::new(RasterizeMobileAttention {
         areas,
         width,
         height,
+        normalize: normalize.unwrap_or(false),
     })
 }

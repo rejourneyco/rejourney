@@ -94,6 +94,7 @@ type MobileAttentionRaster = {
     aoiExposure: Float64Array;
     saliency: Float64Array;
     suppression: Float64Array;
+    normalized?: boolean;
 };
 
 type ReplayNativeBinding = {
@@ -112,7 +113,7 @@ type ReplayNativeBinding = {
         radius: number,
     ) => Promise<Float64Array>;
     scoreMobileAttentionGrid?: (input: NativeAttentionGridInput) => Promise<NativeAttentionGridState>;
-    rasterizeMobileAttentionAreas?: (areas: Float64Array, width: number, height: number) => Promise<MobileAttentionRaster>;
+    rasterizeMobileAttentionAreas?: (areas: Float64Array, width: number, height: number, normalize?: boolean) => Promise<MobileAttentionRaster>;
     extractScreenshotArchive(input: Buffer, maxOutputBytes: number): Promise<NativeScreenshotArchive>;
     summarizeBinaryScreenshotArchive?: (input: Buffer, maxOutputBytes: number) => Promise<BinaryScreenshotSummary | null>;
     inspectIngestJsonArtifact?: (
@@ -219,8 +220,9 @@ export function rasterizeNativeMobileAttentionAreas(
     areas: Float64Array,
     width: number,
     height: number,
+    normalize?: boolean,
 ): Promise<MobileAttentionRaster> | undefined {
-    return loadBinding()?.rasterizeMobileAttentionAreas?.(areas, width, height);
+    return loadBinding()?.rasterizeMobileAttentionAreas?.(areas, width, height, normalize);
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
