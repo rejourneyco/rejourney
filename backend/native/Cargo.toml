@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+maxminddb = "0.31"
 memchr = "2"
 napi = { version = "3", default-features = false, features = ["napi8"] }
 napi-derive = "3"

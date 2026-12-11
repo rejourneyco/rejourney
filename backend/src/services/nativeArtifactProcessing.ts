@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
 import { logger } from '../logger.js';
+import type { MmdbGeoData } from './geoIpMmdb.js';
 
 type ArchiveEntry = {
     name?: string;
@@ -63,6 +64,7 @@ type NativeNetworkRollup = {
 };
 
 type ReplayNativeBinding = {
+    lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
     summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
     decodeResearchJpegFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer | null>;
@@ -85,6 +87,11 @@ type ReplayNativeBinding = {
         verification?: number,
     ) => Promise<InspectedJsonArtifact>;
 };
+
+export function lookupNativeGeoIp(databasePath: string, ip: string): Promise<Partial<MmdbGeoData> | null> | undefined {
+    if (process.env.RJ_NATIVE_GEOIP === 'false') return undefined;
+    return loadBinding()?.lookupGeoIp?.(databasePath, ip);
+}
 
 let binding: ReplayNativeBinding | null | undefined;
 

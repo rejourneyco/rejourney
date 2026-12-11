@@ -3,6 +3,7 @@ mod attention;
 mod clock_scan;
 mod event_summary;
 mod feature_grid;
+mod geoip;
 mod hierarchy_summary;
 mod network_rollup;
 mod research_archive;
@@ -16,6 +17,40 @@ use napi::{
     bindgen_prelude::{AsyncTask, Buffer},
 };
 use napi_derive::napi;
+
+#[napi(object)]
+pub struct GeoIpLookup {
+    pub country_code: Option<String>,
+    pub city: Option<String>,
+    pub region: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub timezone: Option<String>,
+}
+
+pub struct LookupGeoIp {
+    database_path: String,
+    ip: String,
+}
+
+impl Task for LookupGeoIp {
+    type Output = Option<GeoIpLookup>;
+    type JsValue = Option<GeoIpLookup>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        geoip::lookup(std::path::Path::new(&self.database_path), &self.ip)
+            .map_err(|error| Error::from_reason(error.to_string()))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi]
+pub fn lookup_geo_ip(database_path: String, ip: String) -> AsyncTask<LookupGeoIp> {
+    AsyncTask::new(LookupGeoIp { database_path, ip })
+}
 
 pub struct ProjectWebAttention(Buffer);
 
