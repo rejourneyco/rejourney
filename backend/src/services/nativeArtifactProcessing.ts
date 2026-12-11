@@ -100,6 +100,7 @@ type ReplayNativeBinding = {
     gzipArtifactTar?: (files: { name: string; data: Buffer }[]) => Promise<Buffer>;
     buildResearchZip?: (files: { name: string; buffer: Buffer }[], store: boolean) => Promise<Buffer>;
     buildChunkedResearchZip?: (files: { name: string; chunks: Buffer[] }[], store: boolean) => Promise<Buffer>;
+    buildResearchArchives?: (files: { name: string; chunks: Buffer[] }[], gzipNames: string[]) => Promise<{ zip: Buffer; gzips: Buffer[] }>;
     computeMobileAttentionTouchScores?: (
         tiles: Uint32Array,
         touches: Float64Array,
@@ -277,23 +278,37 @@ function researchArchiveBytes(input: ResearchArchiveInput): number {
     return Array.isArray(input) ? input.reduce((sum, chunk) => sum + chunk.length, 0) : input.length;
 }
 
+function canBuildNativeResearchZip(files: ResearchZipEntry[], maxBytes: number): boolean {
+    if (process.env.RJ_NATIVE_RESEARCH_ZIP === 'false' || files.length > 16_384) return false;
+    const bytes = files.reduce((sum, file) => sum + researchArchiveBytes(file.buffer), 0);
+    if (bytes < 128 * 1024 || bytes > maxBytes) return false;
+    return !files.some(({ name }) => name.includes('\\') || name.startsWith('/') || name.split('/').includes('..'));
+}
+
+function researchZipChunks({ name, buffer }: ResearchZipEntry): { name: string; chunks: Buffer[] } {
+    return { name, chunks: Array.isArray(buffer) ? buffer : [buffer] };
+}
+
 export function buildNativeResearchZip(
     files: ResearchZipEntry[],
     store: boolean,
 ): Promise<Buffer> | undefined {
-    if (process.env.RJ_NATIVE_RESEARCH_ZIP === 'false') return undefined;
-    const bytes = files.reduce((sum, file) => sum + researchArchiveBytes(file.buffer), 0);
-    if (bytes < 128 * 1024 || bytes > 256 * 1024 * 1024 || files.length > 16_384) return undefined;
-    if (files.some(({ name }) => name.includes('\\') || name.startsWith('/') || name.split('/').includes('..'))) return undefined;
-
+    if (!canBuildNativeResearchZip(files, NATIVE_ARTIFACT_OUTPUT_LIMIT)) return undefined;
     const addon = loadBinding();
     if (files.every((file): file is { name: string; buffer: Buffer } => Buffer.isBuffer(file.buffer))) {
         return addon?.buildResearchZip?.(files, store);
     }
-    return addon?.buildChunkedResearchZip?.(
-        files.map(({ name, buffer }) => ({ name, chunks: Array.isArray(buffer) ? buffer : [buffer] })),
-        store,
-    );
+    return addon?.buildChunkedResearchZip?.(files.map(researchZipChunks), store);
+}
+
+export function buildNativeResearchArchives(
+    files: ResearchZipEntry[],
+    gzipNames: string[],
+): Promise<{ zip: Buffer; gzips: Buffer[] }> | undefined {
+    // Large exports have lower peak memory when the chunked writers run separately.
+    if (process.env.RJ_NATIVE_RESEARCH_GZIP === 'false'
+        || !canBuildNativeResearchZip(files, 16 * 1024 * 1024)) return undefined;
+    return loadBinding()?.buildResearchArchives?.(files.map(researchZipChunks), gzipNames);
 }
 
 export function compressNativeResearchGzip(input: ResearchArchiveInput): Promise<Buffer> | undefined {

@@ -1,5 +1,9 @@
-use std::io::{Cursor, Write};
-use zip::{CompressionMethod, ZipWriter, result::ZipResult, write::SimpleFileOptions};
+use std::io::{self, Cursor, Write};
+use zip::{
+    CompressionMethod, ZipArchive, ZipWriter,
+    result::{ZipError, ZipResult},
+    write::SimpleFileOptions,
+};
 
 pub(crate) fn create_zip<'a, Chunks>(
     files: impl IntoIterator<Item = (&'a str, Chunks)>,
@@ -26,11 +30,78 @@ where
     Ok(archive.finish()?.into_inner())
 }
 
+/// Wrap the DEFLATE payload of each requested ZIP entry as one GZIP member.
+pub(crate) fn gzip_zip_entries(zip: &[u8], names: &[String]) -> ZipResult<Vec<Vec<u8>>> {
+    // Default DEFLATE, no optional fields, no timestamp, and unknown OS.
+    const HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    let mut archive = ZipArchive::new(Cursor::new(zip))?;
+    let mut gzip_files = Vec::with_capacity(names.len());
+    for name in names {
+        let index = archive.index_for_name(name).ok_or(ZipError::FileNotFound)?;
+        let entry = archive.by_index_raw(index)?;
+        if entry.compression() != CompressionMethod::Deflated || entry.encrypted() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ZIP entry is not plain DEFLATE",
+            )
+            .into());
+        }
+        let Some(deflate) = entry
+            .data_start()
+            .and_then(|offset| usize::try_from(offset).ok())
+            .zip(usize::try_from(entry.compressed_size()).ok())
+            .and_then(|(start, size)| zip.get(start..start.checked_add(size)?))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ZIP entry data is out of range",
+            )
+            .into());
+        };
+        let size = u32::try_from(entry.size()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ZIP entry exceeds GZIP size budget",
+            )
+        })?;
+        let mut gzip = Vec::with_capacity(HEADER.len() + deflate.len() + 8);
+        gzip.extend_from_slice(&HEADER);
+        gzip.extend_from_slice(deflate);
+        gzip.extend_from_slice(&entry.crc32().to_le_bytes());
+        gzip.extend_from_slice(&size.to_le_bytes());
+        gzip_files.push(gzip);
+    }
+    Ok(gzip_files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
-    use zip::ZipArchive;
+
+    #[test]
+    fn wraps_deflated_entries_in_requested_order_with_valid_gzip_trailers() {
+        let data = b"replay entry with UTF-8: \xF0\x9F\x8E\xAE".repeat(1000);
+        let other = b"another entry";
+        let zip = create_zip(
+            [
+                ("data.jsonl", data.chunks(4096)),
+                ("other.jsonl", other.chunks(4096)),
+            ],
+            false,
+        )
+        .unwrap();
+        let names = ["other.jsonl".to_owned(), "data.jsonl".to_owned()];
+        let gzips = gzip_zip_entries(&zip, &names).unwrap();
+        assert_eq!(gzips.len(), 2);
+        for (gzip, expected) in gzips.iter().zip([other.as_slice(), &data]) {
+            assert_eq!(
+                crate::archive::inflate_gzip(gzip, expected.len() as u32).unwrap(),
+                expected
+            );
+        }
+        assert!(gzip_zip_entries(&zip, &["missing.jsonl".to_owned()]).is_err());
+    }
 
     #[test]
     fn preserves_archive_entry_bytes() {

@@ -260,6 +260,22 @@ describe('research lake anonymized payload shape', () => {
         }
     });
 
+    it('builds companion GZIP files in the requested order from a research ZIP', async () => {
+        const first = Buffer.from('{"event":"start"}\n'.repeat(9000));
+        const second = Buffer.from('{"event":"finish"}\n');
+        const [zip, secondGzip, firstGzip] = await __researchLakeTestInternals.createResearchArchives(
+            [
+                { name: 'manifest.json', buffer: Buffer.from('{}') },
+                { name: 'events.jsonl', buffer: [first.subarray(0, 65_536), first.subarray(65_536)] },
+                { name: 'sdk_events.jsonl', buffer: second },
+            ],
+            ['sdk_events.jsonl', 'events.jsonl'],
+        );
+        expect(zip.readUInt32LE(0)).toBe(0x04034b50);
+        expect(gunzipSync(secondGzip).equals(second)).toBe(true);
+        expect(gunzipSync(firstGzip).equals(first)).toBe(true);
+    });
+
     it('uses deterministic standard JPEG paths inside V2 screenshot ZIPs', () => {
         expect(__researchLakeTestInternals.v2ScreenshotArchiveEntry(7, 1234))
             .toBe('frames/frame-000007-000001234ms.jpg');

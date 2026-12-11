@@ -1,4 +1,5 @@
 import {
+    buildNativeResearchArchives,
     buildNativeResearchZip,
     compressNativeResearchGzip,
     decodeNativeResearchJpegFeatureGrid,
@@ -494,6 +495,30 @@ async function createZipArchiveBuffer(
         }
         archive.finalize();
     });
+}
+
+async function createResearchArchives(
+    files: ResearchZipEntry[],
+    gzipNames: string[],
+): Promise<[Buffer, ...Buffer[]]> {
+    const native = buildNativeResearchArchives(files, gzipNames);
+    if (native) {
+        try {
+            const { zip, gzips } = await native;
+            return [zip, ...gzips];
+        } catch (err) {
+            logger.warn({ err }, 'Rust shared archive writer failed; using separate GZIP and ZIP writers');
+        }
+    }
+
+    return Promise.all([
+        createZipArchiveBuffer(files),
+        ...gzipNames.map((name) => {
+            const entry = files.find((file) => file.name === name);
+            if (!entry) throw new Error(`Research ZIP entry missing: ${name}`);
+            return gzipBuffer(entry.buffer);
+        }),
+    ]);
 }
 
 async function putResearchObject(key: string, body: Buffer, contentType: string): Promise<void> {
@@ -5151,19 +5176,10 @@ async function processInteractionJob(
         { name: 'ui_skeleton.jsonl', buffer: uiSkeletonJsonl },
         { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonl },
     ];
-    const [
-        interactionsBuf,
-        uiFramesBuf,
-        uiSkeletonBuf,
-        sdkEventsBuf,
-        zipBuffer,
-    ] = await Promise.all([
-        gzipBuffer(interactionsJsonl),
-        gzipBuffer(uiFramesJsonl),
-        gzipBuffer(uiSkeletonJsonl),
-        gzipBuffer(sdkEventsJsonl),
-        createZipArchiveBuffer(zipFiles),
-    ]);
+    const [zipBuffer, interactionsBuf, uiFramesBuf, uiSkeletonBuf, sdkEventsBuf] = await createResearchArchives(
+        zipFiles,
+        ['interactions.jsonl', 'ui_frames.jsonl', 'ui_skeleton.jsonl', SDK_EVENTS_ZIP_ENTRY_NAME],
+    );
     await putResearchObjects([
         { key: `${basePath}/manifest.json`, body: manifestBuf, contentType: 'application/json' },
         { key: `${basePath}/quality.json`, body: qualityBuf, contentType: 'application/json' },
@@ -5297,11 +5313,10 @@ async function processBehavioralJob(
         { name: 'labels.json', buffer: labelsBuf },
         { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonl },
     ];
-    const [eventsBuf, sdkEventsBuf, zipBuffer] = await Promise.all([
-        gzipBuffer(eventsJsonl),
-        gzipBuffer(sdkEventsJsonl),
-        createZipArchiveBuffer(zipFiles),
-    ]);
+    const [zipBuffer, eventsBuf, sdkEventsBuf] = await createResearchArchives(
+        zipFiles,
+        ['events.jsonl', SDK_EVENTS_ZIP_ENTRY_NAME],
+    );
     await putResearchObjects([
         { key: `${basePath}/manifest.json`, body: manifestBuf, contentType: 'application/json' },
         { key: `${basePath}/quality.json`, body: qualityBuf, contentType: 'application/json' },
@@ -5825,6 +5840,7 @@ async function processV2InteractionJob(
     const frameIndexJsonl = encodeJsonl(exportedFrameIndex);
     const sdkEventsJsonl = encodeJsonl(sdkTimeline.rows);
     const [
+        zipBuffer,
         interactionsBuf,
         uiFramesBuf,
         uiSkeletonBuf,
@@ -5832,16 +5848,8 @@ async function processV2InteractionJob(
         flowEdgesBuf,
         frameIndexBuf,
         sdkEventsBuf,
-        zipBuffer,
-    ] = await Promise.all([
-        gzipBuffer(interactionsJsonl),
-        gzipBuffer(uiFramesJsonl),
-        gzipBuffer(uiSkeletonJsonl),
-        gzipBuffer(screenVersionsJsonl),
-        gzipBuffer(flowEdgesJsonl),
-        gzipBuffer(frameIndexJsonl),
-        gzipBuffer(sdkEventsJsonl),
-        createZipArchiveBuffer([
+    ] = await createResearchArchives(
+        [
             { name: 'manifest.json', buffer: manifestBuf },
             { name: 'quality.json', buffer: qualityBuf },
             { name: 'interactions.jsonl', buffer: interactionsJsonl },
@@ -5851,8 +5859,17 @@ async function processV2InteractionJob(
             { name: 'flow_edges.jsonl', buffer: flowEdgesJsonl },
             { name: 'frame_index.jsonl', buffer: frameIndexJsonl },
             { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonl },
-        ]),
-    ]);
+        ],
+        [
+            'interactions.jsonl',
+            'ui_frames.jsonl',
+            'ui_skeleton.jsonl',
+            'screen_versions.jsonl',
+            'flow_edges.jsonl',
+            'frame_index.jsonl',
+            SDK_EVENTS_ZIP_ENTRY_NAME,
+        ],
+    );
     await putResearchObjects([
         { key: `${basePath}/manifest.json`, body: manifestBuf, contentType: 'application/json' },
         { key: `${basePath}/quality.json`, body: qualityBuf, contentType: 'application/json' },
@@ -5975,18 +5992,17 @@ async function processV2BehavioralJob(
     const metricsBuf = jsonBuffer(metrics);
     const labelsBuf = jsonBuffer(labels);
     const sdkEventsJsonl = encodeJsonl(sdkTimeline.rows);
-    const [eventsBuf, sdkEventsBuf, zipBuffer] = await Promise.all([
-        gzipBuffer(eventsJsonl),
-        gzipBuffer(sdkEventsJsonl),
-        createZipArchiveBuffer([
+    const [zipBuffer, eventsBuf, sdkEventsBuf] = await createResearchArchives(
+        [
             { name: 'manifest.json', buffer: manifestBuf },
             { name: 'quality.json', buffer: qualityBuf },
             { name: 'events.jsonl', buffer: eventsJsonl },
             { name: 'session_metrics.json', buffer: metricsBuf },
             { name: 'labels.json', buffer: labelsBuf },
             { name: SDK_EVENTS_ZIP_ENTRY_NAME, buffer: sdkEventsJsonl },
-        ]),
-    ]);
+        ],
+        ['events.jsonl', SDK_EVENTS_ZIP_ENTRY_NAME],
+    );
     await putResearchObjects([
         { key: `${basePath}/manifest.json`, body: manifestBuf, contentType: 'application/json' },
         { key: `${basePath}/quality.json`, body: qualityBuf, contentType: 'application/json' },
@@ -6905,6 +6921,7 @@ export const __researchLakeTestInternals = {
     visualGridSpecForDimensions,
     imageFeatureGrid,
     createZipArchiveBuffer,
+    createResearchArchives,
     buildInteractions,
     buildBehavioralEvents,
     buildBehavioralLabels,
