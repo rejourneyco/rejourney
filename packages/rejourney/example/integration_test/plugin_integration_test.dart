@@ -73,11 +73,11 @@ void main() {
         '${directCaptureTimer.elapsedMicroseconds / 1000}',
       );
 
-      await const MethodChannel('co.rejourney.flutter/methods')
-          .invokeMethod<void>(
-            'debugForceFlutterLayerCapture',
-            <String, Object?>{'enabled': true},
-          );
+      await const MethodChannel(
+        'co.rejourney.flutter/methods',
+      ).invokeMethod<void>('debugForceFlutterLayerCapture', <String, Object?>{
+        'enabled': true,
+      });
     }
 
     await tester.tap(find.byKey(const Key('open-checkout')));
