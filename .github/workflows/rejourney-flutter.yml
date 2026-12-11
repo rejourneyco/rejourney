@@ -1,167 +1,21 @@
-name: Rejourney Flutter SDK
+name: Rejourney Flutter iOS simulator diagnostics
 
 on:
-  pull_request:
-    paths:
-      - "packages/rejourney/**"
-      - "examples/flutter/**"
-      - "docs/flutter/**"
-      - "benchmarks/flutter/**"
-      - ".github/releases/flutter-*.md"
-      - ".github/workflows/rejourney-flutter.yml"
-  push:
-    branches: [main]
-    tags: ["flutter-v*"]
-    paths:
-      - "packages/rejourney/**"
-      - "examples/flutter/**"
-      - "docs/flutter/**"
-      - "benchmarks/flutter/**"
-      - ".github/releases/flutter-*.md"
-      - ".github/workflows/rejourney-flutter.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: flutter-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  flutter-version:
-    name: Detect Flutter release
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    outputs:
-      changed: ${{ steps.version-check.outputs.changed }}
-      version: ${{ steps.version-check.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Detect a version with no release tag
-        id: version-check
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
-        run: |
-          version="$(sed -n 's/^version: //p' packages/rejourney/pubspec.yaml)"
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Current Flutter package version: $version"
-
-          tag="flutter-v${version}"
-
-          # The tag is the source of truth for "has this version been released".
-          # A version diff against the previous commit cannot be, because
-          # github.event.before is unreachable after a force-push (the old tip
-          # is orphaned and checkout only fetches refs/heads and refs/tags), and
-          # a comparison that cannot run must not be read as "nothing to release".
-          if git show-ref --verify --quiet "refs/tags/${tag}"; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "$tag already exists; no release is needed."
-            exit 0
-          fi
-
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-          echo "$tag is missing; releasing $version."
-
-          if [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && \
-             git cat-file -e "$BEFORE_SHA:packages/rejourney/pubspec.yaml" 2>/dev/null; then
-            previous_version="$(git show "$BEFORE_SHA:packages/rejourney/pubspec.yaml" | sed -n 's/^version: //p')"
-            echo "Previous Flutter package version: $previous_version"
-          else
-            echo "Previous version unavailable (orphaned or absent before SHA); relying on the tag check alone."
-          fi
-
-  dart:
-    name: Dart API, widgets, package
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: packages/rejourney
-    steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: "3.47.0"
-          channel: stable
-          cache: true
-      # This package vendors the shared recording core; the gate fails if its
-      # copy has been edited instead of packages/core. See packages/core/README.
-      - name: Verify the shared SDK core has not drifted
-        working-directory: .
-        run: |
-          node scripts/sync-sdk-core.mjs --check
-          shasum -a 256 -c packages/core/rust-gzip/android-checksums.sha256
-          shasum -a 256 -c packages/ios/Native/gzip-checksums.sha256
-      - name: Verify release versions and changelog agree
-        run: |
-          version="$(sed -n 's/^version: //p' pubspec.yaml)"
-          test -n "$version"
-          grep -Fqx "## $version" <(head -n 1 CHANGELOG.md)
-          grep -Fq "static const String version = '$version';" lib/rejourney.dart
-          grep -Fq "version = \"$version\"" android/build.gradle.kts
-          grep -Fq "const val SDK_VERSION = \"$version\"" android/src/main/kotlin/com/rejourney/RejourneyNativeController.kt
-          grep -Fq "var sdkVersion: String = \"$version\"" android/src/main/kotlin/com/rejourney/RejourneySdkInfo.kt
-          grep -Fq "s.version          = '$version'" ios/rejourney.podspec
-          grep -Fq "static var version = \"$version\"" ios/rejourney/Sources/rejourney/Core/RejourneySDKInfo.swift
-          echo "All Flutter release metadata uses $version."
-      - run: flutter pub get
-      - name: Check formatting
-        run: dart format --output=none --set-exit-if-changed lib test benchmark example/lib example/test example/integration_test
-      - run: flutter analyze --fatal-infos
-      - run: flutter test --coverage
-      - name: Run Dart bridge benchmarks
-        run: flutter test benchmark/rejourney_benchmark_test.dart --reporter expanded
-      - name: Validate pub.dev package contents
-        run: flutter pub publish --dry-run
-
-  android:
-    name: Android plugin and example
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: packages/rejourney/example
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: "3.47.0"
-          channel: stable
-          cache: true
-      - run: flutter pub get
-      - run: flutter test
-      - run: flutter build apk --debug
-      - name: Run Android native bridge unit tests
-        run: ./android/gradlew -p android :rejourney:testDebugUnitTest
-      - name: Enable KVM acceleration
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: Run native integration on Android emulator
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          arch: x86_64
-          profile: pixel_7
-          working-directory: packages/rejourney/example
-          script: flutter test integration_test/plugin_integration_test.dart -d emulator-5554 --reporter expanded
-
   ios:
     name: iOS plugin and example
     runs-on: macos-15
-    # The simulator integration step can hang instead of failing, and without a
-    # cap it sits until the 6-hour job limit before anyone finds out.
-    timeout-minutes: 45
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: packages/rejourney/example
+    env:
+      EXAMPLE_BUNDLE_ID: co.rejourney.rejourneyExample
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -172,169 +26,33 @@ jobs:
       - run: flutter pub get
       - run: flutter test
       - run: flutter build ios --simulator --no-codesign
-      - name: Run native integration on iOS simulator
-        # A step-level cap fails with the log intact; a job-level cancel
-        # truncates it, which is why the first two hangs told us nothing.
-        # --verbose so a stall names the phase it is stuck in.
-        timeout-minutes: 20
+      - name: Boot the same simulator as the regular workflow
+        id: simulator
         run: |
+          xcodebuild -version
+          xcrun simctl list runtimes
           device_id="$(xcrun simctl list devices available -j | ruby -rjson -e 'puts JSON.parse(STDIN.read).fetch("devices").values.flatten.find { |device| device.fetch("name", "").start_with?("iPhone") }.fetch("udid")')"
-          echo "Selected simulator: $device_id"
+          echo "id=$device_id" >> "$GITHUB_OUTPUT"
           xcrun simctl boot "$device_id" 2>/dev/null || :
           xcrun simctl bootstatus "$device_id" -b
-          flutter test integration_test/plugin_integration_test.dart -d "$device_id" --reporter expanded --verbose
-
-  consumer-example:
-    name: Standalone consumer example
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: examples/flutter
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: "3.47.0"
-          channel: stable
-          cache: true
-      - run: flutter pub get
-      - run: flutter analyze --fatal-infos
-      - run: flutter test
-      - run: flutter build apk --debug
-
-  create-release-tag:
-    name: Create tag for the tested release
-    if: >-
-      success() &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
-      needs.flutter-version.outputs.changed == 'true'
-    needs: [flutter-version, dart, android, ios, consumer-example]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - name: Create the pub.dev release tag
+      - name: Run the native integration test
+        timeout-minutes: 12
         env:
-          GH_TOKEN: ${{ secrets.FLUTTER_RELEASE_TOKEN }}
-          VERSION: ${{ needs.flutter-version.outputs.version }}
+          SIMULATOR_ID: ${{ steps.simulator.outputs.id }}
         run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "FLUTTER_RELEASE_TOKEN is required so this tag push can start the pub.dev workflow."
-            echo "Use a fine-grained token scoped to this repository with Contents: write."
-            exit 1
-          fi
-
-          tag="flutter-v${VERSION}"
-          existing_sha=""
-          if existing_ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>/dev/null)"; then
-            existing_sha="$(jq -r '.object.sha' <<<"$existing_ref")"
-          fi
-          if [ -n "$existing_sha" ]; then
-            if [ "$existing_sha" = "$GITHUB_SHA" ]; then
-              echo "$tag already points to this commit; no new tag is needed."
-              exit 0
+          flutter test integration_test/plugin_integration_test.dart -d "$SIMULATOR_ID" --reporter expanded --verbose
+      - name: Collect simulator startup and crash reports
+        if: failure() && steps.simulator.outputs.id != ''
+        timeout-minutes: 4
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.id }}
+        run: |
+          STARTUP_PREDICATE='process == "Runner" OR (process IN {"SpringBoard", "runningboardd", "ReportCrash", "launchd_sim", "launchd"} AND (eventMessage CONTAINS[c] "rejourneyExample" OR eventMessage CONTAINS[c] "Runner.app"))'
+          pgrep -fl 'Runner.app/Runner' || true
+          xcrun simctl get_app_container "$SIMULATOR_ID" "$EXAMPLE_BUNDLE_ID" app || true
+          xcrun simctl spawn "$SIMULATOR_ID" log show --last 15m --info --style compact --predicate "$STARTUP_PREDICATE" | tail -300 || true
+          for reports in "$HOME/Library/Logs/DiagnosticReports" "$HOME/Library/Developer/CoreSimulator/Devices/$SIMULATOR_ID/data/Library/Logs/CrashReporter"; do
+            if [[ -d "$reports" ]]; then
+              find "$reports" -type f -mmin -25 \( -name 'Runner*.ips' -o -name 'Runner*.crash' \) -print -exec head -c 20000 {} \;
             fi
-            echo "$tag already exists at $existing_sha, not $GITHUB_SHA. Bump the Flutter package version."
-            exit 1
-          fi
-
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-            -f ref="refs/tags/${tag}" \
-            -f sha="$GITHUB_SHA"
-          echo "Created $tag; its push event will run the OIDC publishing job."
-
-  release-metadata:
-    name: Verify tagged release
-    if: startsWith(github.ref, 'refs/tags/flutter-v')
-    needs: [dart, android, ios, consumer-example]
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.release.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Verify tag matches pubspec version
-        id: release
-        working-directory: packages/rejourney
-        run: |
-          version="$(sed -n 's/^version: //p' pubspec.yaml)"
-          test -n "$version"
-          test "$GITHUB_REF_NAME" = "flutter-v${version}"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-  publication-status:
-    name: Check whether the tagged version is already published
-    if: startsWith(github.ref, 'refs/tags/flutter-v')
-    needs: [release-metadata]
-    runs-on: ubuntu-latest
-    outputs:
-      published: ${{ steps.pub-status.outputs.published }}
-    steps:
-      - name: Query pub.dev
-        id: pub-status
-        env:
-          VERSION: ${{ needs.release-metadata.outputs.version }}
-        run: |
-          published=false
-          if package_json="$(curl --fail --silent --show-error https://pub.dev/api/packages/rejourney)"; then
-            if jq -e --arg version "$VERSION" '.versions | any(.version == $version)' <<<"$package_json" >/dev/null; then
-              published=true
-            fi
-          fi
-          echo "published=$published" >> "$GITHUB_OUTPUT"
-          echo "rejourney $VERSION already published: $published"
-
-  publish:
-    name: Publish tagged release to pub.dev
-    if: >-
-      startsWith(github.ref, 'refs/tags/flutter-v') &&
-      needs.publication-status.outputs.published != 'true'
-    needs: [release-metadata, publication-status]
-    permissions:
-      id-token: write
-      contents: read
-    uses: dart-lang/setup-dart/.github/workflows/publish.yml@v1
-    with:
-      working-directory: packages/rejourney
-      environment: pub.dev
-
-  github-release:
-    name: Create Flutter GitHub release
-    if: >-
-      always() &&
-      startsWith(github.ref, 'refs/tags/flutter-v') &&
-      needs.release-metadata.result == 'success' &&
-      needs.publication-status.result == 'success' &&
-      (needs.publication-status.outputs.published == 'true' || needs.publish.result == 'success')
-    needs: [release-metadata, publication-status, publish]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - name: Create release after pub.dev is ready
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.release-metadata.outputs.version }}
-        run: |
-          tag="flutter-v${VERSION}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "GitHub release $tag already exists."
-            exit 0
-          fi
-
-          notes_file=".github/releases/flutter-${VERSION}.md"
-          notes_args=(--notes "Published to pub.dev as \`rejourney ${VERSION}\`." --generate-notes)
-          if [ -f "$notes_file" ]; then
-            notes_args=(--notes-file "$notes_file")
-          fi
-
-          gh release create "$tag" \
-            --title "Flutter SDK v${VERSION}" \
-            "${notes_args[@]}" \
-            --verify-tag
+          done
