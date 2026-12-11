@@ -43,6 +43,7 @@ import {
 } from '../services/productRollupsClickHouse.js';
 import {
     buildWebAttentionHeatmap,
+    buildWebAttentionHeatmapAsync,
     dimensionsFromRrwebEnvelope,
     extractRrwebAttentionEvents,
     type WebAttentionHeatmapDimensions,
@@ -1839,7 +1840,7 @@ async function loadWebAttentionHeatmap(projectId: string, screenName: string, ti
     }
 
     return {
-        ...buildWebAttentionHeatmap(sessionInputs, fallbackDimensions, attentionPrior, normalizedScreenName),
+        ...await buildWebAttentionHeatmapAsync(sessionInputs, fallbackDimensions, attentionPrior, normalizedScreenName),
         reason: null,
     };
 }
