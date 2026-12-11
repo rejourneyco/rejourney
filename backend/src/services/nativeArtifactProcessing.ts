@@ -96,6 +96,7 @@ type ReplayNativeBinding = {
     sampleResearchFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer>;
     compressResearchGzip?: (input: Buffer) => Promise<Buffer>;
     compressArtifactGzip?: (input: Buffer) => Promise<Buffer>;
+    gzipArtifactTar?: (files: { name: string; data: Buffer }[]) => Promise<Buffer>;
     buildResearchZip?: (files: { name: string; buffer: Buffer }[], store: boolean) => Promise<Buffer>;
     computeMobileAttentionTouchScores?: (
         tiles: Uint32Array,
@@ -213,6 +214,24 @@ export async function compressArtifactGzip(data: Buffer): Promise<Buffer> {
         }
     }
     return gzipAsync(data, { level: 9 });
+}
+
+export async function gzipNativeArtifactTar(files: { name: string; data: Buffer }[]): Promise<Buffer | undefined> {
+    if (process.env.RJ_NATIVE_ARTIFACT_GZIP === 'false') return undefined;
+    let bytes = 0;
+    for (const { name, data } of files) {
+        // The fallback parses the emitted names after the TAR header width and whitespace rules.
+        if (name !== name.trim() || name.includes('\0') || Buffer.byteLength(name) > 100) return undefined;
+        bytes += data.byteLength;
+    }
+    if (bytes < 512 * 1024) return undefined;
+
+    try {
+        return await loadBinding()?.gzipArtifactTar?.(files);
+    } catch (err) {
+        logger.warn({ err }, 'Rust artifact TAR writer failed; falling back to the buffered writer');
+        return undefined;
+    }
 }
 
 export function computeNativeMobileAttentionTouchScores(

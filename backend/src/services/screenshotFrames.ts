@@ -37,7 +37,7 @@ import {
 import { getRedis } from '../db/redis.js';
 import { acquireLock, type HeldLock } from './distributedLock.js';
 import { logger } from '../logger.js';
-import { compressArtifactGzip, extractNativeScreenshotArchive } from './nativeArtifactProcessing.js';
+import { compressArtifactGzip, extractNativeScreenshotArchive, gzipNativeArtifactTar } from './nativeArtifactProcessing.js';
 
 // ============================================================================
 // Types
@@ -432,13 +432,18 @@ export async function normalizeScreenshotArchiveClockFieldsInStorage(params: {
         if (!normalizedFrameNameCount) {
             return { ...normalized, frames: tarFrames(normalizedFiles, sessionStartTime) };
         }
-        const raw = buildTarArchive(normalizedFiles);
-        // Read the rebuilt header names as stored, including tar's filename width.
-        frames = tarFrames(parseTarArchive(raw), sessionStartTime);
+        const shouldGzip = isGzipArchive(params.data) || params.s3Key.endsWith('.gz');
+        let data = shouldGzip ? await gzipNativeArtifactTar(normalizedFiles) : undefined;
+        if (data) {
+            frames = tarFrames(normalizedFiles, sessionStartTime);
+        } else {
+            const raw = buildTarArchive(normalizedFiles);
+            // Read the rebuilt header names as stored, including tar's filename width.
+            frames = tarFrames(parseTarArchive(raw), sessionStartTime);
+            data = shouldGzip ? await compressArtifactGzip(raw) : raw;
+        }
         normalized = {
-            data: isGzipArchive(params.data) || params.s3Key.endsWith('.gz')
-                ? await compressArtifactGzip(raw)
-                : raw,
+            data,
             normalized: true,
             normalizedFrameNameCount,
             uploadedSizeBytes: null,

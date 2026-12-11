@@ -29,6 +29,47 @@ pub(crate) fn gzip_bytes(bytes: &[u8], compression: Compression) -> io::Result<V
     encoder.finish()
 }
 
+pub(crate) fn gzip_tar<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> io::Result<Vec<u8>> {
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::best());
+    let zero = [0_u8; 2 * TAR_BLOCK_BYTES];
+    for (name, bytes) in files {
+        if name.len() > 100 || name.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unsupported TAR entry name",
+            ));
+        }
+
+        let mut header = [0_u8; TAR_BLOCK_BYTES];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let octal_size = format!("{:011o}", bytes.len());
+        if octal_size.len() != 11 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unsupported TAR entry size",
+            ));
+        }
+        header[124..135].copy_from_slice(octal_size.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+
+        gzip.write_all(&header)?;
+        gzip.write_all(bytes)?;
+        let padding = (TAR_BLOCK_BYTES - bytes.len() % TAR_BLOCK_BYTES) % TAR_BLOCK_BYTES;
+        gzip.write_all(&zero[..padding])?;
+    }
+    gzip.write_all(&zero)?;
+    gzip.finish()
+}
+
 pub(crate) fn inflate_gzip(mut input: &[u8], limit: u32) -> io::Result<Vec<u8>> {
     let mut output = Vec::with_capacity(input.len().min(limit as usize));
     let limit = u64::from(limit);
@@ -236,6 +277,20 @@ mod tests {
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {
         gzip_bytes(bytes, Compression::fast()).unwrap()
+    }
+
+    #[test]
+    fn streams_tar_headers_and_frame_bytes() {
+        let name = "réplay.jpeg";
+        let frame = [0xff, 0xd8, 0xff, 9];
+        let compressed = gzip_tar([(name, frame.as_slice())]).unwrap();
+        let archive = decode(&compressed, 4096).unwrap();
+        let bytes = archive.inflated.unwrap();
+        let entry = &archive.entries[0];
+        assert_eq!(entry.name.as_deref(), Some(name));
+        assert_eq!(&bytes[entry.start as usize..entry.end as usize], frame);
+        let long_name = "a".repeat(101);
+        assert!(gzip_tar([(long_name.as_str(), frame.as_slice())]).is_err());
     }
 
     #[test]

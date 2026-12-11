@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { gzipSync } from 'zlib';
+import { gunzipSync, gzipSync } from 'zlib';
 
 vi.mock('drizzle-orm', () => ({
     and: vi.fn(),
@@ -129,8 +129,8 @@ describe('screenshot frame clock normalization', () => {
     });
 
     it('reuses frames when verifying a normalized legacy archive from storage', async () => {
-        const frame = Buffer.concat([jpeg, Buffer.alloc(12 * 1024)]);
-        const archive = tarGzipFile(`${rawSessionStartMs}_1_500.jpeg`, frame);
+        const frame = Buffer.concat([jpeg, Buffer.alloc(512 * 1024)]);
+        const archive = tarGzipFile(`réplay_${rawSessionStartMs}_1_500.jpeg`, frame);
         vi.mocked(uploadToS3ForArtifact).mockResolvedValueOnce({ success: true, endpointId: 'endpoint' });
         const normalized = await normalizeScreenshotArchiveClockFieldsInStorage({
             data: archive,
@@ -141,6 +141,8 @@ describe('screenshot frame clock normalization', () => {
         expect(normalized.normalized).toBe(true);
         expect(normalized.frames).toEqual(await extractFramesFromArchive(normalized.data, normalizedSessionStartMs));
         expect(normalized.frames?.[0].data).toEqual(frame);
+        const buffered = normalizeScreenshotArchiveClockFields(archive, normalizedSessionStartMs);
+        expect(gunzipSync(normalized.data)).toEqual(gunzipSync(buffered.data));
     });
 
     it('matches fallback output for concatenated binaries with frames out of order', async () => {
