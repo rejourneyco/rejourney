@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as storage from '../db/s3.js';
+import * as nativeArtifacts from '../services/nativeArtifactProcessing.js';
 import { __researchLakeTestInternals } from '../services/researchLake.js';
 import { unavailableSdkEventTimeline } from '../services/researchLakeSdkEvents.js';
 import {
@@ -1145,6 +1147,55 @@ describe('research lake anonymized payload shape', () => {
             'masking_text_inputs_secure_only_policy',
             'hierarchy_keyboard_or_system_nodes_present',
         ]);
+    });
+
+    it('preserves DOM element identifiers across bounded Rust batches and a native failure', async () => {
+        const timestamp = 1_790_100_000_000;
+        const makeArtifact = (count: number, artifactTime: number) => Buffer.from(JSON.stringify({
+            events: [{ type: 2, timestamp: artifactTime, data: { node: {
+                type: 0,
+                childNodes: Array.from({ length: count }, (_, index) => ({
+                    type: 2,
+                    tagName: index % 2 ? 'input' : 'a',
+                    attributes: index % 2 ? { value: '***' } : { href: 'https://example.test/path' },
+                })),
+            } } }],
+        }));
+        const large = makeArtifact(4098, timestamp);
+        const small = makeArtifact(2, timestamp + 500);
+        const download = vi.spyOn(storage, 'downloadFromS3ForArtifact').mockImplementation(async (_project, key) => (
+            key === 'first.json' ? large : small
+        ));
+        const batch = vi.spyOn(nativeArtifacts, 'hashNativeResearchIdentifiers');
+        const session = { project_id: 'project', started_at: new Date(timestamp) };
+        const artifacts = [
+            { id: 'first', kind: 'rrweb', s3ObjectKey: 'first.json', start_time: timestamp },
+            { id: 'second', kind: 'rrweb', s3ObjectKey: 'second.json', start_time: timestamp + 500 },
+        ];
+        const run = () => __researchLakeTestInternals.buildRrwebVisualRows(
+            session as Parameters<typeof __researchLakeTestInternals.buildRrwebVisualRows>[0],
+            artifacts as Parameters<typeof __researchLakeTestInternals.buildRrwebVisualRows>[1],
+            () => null,
+            'fixture-project-key',
+            true,
+        );
+        try {
+            const rows = await run();
+            expect(batch.mock.calls.map(([, values]) => values.length)).toEqual([4096, 3, 3]);
+            expect(rows.skeleton).toHaveLength(4102);
+            expect(new Set(rows.skeleton.map((row) => row.element_key))).toHaveLength(4102);
+            expect(rows.skeleton.every((row) => /^[0-9a-f]{20}$/.test(row.element_key))).toBe(true);
+
+            batch.mockRejectedValueOnce(new Error('native task failed'));
+            expect(await run()).toEqual(rows);
+
+            vi.stubEnv('RJ_NATIVE_RESEARCH_IDENTIFIERS', 'false');
+            expect(await run()).toEqual(rows);
+        } finally {
+            vi.unstubAllEnvs();
+            batch.mockRestore();
+            download.mockRestore();
+        }
     });
 
     it('summarizes rrweb replay quality for curated DOM training gates', () => {
