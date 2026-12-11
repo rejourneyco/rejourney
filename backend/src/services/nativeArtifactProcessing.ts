@@ -181,11 +181,14 @@ export function summarizeNativeBinaryScreenshotArchive(input: Buffer): Promise<B
 }
 
 /** Decode gzip off the request thread and accept legacy uncompressed objects. */
-export async function decodeArtifactBytes(data: Buffer): Promise<Buffer> {
+export async function decodeArtifactBytes(data: Buffer, maxOutputLength?: number): Promise<Buffer> {
     if (data[0] !== 0x1f || data[1] !== 0x8b) return data;
     const reportedSize = data.length >= 18 ? data.readUInt32LE(data.length - 4) : 0;
-    if (Math.max(data.length, reportedSize) >= 8 * 1024 && process.env.RJ_NATIVE_REPLAY_JSON !== 'false') {
-        const native = loadBinding()?.inspectIngestJsonArtifact?.(data, NATIVE_ARTIFACT_OUTPUT_LIMIT, undefined);
+    const nativeLimit = maxOutputLength ?? NATIVE_ARTIFACT_OUTPUT_LIMIT;
+    if (Number.isInteger(nativeLimit) && nativeLimit >= 1 && nativeLimit <= 0xffff_ffff
+        && reportedSize <= nativeLimit && Math.max(data.length, reportedSize) >= 8 * 1024
+        && process.env.RJ_NATIVE_REPLAY_JSON !== 'false') {
+        const native = loadBinding()?.inspectIngestJsonArtifact?.(data, nativeLimit, undefined);
         if (native) {
             try {
                 const { inflated } = await native;
@@ -195,7 +198,9 @@ export async function decodeArtifactBytes(data: Buffer): Promise<Buffer> {
             }
         }
     }
-    return gunzipAsync(data);
+    return maxOutputLength === undefined
+        ? gunzipAsync(data)
+        : gunzipAsync(data, { maxOutputLength });
 }
 
 export async function compressArtifactGzip(data: Buffer): Promise<Buffer> {

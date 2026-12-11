@@ -8,13 +8,10 @@
  * text from the storage client.
  */
 
-import { promisify } from 'node:util';
-import { gunzip } from 'node:zlib';
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { recordingArtifacts, sessions } from '../../db/schema.js';
+import { decodeArtifactBytes } from '../../services/nativeArtifactProcessing.js';
 import type { McpDb } from '../data/db.js';
-
-const gunzipAsync = promisify(gunzip);
 
 export interface ArtifactEventBatch {
     events: unknown[];
@@ -240,7 +237,7 @@ export function createStorageArtifactReader(options: StorageArtifactReaderOption
             let json: Buffer = data;
             if (isGzip(data)) {
                 try {
-                    json = await gunzipAsync(data, { maxOutputLength: maxPerArtifact });
+                    json = await decodeArtifactBytes(data, maxPerArtifact);
                 } catch (error) {
                     if ((error as NodeJS.ErrnoException)?.code === 'ERR_BUFFER_TOO_LARGE') return STOP;
                     // Named .gz but holding raw JSON: fall through and parse as-is.
