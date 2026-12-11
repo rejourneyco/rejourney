@@ -91,6 +91,7 @@ type NativeAttentionGridInput = {
 type WebAttentionSurface = { buckets: Float64Array; depth: Float64Array };
 
 type ReplayNativeBinding = {
+    encodeSessionCsv?: (packed: Buffer, columns: number, rows: number) => Promise<Buffer | null>;
     hashResearchIdentifiers?: (secret: Buffer, messages: string[]) => Promise<Buffer>;
     accumulateWebAttention?: (signals: Float64Array, readCells: Float64Array, normalizer: number) => Promise<WebAttentionSurface>;
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
@@ -220,6 +221,10 @@ export function accumulateNativeWebAttention(
     normalizer: number,
 ): Promise<WebAttentionSurface> | undefined {
     return loadBinding()?.accumulateWebAttention?.(signals, readCells, normalizer);
+}
+
+export function encodeNativeSessionCsv(packed: Buffer, columns: number, rows: number): Promise<Buffer | null> | undefined {
+    return loadBinding()?.encodeSessionCsv?.(packed, columns, rows);
 }
 
 export async function hashNativeResearchIdentifiers(secret: Buffer, messages: string[]): Promise<string[] | undefined> {

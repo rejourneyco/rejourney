@@ -6,6 +6,7 @@
 
 import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
 
 import { Router } from 'express';
 import { eq, and, or, inArray, gte, lt, isNull, desc, asc, sql, getTableColumns, type SQL } from 'drizzle-orm';
@@ -36,6 +37,7 @@ import {
     replayShareIdParamSchema,
 } from '../validation/sessions.js';
 import { generateAnonymousName } from '../utils/anonymousName.js';
+import { isAbortLikeError } from '../utils/abortLikeError.js';
 import { resolveReplayStylesheet } from '../services/replayCssProxy.js';
 import { logger } from '../logger.js';
 import { config } from '../config.js';
@@ -86,8 +88,7 @@ import { resolveAnrStackTrace } from '../services/anrStack.js';
 import {
     buildSessionExportCsvRow,
     createSessionExportDateTimeFormatters,
-    encodeCsvRow,
-    SESSION_EXPORT_CSV_HEADERS,
+    streamSessionExportCsv,
 } from '../services/sessionExportCsv.js';
 import {
     getFirstTouchPointFromTelemetryEvent,
@@ -3310,52 +3311,58 @@ router.get(
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="sessions_export_${new Date().toISOString().split('T')[0]}.csv"`);
 
-        res.write(`${encodeCsvRow(SESSION_EXPORT_CSV_HEADERS)}\n`);
-
-        for (const {
-            session: s,
-            metrics: m,
-            latestReplayArtifactEndMs,
-            hasNewerSessionOnVisitor,
-            visitorSessionNumber,
-            visitorFinalSessionNumber,
-        } of sessionsList) {
-            const durationSec = durationSecondsForDisplay({
-                ...s,
-                latestReplayEndMs: latestReplayArtifactEndMs,
-                replayAvailable: s.replayAvailable,
-            });
-            const successfulRecording = hasSuccessfulRecording(s, m, false);
-            const presentationState = deriveSessionPresentationState({
-                status: s.status,
-                platform: s.platform,
-                replayAvailable: successfulRecording,
-                recordingDeleted: s.recordingDeleted,
-                isReplayExpired: s.isReplayExpired,
-                lastIngestActivityAt: s.lastIngestActivityAt,
-                startedAt: s.startedAt,
-                endedAt: s.endedAt,
-                hasPendingWork: false,
-                hasPendingReplayWork: false,
-                supersededByNewerVisitorSession: Boolean(hasNewerSessionOnVisitor),
-            });
-            const anonymousDisplayName = s.deviceId ? generateAnonymousName(s.deviceId) : null;
-
-            res.write(`${encodeCsvRow(buildSessionExportCsvRow({
+        function* exportRows() {
+            for (const {
                 session: s,
                 metrics: m,
-                presentation: presentationState,
-                durationSeconds: durationSec,
-                successfulRecording,
-                isFirstSession: visitorSessionNumber === 1,
-                anonymousDisplayName,
+                latestReplayArtifactEndMs,
+                hasNewerSessionOnVisitor,
                 visitorSessionNumber,
                 visitorFinalSessionNumber,
-                formatters: exportDateTimeFormatters,
-            }))}\n`);
+            } of sessionsList) {
+                const durationSec = durationSecondsForDisplay({
+                    ...s,
+                    latestReplayEndMs: latestReplayArtifactEndMs,
+                    replayAvailable: s.replayAvailable,
+                });
+                const successfulRecording = hasSuccessfulRecording(s, m, false);
+                const presentationState = deriveSessionPresentationState({
+                    status: s.status,
+                    platform: s.platform,
+                    replayAvailable: successfulRecording,
+                    recordingDeleted: s.recordingDeleted,
+                    isReplayExpired: s.isReplayExpired,
+                    lastIngestActivityAt: s.lastIngestActivityAt,
+                    startedAt: s.startedAt,
+                    endedAt: s.endedAt,
+                    hasPendingWork: false,
+                    hasPendingReplayWork: false,
+                    supersededByNewerVisitorSession: Boolean(hasNewerSessionOnVisitor),
+                });
+                const anonymousDisplayName = s.deviceId ? generateAnonymousName(s.deviceId) : null;
+
+                yield buildSessionExportCsvRow({
+                    session: s,
+                    metrics: m,
+                    presentation: presentationState,
+                    durationSeconds: durationSec,
+                    successfulRecording,
+                    isFirstSession: visitorSessionNumber === 1,
+                    anonymousDisplayName,
+                    visitorSessionNumber,
+                    visitorFinalSessionNumber,
+                    formatters: exportDateTimeFormatters,
+                });
+            }
         }
 
-        res.end();
+        try {
+            await pipeline(streamSessionExportCsv(exportRows()), res);
+        } catch (err) {
+            if (isAbortLikeError(err)) return;
+            if (!res.destroyed && !res.headersSent) throw err;
+            logger.error({ err }, '[sessions] Failed to stream session CSV export');
+        }
     })
 );
 
