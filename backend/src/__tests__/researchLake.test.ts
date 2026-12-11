@@ -84,6 +84,19 @@ describe('research lake anonymized payload shape', () => {
         expect(projected!.length).toBeLessThan(2048);
         expect(projected).not.toContain('raw-path');
         expect(projected).not.toContain('fixture DOM text');
+        const text = 'Near a park. Tabs are open. 📄 A second line has an escaped newline.\n';
+        const repeatedText = Array.from({ length: 2400 }, (_, index) => ({
+            type: 2, id: index * 2 + 2, tagName: index % 3 === 0 ? 'input' : 'a',
+            attributes: { class: 'control', title: 'Summary', placeholder: '***' },
+            childNodes: [{ type: 3, id: index * 2 + 3, textContent: (index + ' ' + text).repeat(15) }],
+        }));
+        const textHeavy = Buffer.from(JSON.stringify({
+            events: [{ type: 2, timestamp, data: { node: { type: 0, childNodes: repeatedText } } }],
+        }));
+        const textProjection = await nativeArtifacts.projectNativeResearchDom(textHeavy);
+        expect(textProjection).toBeTypeOf('string');
+        expect(textProjection!.length).toBeLessThan(textHeavy.length / 4);
+
         const dense = Buffer.from('[' + Array(60_000).fill('{"type":2,"data":{"node":{"type":2,"tagName":"input","attributes":{"placeholder":"***"}}}}').join(',') + ']');
         expect(nativeArtifacts.projectNativeResearchDom(dense)).toBeUndefined();
 
