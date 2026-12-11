@@ -306,6 +306,7 @@ pub struct NetworkRollup {
     pub duration_count: u32,
     pub total_duration: f64,
     pub device_info: Option<String>,
+    pub remaining_events: Option<String>,
     pub rows: Vec<NetworkRollupRow>,
 }
 
