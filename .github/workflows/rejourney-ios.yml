@@ -30,6 +30,9 @@ jobs:
             exit 1
           fi
 
+      - name: Verify the bundled Rust compressor
+        run: shasum -a 256 -c packages/ios/Native/gzip-checksums.sha256
+
       - name: Validate iOS version
         run: |
           IOS_VERSION="$(tr -d '[:space:]' < packages/ios/VERSION)"
