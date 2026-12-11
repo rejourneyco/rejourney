@@ -36,7 +36,10 @@ jobs:
       # SDK because npm and pub archives cannot reach outside their own package
       # root. This is what stops the copies forking again.
       - name: Verify the shared SDK core has not drifted
-        run: node scripts/sync-sdk-core.mjs --check
+        run: |
+          node scripts/sync-sdk-core.mjs --check
+          shasum -a 256 -c packages/core/rust-gzip/android-checksums.sha256
+          shasum -a 256 -c packages/ios/Native/gzip-checksums.sha256
 
       - name: TypeScript check
         working-directory: ./packages/react-native

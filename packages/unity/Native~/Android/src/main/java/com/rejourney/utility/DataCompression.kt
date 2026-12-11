@@ -41,6 +41,7 @@ object DataCompression {
      * Compress data using gzip (level 9)
      */
     fun gzipCompress(data: ByteArray): ByteArray? {
+        if (data.size >= 8 * 1024) NativeGzip.tryCompress(data)?.let { return it }
         return try {
             val bos = ByteArrayOutputStream()
             GzipLevel9OutputStream(bos).use { gzip ->
@@ -57,6 +58,29 @@ object DataCompression {
      */
     fun gzipCompress(text: String): ByteArray? {
         return gzipCompress(text.toByteArray(Charsets.UTF_8))
+    }
+}
+
+private object NativeGzip {
+    private val loaded = try {
+        System.loadLibrary("rejourney_rust_gzip")
+        true
+    } catch (_: UnsatisfiedLinkError) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+
+    @JvmStatic
+    private external fun compress(data: ByteArray): ByteArray?
+
+    fun tryCompress(data: ByteArray): ByteArray? {
+        if (!loaded) return null
+        return try {
+            compress(data)
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        }
     }
 }
 
