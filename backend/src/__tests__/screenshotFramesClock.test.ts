@@ -46,6 +46,7 @@ import {
 
 import { extractThumbnailAtTimestampFromArchive, extractThumbnailFromScreenshotArchive } from '../services/sessionThumbnail.js';
 import { uploadToS3ForArtifact } from '../db/s3.js';
+import { selectNativeScreenshotThumbnail } from '../services/nativeArtifactProcessing.js';
 
 function tarHeader(name: string, size: number): Buffer {
     const header = Buffer.alloc(512, 0);
@@ -64,10 +65,17 @@ function tarHeader(name: string, size: number): Buffer {
     return header;
 }
 
+function tarGzipFiles(files: Array<[string, Buffer]>, level?: number): Buffer {
+    const parts = files.flatMap(([name, data]) => [
+        tarHeader(name, data.length),
+        data,
+        Buffer.alloc((512 - data.length % 512) % 512),
+    ]);
+    return gzipSync(Buffer.concat([...parts, Buffer.alloc(1024)]), { level });
+}
+
 function tarGzipFile(name: string, data: Buffer): Buffer {
-    const padding = Buffer.alloc((512 - (data.length % 512)) % 512, 0);
-    const end = Buffer.alloc(1024, 0);
-    return gzipSync(Buffer.concat([tarHeader(name, data.length), data, padding, end]));
+    return tarGzipFiles([[name, data]]);
 }
 
 function androidBinaryGzipFrame(timestampOffsetMs: number, data: Buffer): Buffer {
@@ -102,6 +110,46 @@ describe('screenshot frame clock normalization', () => {
         await expect(extractThumbnailFromScreenshotArchive(archive, {}, rawSessionStartMs)).resolves.toEqual(first);
         await expect(extractThumbnailAtTimestampFromArchive(archive, rawSessionStartMs + 20, {}, rawSessionStartMs)).resolves.toEqual(first);
         await expect(extractThumbnailAtTimestampFromArchive(archive, rawSessionStartMs + 29, {}, rawSessionStartMs)).resolves.toEqual(last);
+    });
+
+    it('streams legacy TAR covers and nearest frames with normalized clocks and stable ties', async () => {
+        const first = Buffer.from([0xff, 0xd8, 0xff, 1]);
+        const last = Buffer.from([0xff, 0xd8, 0xff, 2]);
+        const tie = Buffer.from([0xff, 0xd8, 0xff, 3]);
+        const filler = Buffer.alloc(1024 * 1024);
+        jpeg.copy(filler);
+        const archive = tarGzipFiles([
+            [`dir/${rawSessionStartMs}_1_${rawSessionStartMs + 300}.jpeg`, last],
+            [`${rawSessionStartMs}_1_500.jpeg`, filler],
+            [`${rawSessionStartMs}_1_100.jpg`, first],
+            [`${rawSessionStartMs}_2_100.jpeg`, tie],
+        ], 0);
+        const target = normalizedSessionStartMs + 200;
+        const oddName = tarGzipFiles([[`frame-${normalizedSessionStartMs}.jpeg`, filler]], 0);
+        const corrupt = Buffer.from(archive);
+        corrupt[corrupt.length - 8] ^= 0x80;
+
+        const native = selectNativeScreenshotThumbnail(archive, normalizedSessionStartMs, target);
+        if (native) {
+            await expect(native).resolves.toEqual(first);
+            await expect(selectNativeScreenshotThumbnail(oddName, normalizedSessionStartMs)).resolves.toBeNull();
+            await expect(selectNativeScreenshotThumbnail(corrupt, normalizedSessionStartMs)).resolves.toBeNull();
+        }
+        const extract = () => Promise.all([
+            extractThumbnailFromScreenshotArchive(archive, {}, normalizedSessionStartMs),
+            extractThumbnailAtTimestampFromArchive(archive, target, {}, normalizedSessionStartMs),
+            extractThumbnailAtTimestampFromArchive(archive, target + 65, {}, normalizedSessionStartMs),
+            extractThumbnailFromScreenshotArchive(oddName, {}, normalizedSessionStartMs),
+            extractThumbnailFromScreenshotArchive(corrupt, {}, normalizedSessionStartMs),
+        ]);
+        const expected = [first, first, last, filler, null];
+        expect(await extract()).toEqual(expected);
+        vi.stubEnv('RJ_NATIVE_REPLAY_ARCHIVE', 'false');
+        try {
+            expect(await extract()).toEqual(expected);
+        } finally {
+            vi.unstubAllEnvs();
+        }
     });
 
     it('maps legacy relative frame filenames onto the normalized session start', async () => {

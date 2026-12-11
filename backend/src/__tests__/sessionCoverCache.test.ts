@@ -30,7 +30,7 @@ const mocks = vi.hoisted(() => {
         db: { select: vi.fn() },
         downloadRawFromS3ForArtifact: vi.fn(),
         decodeDownloadedArtifact: vi.fn(async (bytes: Buffer) => bytes),
-        selectNativeBinaryScreenshotThumbnail: vi.fn(),
+        selectNativeScreenshotThumbnail: vi.fn(),
         extractFramesFromArchive: vi.fn(),
     };
 });
@@ -71,7 +71,7 @@ vi.mock('../db/s3.js', () => ({
 }));
 
 vi.mock('../services/nativeArtifactProcessing.js', () => ({
-    selectNativeBinaryScreenshotThumbnail: mocks.selectNativeBinaryScreenshotThumbnail,
+    selectNativeScreenshotThumbnail: mocks.selectNativeScreenshotThumbnail,
 }));
 
 vi.mock('../services/screenshotFrames.js', () => ({
@@ -189,12 +189,12 @@ describe('getOrBuildSessionCover', () => {
     it('selects the cover from stored gzip before decoding the whole artifact', async () => {
         const compressed = Buffer.from([0x1f, 0x8b, 0x08]);
         mocks.downloadRawFromS3ForArtifact.mockResolvedValue(compressed);
-        mocks.selectNativeBinaryScreenshotThumbnail.mockResolvedValueOnce(coverBytes);
+        mocks.selectNativeScreenshotThumbnail.mockResolvedValueOnce(coverBytes);
 
         const result = await getOrBuildSessionCover(session, artifact, { stable: true });
 
         expect(result.cover).toEqual(coverBytes);
-        expect(mocks.selectNativeBinaryScreenshotThumbnail).toHaveBeenCalledWith(compressed, session.startedAt.getTime());
+        expect(mocks.selectNativeScreenshotThumbnail).toHaveBeenCalledWith(compressed, session.startedAt.getTime());
         expect(mocks.decodeDownloadedArtifact).not.toHaveBeenCalled();
         expect(mocks.extractFramesFromArchive).not.toHaveBeenCalled();
     });
