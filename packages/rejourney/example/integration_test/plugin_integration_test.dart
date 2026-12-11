@@ -73,11 +73,11 @@ void main() {
         '${directCaptureTimer.elapsedMicroseconds / 1000}',
       );
 
-      await const MethodChannel(
-        'co.rejourney.flutter/methods',
-      ).invokeMethod<void>('debugForceFlutterLayerCapture', <String, Object?>{
-        'enabled': true,
-      });
+      await const MethodChannel('co.rejourney.flutter/methods')
+          .invokeMethod<void>(
+            'debugForceFlutterLayerCapture',
+            <String, Object?>{'enabled': true},
+          );
     }
 
     await tester.tap(find.byKey(const Key('open-checkout')));
@@ -100,8 +100,16 @@ void main() {
     }
 
     await tester.tap(find.byKey(const Key('complete-purchase')));
-    await tester.pump();
-    expect(find.text('Purchase event recorded'), findsOneWidget);
+    final purchaseConfirmation = find.text('Purchase event recorded');
+    // The button awaits the native event call before showing its confirmation.
+    for (
+      var frame = 0;
+      frame < 50 && purchaseConfirmation.evaluate().isEmpty;
+      frame++
+    ) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(purchaseConfirmation, findsOneWidget);
 
     await tester.pageBack();
     await tester.pump();
