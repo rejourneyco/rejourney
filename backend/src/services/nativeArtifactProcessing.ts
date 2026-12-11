@@ -95,9 +95,11 @@ type ReplayNativeBinding = {
     decodeResearchJpegFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer | null>;
     sampleResearchFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer>;
     compressResearchGzip?: (input: Buffer) => Promise<Buffer>;
+    compressResearchGzipChunks?: (input: Buffer[]) => Promise<Buffer>;
     compressArtifactGzip?: (input: Buffer) => Promise<Buffer>;
     gzipArtifactTar?: (files: { name: string; data: Buffer }[]) => Promise<Buffer>;
     buildResearchZip?: (files: { name: string; buffer: Buffer }[], store: boolean) => Promise<Buffer>;
+    buildChunkedResearchZip?: (files: { name: string; chunks: Buffer[] }[], store: boolean) => Promise<Buffer>;
     computeMobileAttentionTouchScores?: (
         tiles: Uint32Array,
         touches: Float64Array,
@@ -268,20 +270,36 @@ export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput):
     return loadBinding()?.scoreMobileAttentionGrid?.(input);
 }
 
+export type ResearchArchiveInput = Buffer | Buffer[];
+export type ResearchZipEntry = { name: string; buffer: ResearchArchiveInput };
+
+function researchArchiveBytes(input: ResearchArchiveInput): number {
+    return Array.isArray(input) ? input.reduce((sum, chunk) => sum + chunk.length, 0) : input.length;
+}
+
 export function buildNativeResearchZip(
-    files: { name: string; buffer: Buffer }[],
+    files: ResearchZipEntry[],
     store: boolean,
 ): Promise<Buffer> | undefined {
     if (process.env.RJ_NATIVE_RESEARCH_ZIP === 'false') return undefined;
-    const bytes = files.reduce((sum, file) => sum + file.buffer.length, 0);
+    const bytes = files.reduce((sum, file) => sum + researchArchiveBytes(file.buffer), 0);
     if (bytes < 128 * 1024 || bytes > 256 * 1024 * 1024 || files.length > 16_384) return undefined;
     if (files.some(({ name }) => name.includes('\\') || name.startsWith('/') || name.split('/').includes('..'))) return undefined;
-    return loadBinding()?.buildResearchZip?.(files, store);
+
+    const addon = loadBinding();
+    if (files.every((file): file is { name: string; buffer: Buffer } => Buffer.isBuffer(file.buffer))) {
+        return addon?.buildResearchZip?.(files, store);
+    }
+    return addon?.buildChunkedResearchZip?.(
+        files.map(({ name, buffer }) => ({ name, chunks: Array.isArray(buffer) ? buffer : [buffer] })),
+        store,
+    );
 }
 
-export function compressNativeResearchGzip(input: Buffer): Promise<Buffer> | undefined {
-    if (input.length < 128 * 1024 || process.env.RJ_NATIVE_RESEARCH_GZIP === 'false') return undefined;
-    return loadBinding()?.compressResearchGzip?.(input);
+export function compressNativeResearchGzip(input: ResearchArchiveInput): Promise<Buffer> | undefined {
+    if (researchArchiveBytes(input) < 128 * 1024 || process.env.RJ_NATIVE_RESEARCH_GZIP === 'false') return undefined;
+    const addon = loadBinding();
+    return Array.isArray(input) ? addon?.compressResearchGzipChunks?.(input) : addon?.compressResearchGzip?.(input);
 }
 
 export function sampleNativeResearchFeatureGrid(
