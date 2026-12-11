@@ -112,6 +112,7 @@ type ReplayNativeBinding = {
     ) => Promise<Float64Array>;
     scoreMobileAttentionGrid?: (input: NativeAttentionGridInput) => Promise<NativeAttentionGridState>;
     extractScreenshotArchive(input: Buffer, maxOutputBytes: number): Promise<NativeScreenshotArchive>;
+    selectBinaryScreenshotThumbnail?(input: Buffer, maxOutputBytes: number, sessionStartTime: number, targetTimestampMs?: number): Promise<Buffer | null>;
     summarizeBinaryScreenshotArchive?: (input: Buffer, maxOutputBytes: number) => Promise<BinaryScreenshotSummary | null>;
     inspectIngestJsonArtifact?: (
         input: Buffer,
@@ -184,6 +185,25 @@ export function projectNativeWebAttention(input: Buffer): Promise<string | null>
 export function summarizeNativeBinaryScreenshotArchive(input: Buffer): Promise<BinaryScreenshotSummary | null> | undefined {
     if (process.env.RJ_NATIVE_REPLAY_ARCHIVE === 'false') return undefined;
     return loadBinding()?.summarizeBinaryScreenshotArchive?.(input, NATIVE_ARTIFACT_OUTPUT_LIMIT);
+}
+
+export function selectNativeBinaryScreenshotThumbnail(
+    input: Buffer,
+    sessionStartTime: number,
+    targetTimestampMs?: number,
+): Promise<Buffer | null> | undefined {
+    if (input.length < 1024 * 1024 || input[0] !== 0x1f || input[1] !== 0x8b
+        || process.env.RJ_NATIVE_REPLAY_ARCHIVE === 'false' || !Number.isFinite(sessionStartTime)
+        || (targetTimestampMs !== undefined && !Number.isFinite(targetTimestampMs))) return undefined;
+    return loadBinding()?.selectBinaryScreenshotThumbnail?.(
+        input,
+        NATIVE_ARTIFACT_OUTPUT_LIMIT,
+        sessionStartTime,
+        targetTimestampMs,
+    ).catch((err) => {
+        logger.warn({ err, archiveSize: input.length }, 'Native screenshot thumbnail selection failed');
+        return null;
+    });
 }
 
 /** Decode gzip off the request thread and accept legacy uncompressed objects. */

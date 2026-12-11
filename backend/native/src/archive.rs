@@ -118,7 +118,11 @@ pub(super) struct BinarySummary {
     pub decoded_bytes: u32,
 }
 
-fn scan_binary_frames(mut reader: impl BufRead, limit: u32) -> Option<BinarySummary> {
+fn scan_binary_frames<R: BufRead>(
+    mut reader: R,
+    limit: u32,
+    mut read_frame: impl FnMut(&mut R, f64, &[u8; 3], usize) -> Option<()>,
+) -> Option<BinarySummary> {
     let mut summary = BinarySummary {
         count: 0,
         first_offset: f64::INFINITY,
@@ -147,15 +151,7 @@ fn scan_binary_frames(mut reader: impl BufRead, limit: u32) -> Option<BinarySumm
         if magic != [0xff, 0xd8, 0xff] {
             return None;
         }
-        let mut remaining = size - magic.len();
-        while remaining > 0 {
-            let consumed = reader.fill_buf().ok()?.len().min(remaining);
-            if consumed == 0 {
-                return None;
-            }
-            reader.consume(consumed);
-            remaining -= consumed;
-        }
+        read_frame(&mut reader, timestamp, &magic, size - magic.len())?;
         summary.count += 1;
         summary.first_offset = summary.first_offset.min(timestamp);
         summary.last_offset = summary.last_offset.max(timestamp);
@@ -164,14 +160,70 @@ fn scan_binary_frames(mut reader: impl BufRead, limit: u32) -> Option<BinarySumm
     (summary.count != 0).then_some(summary)
 }
 
+fn discard_jpeg_bytes(mut reader: impl BufRead, mut remaining: usize) -> Option<()> {
+    while remaining > 0 {
+        let consumed = reader.fill_buf().ok()?.len().min(remaining);
+        if consumed == 0 {
+            return None;
+        }
+        reader.consume(consumed);
+        remaining -= consumed;
+    }
+    Some(())
+}
+
+fn screenshot_reader(input: &[u8], limit: u32) -> impl BufRead + '_ {
+    let decoder = MultiGzDecoder::new(input).take(u64::from(limit) + 1);
+    BufReader::with_capacity(64 * 1024, decoder)
+}
+
 /// Verify the current binary format with a fixed-size buffer. No JPEG bytes
 /// are retained past the next block, and reading to EOF validates gzip CRCs.
 pub(super) fn summarize_binary(input: &[u8], limit: u32) -> Option<BinarySummary> {
     if input.starts_with(&[0x1f, 0x8b]) {
-        let reader = MultiGzDecoder::new(input).take(u64::from(limit) + 1);
-        return scan_binary_frames(BufReader::with_capacity(64 * 1024, reader), limit);
+        scan_binary_frames(
+            screenshot_reader(input, limit),
+            limit,
+            |reader, _, _, len| discard_jpeg_bytes(reader, len),
+        )
+    } else {
+        scan_binary_frames(input, limit, |reader, _, _, len| {
+            discard_jpeg_bytes(reader, len)
+        })
     }
-    scan_binary_frames(input, limit)
+}
+
+/// Keep only the selected JPEG while validating the entire gzip stream.
+/// The full parser handles legacy and partially valid archives.
+pub(super) fn select_binary_thumbnail(
+    input: &[u8],
+    limit: u32,
+    session_start: f64,
+    target: Option<f64>,
+) -> Option<Vec<u8>> {
+    let mut jpeg = Vec::new();
+    let mut best_timestamp = f64::INFINITY;
+    let mut best_distance = f64::INFINITY;
+    scan_binary_frames(
+        screenshot_reader(input, limit),
+        limit,
+        |reader, offset, magic, len| {
+            let timestamp = session_start + offset;
+            let distance = target.map_or(timestamp, |target| (timestamp - target).abs());
+            // The full parser orders frames chronologically and keeps the first exact tie.
+            if distance < best_distance || (distance == best_distance && timestamp < best_timestamp)
+            {
+                best_timestamp = timestamp;
+                best_distance = distance;
+                jpeg.resize(magic.len() + len, 0);
+                jpeg[..magic.len()].copy_from_slice(magic);
+                reader.read_exact(&mut jpeg[magic.len()..]).ok()
+            } else {
+                discard_jpeg_bytes(reader, len)
+            }
+        },
+    )?;
+    Some(jpeg)
 }
 
 fn binary_entries(bytes: &[u8]) -> io::Result<Vec<Entry>> {
@@ -351,6 +403,29 @@ mod tests {
             &input[entry.start as usize..entry.end as usize],
             &[0xff, 0xd8, 0xff, 4, 5]
         );
+    }
+
+    #[test]
+    fn selects_first_or_nearest_binary_jpeg_and_validates_gzip() {
+        let mut raw = Vec::new();
+        for (timestamp, label) in [(30_u64, 1), (10, 2), (20, 3), (10, 4)] {
+            raw.extend(timestamp.to_be_bytes());
+            raw.extend(4_u32.to_be_bytes());
+            raw.extend([0xff, 0xd8, 0xff, label]);
+        }
+        let size = raw.len() as u32;
+        let compressed = gzip(&raw);
+        for (target, label) in [(None, 2), (Some(115.0), 2), (Some(128.0), 1)] {
+            assert_eq!(
+                select_binary_thumbnail(&compressed, size, 100.0, target).unwrap(),
+                [0xff, 0xd8, 0xff, label]
+            );
+        }
+        assert!(select_binary_thumbnail(&compressed, size - 1, 100.0, None).is_none());
+        let mut damaged = compressed;
+        let crc = damaged.len() - 8;
+        damaged[crc] ^= 1;
+        assert!(select_binary_thumbnail(&damaged, size, 100.0, None).is_none());
     }
 
     #[test]
