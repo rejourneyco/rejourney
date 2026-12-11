@@ -1,4 +1,4 @@
-import { decodeArtifactBytes, projectNativeWebAttention } from '../services/nativeArtifactProcessing.js';
+import { accumulateNativeWebAttention, decodeArtifactBytes, projectNativeWebAttention } from '../services/nativeArtifactProcessing.js';
 import { normalizeHeatmapScreenName } from './heatmapScreens.js';
 
 const EVENT_TYPE_INCREMENTAL = 3;
@@ -57,6 +57,15 @@ const GRID_COLUMNS = 64;
 const GRID_ROWS = 160;
 const TOUCH_PRIOR_BUCKET_LIMIT = 300;
 const DWELL_DEPTH_BUCKETS = 100;
+const NATIVE_READ_BAND_MIN = 64;
+const NATIVE_SIGNAL_FIELDS = 8;
+const NATIVE_BUCKET_FIELDS = 6;
+const READ_CELLS = Float64Array.from(READ_BAND_ROWS.flatMap((row) => READ_BAND_COLUMNS.flatMap((column) =>
+    [column.frac, row.frac, row.weight, column.weight],
+)));
+const READ_BAND_NORMALIZER = READ_BAND_ROWS.reduce((total, row) =>
+    READ_BAND_COLUMNS.reduce((sum, column) => sum + row.weight * column.weight, total), 0,
+);
 
 // Converts the raw gap between two events into "engaged" attention time: below a fixation floor
 // nothing is credited, continuous engagement is capped at ~5s, and long idle gaps (user stepped
@@ -112,6 +121,25 @@ type AttentionPoint = {
     y: number;
     weight: number;
     kind: 'attention' | 'touch' | 'rage';
+    dwellMs: number;
+};
+
+type ReadBand = {
+    kind: 'readBand';
+    frame: WebAttentionHeatmapDimensions;
+    scrollX: number;
+    scrollY: number;
+    weight: number;
+};
+
+type AttentionSignal = AttentionPoint | ReadBand;
+
+type AttentionBucket = {
+    xSum: number;
+    ySum: number;
+    weight: number;
+    rageWeight: number;
+    touchWeight: number;
     dwellMs: number;
 };
 
@@ -216,7 +244,7 @@ function durationMsFromEvents(events: any[]): number | null {
 }
 
 function addPoint(
-    points: AttentionPoint[],
+    points: AttentionSignal[],
     rawX: unknown,
     rawY: unknown,
     frame: WebAttentionHeatmapDimensions,
@@ -252,7 +280,7 @@ function addPoint(
 // (warmer near the top, following the F-pattern) instead of a single center point,
 // which previously painted a hard vertical heat stripe down the middle of every page.
 function addReadBand(
-    points: AttentionPoint[],
+    points: AttentionSignal[],
     frame: WebAttentionHeatmapDimensions,
     scrollX: number,
     scrollY: number,
@@ -262,17 +290,9 @@ function addReadBand(
     const viewportHeight = frame.viewportHeight ?? 0;
     if (viewportWidth <= 0 || viewportHeight <= 0 || weight <= 0) return;
 
-    let normalizer = 0;
     for (const row of READ_BAND_ROWS) {
         for (const col of READ_BAND_COLUMNS) {
-            normalizer += row.weight * col.weight;
-        }
-    }
-    if (normalizer <= 0) return;
-
-    for (const row of READ_BAND_ROWS) {
-        for (const col of READ_BAND_COLUMNS) {
-            const cellWeight = (weight * row.weight * col.weight) / normalizer;
+            const cellWeight = (weight * row.weight * col.weight) / READ_BAND_NORMALIZER;
             if (cellWeight <= 0) continue;
             addPoint(points, viewportWidth * col.frac, viewportHeight * row.frac, frame, scrollX, scrollY, cellWeight, 'attention', cellWeight);
         }
@@ -280,7 +300,7 @@ function addReadBand(
 }
 
 function addNormalizedPoint(
-    points: AttentionPoint[],
+    points: AttentionSignal[],
     x: number,
     y: number,
     weight: number,
@@ -314,7 +334,7 @@ function readPositiveBucketEntries(buckets?: Record<string, number> | null): Arr
 }
 
 function addTouchPriorPoints(
-    points: AttentionPoint[],
+    points: AttentionSignal[],
     prior: WebAttentionTouchPrior | null | undefined,
     hasReplaySignals: boolean,
 ): number {
@@ -409,8 +429,8 @@ function buildDwellDepthProfile(points: AttentionPoint[]): number[] {
     return profile.map((value) => Math.round(value));
 }
 
-function aggregateHotspots(points: AttentionPoint[]): WebAttentionHotspot[] {
-    const buckets = new Map<string, { xSum: number; ySum: number; weight: number; rageWeight: number; touchWeight: number; dwellMs: number }>();
+function accumulateAttentionBuckets(points: AttentionPoint[]): AttentionBucket[] {
+    const buckets = new Map<string, AttentionBucket>();
     for (const point of points) {
         if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || point.weight <= 0) continue;
         const key = bucketKey(point.x, point.y);
@@ -424,8 +444,12 @@ function aggregateHotspots(points: AttentionPoint[]): WebAttentionHotspot[] {
         buckets.set(key, current);
     }
 
-    const maxWeight = Math.max(1, ...Array.from(buckets.values()).map((bucket) => bucket.weight));
-    return Array.from(buckets.values())
+    return Array.from(buckets.values());
+}
+
+function formatHotspots(buckets: AttentionBucket[]): WebAttentionHotspot[] {
+    const maxWeight = Math.max(1, ...buckets.map((bucket) => bucket.weight));
+    return buckets
         .map((bucket) => {
             const kind = bucket.rageWeight > 0
                 ? 'rage'
@@ -445,19 +469,20 @@ function aggregateHotspots(points: AttentionPoint[]): WebAttentionHotspot[] {
         .slice(0, 80);
 }
 
-export function buildWebAttentionHeatmap(
+function collectWebAttentionSignals(
     sessions: RrwebSessionInput[],
     fallbackDimensions: Partial<WebAttentionHeatmapDimensions> = {},
     touchPrior?: WebAttentionTouchPrior | null,
     routeName?: string | null,
-): WebAttentionHeatmapResult {
+) {
     let dimensions: WebAttentionHeatmapDimensions = mergeDimensions({
         pageWidth: null,
         pageHeight: null,
         viewportWidth: null,
         viewportHeight: null,
     }, fallbackDimensions);
-    const points: AttentionPoint[] = [];
+    const points: AttentionSignal[] = [];
+    let readBandCount = 0;
     let eventCount = 0;
     let sampledSessions = 0;
     let sessionDurationSumMs = 0;
@@ -507,7 +532,8 @@ export function buildWebAttentionHeatmap(
                     const cursorDwell = engaged * CURSOR_DWELL_SHARE;
                     addPoint(points, lastCursor.x, lastCursor.y, currentFrame(), scrollX, scrollY, cursorDwell, 'attention', cursorDwell);
                 }
-                addReadBand(points, currentFrame(), scrollX, scrollY, engaged * READING_DWELL_SHARE);
+                points.push({ kind: 'readBand', frame: currentFrame(), scrollX, scrollY, weight: engaged * READING_DWELL_SHARE });
+                readBandCount += 1;
             }
 
             const routeHint = normalizedRouteName ? routeHintFromEvent(event) : null;
@@ -589,29 +615,95 @@ export function buildWebAttentionHeatmap(
     }
 
     const priorSignalCount = addTouchPriorPoints(points, touchPrior, sampledSessions > 0 && eventCount > 0);
-    const hotspots = aggregateHotspots(points);
-    const dwellByDepth = buildDwellDepthProfile(points);
-    const confidence = (sampledSessions >= 12 && eventCount >= 1200) || (sampledSessions >= 4 && priorSignalCount >= 80)
+    const confidence: WebAttentionHeatmapResult['confidence'] = (sampledSessions >= 12 && eventCount >= 1200) || (sampledSessions >= 4 && priorSignalCount >= 80)
         ? 'high'
         : (sampledSessions >= 4 && eventCount >= 250) || priorSignalCount >= 12 || (sampledSessions >= 2 && eventCount >= 100)
             ? 'medium'
             : 'low';
 
-    return {
-        hotspots,
+    const summary = {
         sampledSessions,
         avgSessionDurationMs: sessionDurationCount > 0
             ? Math.round(sessionDurationSumMs / sessionDurationCount)
             : null,
-        dwellByDepth,
         eventCount,
-        generatedAt: new Date().toISOString(),
         confidence,
         pageWidth: dimensions.pageWidth ?? dimensions.viewportWidth ?? null,
         pageHeight: dimensions.pageHeight ?? dimensions.viewportHeight ?? null,
         viewportWidth: dimensions.viewportWidth ?? null,
         viewportHeight: dimensions.viewportHeight ?? null,
     };
+    return { points, readBandCount, summary };
+}
+
+function referenceSurface(signals: AttentionSignal[]) {
+    const points: AttentionPoint[] = [];
+    for (const signal of signals) {
+        if (signal.kind === 'readBand') {
+            addReadBand(points, signal.frame, signal.scrollX, signal.scrollY, signal.weight);
+        } else {
+            points.push(signal);
+        }
+    }
+    return {
+        hotspots: formatHotspots(accumulateAttentionBuckets(points)),
+        dwellByDepth: buildDwellDepthProfile(points),
+    };
+}
+
+async function nativeSurface(signals: AttentionSignal[]) {
+    const packed = new Float64Array(signals.length * NATIVE_SIGNAL_FIELDS);
+    for (let index = 0; index < signals.length; index += 1) {
+        const signal = signals[index];
+        const offset = index * NATIVE_SIGNAL_FIELDS;
+        if (signal.kind === 'readBand') {
+            const { pageWidth, pageHeight, viewportWidth, viewportHeight } = signal.frame;
+            packed.set([3, signal.scrollX, signal.scrollY, signal.weight,
+                pageWidth ?? viewportWidth ?? 0, pageHeight ?? viewportHeight ?? 0,
+                viewportWidth ?? 0, viewportHeight ?? 0], offset);
+        } else {
+            const kind = signal.kind === 'rage' ? 2 : signal.kind === 'touch' ? 1 : 0;
+            packed.set([kind, signal.x, signal.y, signal.weight, signal.dwellMs], offset);
+        }
+    }
+    const surface = await accumulateNativeWebAttention(packed, READ_CELLS, READ_BAND_NORMALIZER)?.catch(() => undefined);
+    if (!surface) return undefined;
+
+    const { buckets: values, depth } = surface;
+    const buckets: AttentionBucket[] = [];
+    for (let i = 0; i < values.length; i += NATIVE_BUCKET_FIELDS) {
+        buckets.push({
+            xSum: values[i], ySum: values[i + 1], weight: values[i + 2],
+            rageWeight: values[i + 3], touchWeight: values[i + 4], dwellMs: values[i + 5],
+        });
+    }
+    return {
+        hotspots: formatHotspots(buckets),
+        dwellByDepth: Array.from(depth, (value) => Math.round(value)),
+    };
+}
+
+export function buildWebAttentionHeatmap(
+    sessions: RrwebSessionInput[],
+    fallbackDimensions: Partial<WebAttentionHeatmapDimensions> = {},
+    touchPrior?: WebAttentionTouchPrior | null,
+    routeName?: string | null,
+): WebAttentionHeatmapResult {
+    const { points, summary } = collectWebAttentionSignals(sessions, fallbackDimensions, touchPrior, routeName);
+    return { ...summary, ...referenceSurface(points), generatedAt: new Date().toISOString() };
+}
+
+export async function buildWebAttentionHeatmapAsync(
+    sessions: RrwebSessionInput[],
+    fallbackDimensions: Partial<WebAttentionHeatmapDimensions> = {},
+    touchPrior?: WebAttentionTouchPrior | null,
+    routeName?: string | null,
+): Promise<WebAttentionHeatmapResult> {
+    const { points, readBandCount, summary } = collectWebAttentionSignals(sessions, fallbackDimensions, touchPrior, routeName);
+    const native = readBandCount >= NATIVE_READ_BAND_MIN && process.env.RJ_NATIVE_WEB_ATTENTION_GRID !== 'false'
+        ? await nativeSurface(points)
+        : undefined;
+    return { ...summary, ...(native ?? referenceSurface(points)), generatedAt: new Date().toISOString() };
 }
 
 export function dimensionsFromRrwebEnvelope(

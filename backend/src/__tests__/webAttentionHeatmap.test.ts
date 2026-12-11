@@ -1,13 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { gzipSync } from 'zlib';
 
 import {
     buildWebAttentionHeatmap,
+    buildWebAttentionHeatmapAsync,
     dimensionsFromRrwebEnvelope,
     extractRrwebAttentionEvents,
     extractRrwebEventsFromArtifact,
 } from '../utils/webAttentionHeatmap.js';
-import { projectNativeWebAttention } from '../services/nativeArtifactProcessing.js';
+import * as nativeArtifacts from '../services/nativeArtifactProcessing.js';
 
 const meta = (timestamp: number, width = 1440, height = 900, href = 'https://example.test/pricing') => ({
     type: 4,
@@ -236,6 +237,45 @@ describe('webAttentionHeatmap', () => {
         expect(centerHeavy.length).toBeLessThan(result.hotspots.length);
     });
 
+    it('preserves web heatmap buckets, dwell and tie ordering when native scoring succeeds or rejects', async () => {
+        const native = vi.spyOn(nativeArtifacts, 'accumulateNativeWebAttention');
+        try {
+            vi.stubEnv('RJ_NATIVE_WEB_ATTENTION_GRID', 'true');
+            const events = [meta(1_000), ...Array.from({ length: 96 }, (_, index) => {
+                const at = 1_400 + index * 400;
+                if (index === 5) return meta(at, 900, 600, 'https://example.test/other');
+                if (index === 10) return meta(at, 1450, 810);
+                if (index % 7 === 0) return incremental(at, { source: 3, x: 16, y: index * 19 });
+                if (index % 11 === 0) return incremental(at, { source: 2, type: 4, x: 900, y: 810 });
+                return incremental(at, { source: 1, positions: [{ x: index * 7, y: 171 }] });
+            })];
+            const sessions = [{ events, dimensions: { pageWidth: 1550, pageHeight: 3300 } }];
+            const prior = { touchBuckets: { '0.3:0.6': 5 }, rageTapBuckets: { '0.7,0.9': 3 } };
+            const stable = (result: ReturnType<typeof buildWebAttentionHeatmap>) => ({ ...result, generatedAt: '' });
+            const reference = stable(buildWebAttentionHeatmap(sessions, {}, prior, '/pricing'));
+            expect(reference.hotspots.length).toBeGreaterThan(10);
+            expect(stable(await buildWebAttentionHeatmapAsync(sessions, {}, prior, '/pricing'))).toEqual(reference);
+            expect(native).toHaveBeenCalledOnce();
+            if (native.mock.results[0]?.value) {
+                await expect(native.mock.results[0].value).resolves.toMatchObject({
+                    buckets: expect.any(Float64Array),
+                    depth: expect.any(Float64Array),
+                });
+            }
+
+            native.mockRejectedValueOnce(new Error('simulated native scoring failure'));
+            expect(stable(await buildWebAttentionHeatmapAsync(sessions, {}, prior, '/pricing'))).toEqual(reference);
+            expect(native).toHaveBeenCalledTimes(2);
+
+            vi.stubEnv('RJ_NATIVE_WEB_ATTENTION_GRID', 'false');
+            expect(stable(await buildWebAttentionHeatmapAsync(sessions, {}, prior, '/pricing'))).toEqual(reference);
+            expect(native).toHaveBeenCalledTimes(2);
+        } finally {
+            native.mockRestore();
+            vi.unstubAllEnvs();
+        }
+    });
+
     it('extracts gzipped rrweb envelopes', async () => {
         const artifact = gzipSync(JSON.stringify({
             format: 'rrweb',
@@ -270,7 +310,7 @@ describe('webAttentionHeatmap', () => {
                 { type: 5, timestamp: '4500', route: '/home', data: null },
             ],
         }));
-        const projection = projectNativeWebAttention(artifact);
+        const projection = nativeArtifacts.projectNativeWebAttention(artifact);
         if (!projection) return skip();
         expect(await projection).not.toContain('Product description');
 
@@ -285,7 +325,7 @@ describe('webAttentionHeatmap', () => {
         expect(heatmap(projected)).toEqual(heatmap(full));
 
         const legacy = Buffer.from(JSON.stringify([...full.events, { type: 5, data: ['legacy'] }]));
-        await expect(projectNativeWebAttention(legacy)).resolves.toBeNull();
+        await expect(nativeArtifacts.projectNativeWebAttention(legacy)).resolves.toBeNull();
         await expect(extractRrwebAttentionEvents(legacy)).resolves.toEqual(await extractRrwebEventsFromArtifact(legacy));
     });
 });

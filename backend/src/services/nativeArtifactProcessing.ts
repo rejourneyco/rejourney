@@ -88,7 +88,10 @@ type NativeAttentionGridInput = {
     useSeparableTouchScores: boolean;
 };
 
+type WebAttentionSurface = { buckets: Float64Array; depth: Float64Array };
+
 type ReplayNativeBinding = {
+    accumulateWebAttention?: (signals: Float64Array, readCells: Float64Array, normalizer: number) => Promise<WebAttentionSurface>;
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
     summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
@@ -208,6 +211,14 @@ export function computeNativeMobileAttentionTouchScores(
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
     return loadBinding()?.scoreMobileAttentionGrid?.(input);
+}
+
+export function accumulateNativeWebAttention(
+    signals: Float64Array,
+    readCells: Float64Array,
+    normalizer: number,
+): Promise<WebAttentionSurface> | undefined {
+    return loadBinding()?.accumulateWebAttention?.(signals, readCells, normalizer);
 }
 
 export function buildNativeResearchZip(
