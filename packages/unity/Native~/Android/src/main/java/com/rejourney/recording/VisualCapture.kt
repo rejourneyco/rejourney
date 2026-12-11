@@ -4,9 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Rect
 import android.view.View
-import com.rejourney.utility.gzipCompress
+import com.rejourney.utility.DataCompression
 import java.io.File
-import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
@@ -116,9 +115,9 @@ class VisualCapture private constructor(private val context: Context) {
     }
 
     private fun archive(frames: List<Frame>, origin: Long): ByteArray? {
-        val out = ByteBuffer.allocate(frames.sumOf { 12 + it.jpeg.size })
-        for (frame in frames) out.putLong((frame.timestamp - origin).coerceAtLeast(0L)).putInt(frame.jpeg.size).put(frame.jpeg)
-        return out.array().gzipCompress()
+        val jpegs = Array(frames.size) { frames[it].jpeg }
+        val offsets = LongArray(frames.size) { (frames[it].timestamp - origin).coerceAtLeast(0L) }
+        return DataCompression.gzipScreenshotFrames(jpegs, offsets)
     }
 
     private fun ship(batch: Batch) {
