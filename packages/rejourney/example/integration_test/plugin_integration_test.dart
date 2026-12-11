@@ -10,7 +10,14 @@ const _livePublicKey = String.fromEnvironment('REJOURNEY_PUBLIC_KEY');
 const _liveApiUrl = String.fromEnvironment('REJOURNEY_API_URL');
 
 void main() {
-  IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+
+  if (defaultTargetPlatform == TargetPlatform.iOS) {
+    // XCTest can enable accessibility after the test records its initial
+    // handles. Keep the platform setting fixed; testWidgets owns its handle.
+    setUp(() => binding.platformDispatcher.semanticsEnabledTestValue = false);
+    tearDown(binding.platformDispatcher.clearSemanticsEnabledTestValue);
+  }
 
   testWidgets('native bridge and real example flow work together', (
     WidgetTester tester,
@@ -100,8 +107,16 @@ void main() {
     }
 
     await tester.tap(find.byKey(const Key('complete-purchase')));
-    await tester.pump();
-    expect(find.text('Purchase event recorded'), findsOneWidget);
+    final purchaseConfirmation = find.text('Purchase event recorded');
+    // The button awaits the native event call before showing its confirmation.
+    for (
+      var frame = 0;
+      frame < 50 && purchaseConfirmation.evaluate().isEmpty;
+      frame++
+    ) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(purchaseConfirmation, findsOneWidget);
 
     await tester.pageBack();
     await tester.pump();
