@@ -9,10 +9,12 @@ mod hierarchy_summary;
 mod network_rollup;
 mod research_archive;
 mod research_jpeg;
+mod research_screen_versions;
 mod web_attention;
 
 pub use attention::compute_mobile_attention_touch_scores;
 pub use attention_grid::score_mobile_attention_grid;
+pub use research_screen_versions::build_research_screen_versions;
 
 use napi::{
     Env, Error, Result, Task,

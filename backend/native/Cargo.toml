@@ -13,6 +13,7 @@ maxminddb = "0.31"
 memchr = "2"
 napi = { version = "3", default-features = false, features = ["napi8"] }
 napi-derive = "3"
+ring = { version = "0.17", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 
