@@ -161,10 +161,16 @@ describe('screenshot frame clock normalization', () => {
             session: { startedAt: new Date(normalizedSessionStartMs) },
         });
         expect(normalized.normalized).toBe(true);
-        expect(normalized.frames).toEqual(await extractFramesFromArchive(normalized.data, normalizedSessionStartMs));
-        expect(normalized.frames?.[0].data).toEqual(frame);
+        const extracted = await extractFramesFromArchive(normalized.data, normalizedSessionStartMs);
+        expect(normalized.frames).toHaveLength(1);
+        expect(extracted).toHaveLength(1);
+        const [{ data: extractedBytes, ...extractedFrame }] = extracted;
+        const [{ data: verifiedBytes, ...verifiedFrame }] = normalized.frames!;
+        expect(verifiedFrame).toEqual(extractedFrame);
+        expect(verifiedBytes.equals(extractedBytes)).toBe(true);
+        expect(verifiedBytes.equals(frame)).toBe(true);
         const buffered = normalizeScreenshotArchiveClockFields(archive, normalizedSessionStartMs);
-        expect(gunzipSync(normalized.data)).toEqual(gunzipSync(buffered.data));
+        expect(gunzipSync(normalized.data).equals(gunzipSync(buffered.data))).toBe(true);
     });
 
     it('matches fallback output for concatenated binaries with frames out of order', async () => {
