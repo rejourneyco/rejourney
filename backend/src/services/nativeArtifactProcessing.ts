@@ -91,6 +91,7 @@ type NativeAttentionGridInput = {
 type ReplayNativeBinding = {
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
+    projectSdkEvents?: (input: Buffer) => Promise<string | null>;
     summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
     decodeResearchJpegFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer | null>;
     sampleResearchFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer>;
@@ -178,6 +179,14 @@ export function projectNativeWebAttention(input: Buffer): Promise<string | null>
         && !input.includes('"texts":[{') && !input.includes('"attributes":[{')
         && !input.includes('"removes":[{')) return undefined;
     return loadBinding()?.projectWebAttention?.(input);
+}
+
+export function projectNativeSdkEvents(input: Buffer): Promise<string | null> | undefined {
+    if (input.length < 2 * 1024 * 1024 || input.length > NATIVE_ARTIFACT_OUTPUT_LIMIT
+        || process.env.RJ_NATIVE_SDK_EVENT_PROJECTION === 'false') return undefined;
+    if (!input.includes('"payload"') && !input.includes('"properties"') && !input.includes('"message"')
+        && !input.includes('"stack"') && !input.includes('"responseBody"') && !input.includes('"requestBody"')) return undefined;
+    return loadBinding()?.projectSdkEvents?.(input);
 }
 
 export function summarizeNativeBinaryScreenshotArchive(input: Buffer): Promise<BinaryScreenshotSummary | null> | undefined {

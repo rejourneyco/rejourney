@@ -15,6 +15,10 @@ enum Shape {
     Events,
     Event,
     EventData,
+    SdkEnvelope,
+    SdkEvents,
+    SdkEvent,
+    SdkEventMetadata,
 }
 
 enum Field {
@@ -39,6 +43,64 @@ impl Shape {
                 "source" | "type" | "x" | "y" | "width" | "height" | "positions" | "payload"
                 | "href" | "url" | "location" | "route" | "screen" | "screenName",
             ) => Some(Field::Raw),
+            (Self::SdkEnvelope, "events") => Some(Field::Project(Self::SdkEvents)),
+            (Self::SdkEnvelope, "deviceInfo" | "device_info") => Some(Field::Raw),
+            (Self::SdkEvent, "payload" | "properties") => {
+                Some(Field::Project(Self::SdkEventMetadata))
+            }
+            // Keep the fields read by the SDK timeline and its compatibility helpers.
+            (
+                Self::SdkEvent,
+                "type"
+                | "state"
+                | "frustrationKind"
+                | "gestureType"
+                | "timestamp"
+                | "startTimestamp"
+                | "ts"
+                | "endTimestamp"
+                | "x"
+                | "y"
+                | "touches"
+                | "label"
+                | "targetLabel"
+                | "name"
+                | "count"
+                | "direction"
+                | "scale"
+                | "angle"
+                | "screen"
+                | "screenName"
+                | "entering"
+                | "viewId"
+                | "totalBackgroundTime"
+                | "durationMs"
+                | "duration"
+                | "backgroundDuration"
+                | "scheme"
+                | "redacted"
+                | "keyPressCount"
+                | "method"
+                | "url"
+                | "urlHost"
+                | "urlPath"
+                | "statusCode"
+                | "status"
+                | "success"
+                | "errorMessage"
+                | "requestBodySize"
+                | "responseBodySize"
+                | "level"
+                | "phase"
+                | "continued"
+                | "outcome"
+                | "gameplayId",
+            ) => Some(Field::Raw),
+            (
+                Self::SdkEventMetadata,
+                "gestureType" | "frustrationKind" | "timestamp" | "label" | "targetLabel"
+                | "target" | "x" | "y" | "touches" | "gameplayId",
+            ) => Some(Field::Raw),
             _ => None,
         }
     }
@@ -54,9 +116,11 @@ impl<'de> DeserializeSeed<'de> for Project<'_> {
 
     fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
         match self.shape {
-            Shape::Events => de.deserialize_seq(self),
-            Shape::Envelope | Shape::Event => de.deserialize_map(self),
-            Shape::EventData => de.deserialize_option(self),
+            Shape::Events | Shape::SdkEvents => de.deserialize_seq(self),
+            Shape::Envelope | Shape::Event | Shape::SdkEnvelope | Shape::SdkEvent => {
+                de.deserialize_map(self)
+            }
+            Shape::EventData | Shape::SdkEventMetadata => de.deserialize_option(self),
         }
     }
 }
@@ -108,13 +172,18 @@ impl<'de> Visitor<'de> for Project<'_> {
     fn visit_seq<S: SeqAccess<'de>>(self, mut events: S) -> Result<(), S::Error> {
         self.output.push('[');
         let array_start = self.output.len();
+        let event_shape = if matches!(self.shape, Shape::SdkEvents) {
+            Shape::SdkEvent
+        } else {
+            Shape::Event
+        };
         loop {
             let previous_len = self.output.len();
             if previous_len != array_start {
                 self.output.push(',');
             }
             let event = Project {
-                shape: Shape::Event,
+                shape: event_shape,
                 output: self.output,
             };
             if events.next_element_seed(event)?.is_none() {
@@ -127,10 +196,18 @@ impl<'de> Visitor<'de> for Project<'_> {
     }
 }
 
-pub fn project(input: &[u8]) -> Option<String> {
+pub fn project_web_attention(input: &[u8]) -> Option<String> {
+    project(input, Shape::Envelope, Shape::Events)
+}
+
+pub fn project_sdk_events(input: &[u8]) -> Option<String> {
+    project(input, Shape::SdkEnvelope, Shape::SdkEvents)
+}
+
+fn project(input: &[u8], envelope: Shape, events: Shape) -> Option<String> {
     let shape = match input.iter().find(|byte| !byte.is_ascii_whitespace())? {
-        b'{' => Shape::Envelope,
-        b'[' => Shape::Events,
+        b'{' => envelope,
+        b'[' => events,
         _ => return None,
     };
     let mut output = String::with_capacity(4096);
@@ -147,7 +224,26 @@ pub fn project(input: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::project;
+    use super::{project_sdk_events, project_web_attention as project};
+
+    #[test]
+    fn keeps_sdk_metadata_aliases_and_drops_unused_event_details() {
+        let input = br#"{"sdk":"sdk-name","events":[
+            {"type":"touch","name":"Tap","payload":{"gameplayId":"g","timestamp":"123","secret":"skip"},"touches":[{"x":3,"y":4}],"properties":{"target":"UIView","label":null}},
+            {"type":"network_request","url":"https://example.test/","statusCode":"503","success":false,"responseBody":{"skip":true}},
+            {"type":"gesture","frustrationKind":"legacy","frustrationKind":"dead_tap","properties":null}
+        ],"device_info":{"width":320,"height":480}}"#;
+        assert_eq!(
+            project_sdk_events(input).as_deref(),
+            Some(concat!(
+                r#"{"events":[{"type":"touch","name":"Tap","payload":{"gameplayId":"g","timestamp":"123"},"touches":[{"x":3,"y":4}],"properties":{"target":"UIView","label":null}},"#,
+                r#"{"type":"network_request","url":"https://example.test/","statusCode":"503","success":false},"#,
+                r#"{"type":"gesture","frustrationKind":"legacy","frustrationKind":"dead_tap","properties":null}],"device_info":{"width":320,"height":480}}"#,
+            ))
+        );
+        assert!(project_sdk_events(br#"[{"type":"touch","properties":["legacy"]}]"#).is_none());
+        assert!(project_sdk_events(br#"[{"type":"log","message":{]} }]"#).is_none());
+    }
 
     #[test]
     fn projects_dom_events_and_preserves_nulls_and_duplicate_keys() {
