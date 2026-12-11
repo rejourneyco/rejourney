@@ -20,6 +20,8 @@ pub use research_identifiers::hash_research_identifiers;
 pub use session_csv::encode_session_csv;
 pub use web_attention_grid::accumulate_web_attention;
 
+use flate2::Compression;
+
 use napi::{
     Env, Error, Result, Task,
     bindgen_prelude::{AsyncTask, Buffer},
@@ -370,14 +372,14 @@ pub fn build_research_zip(files: Vec<ResearchZipFile>, store: bool) -> AsyncTask
     AsyncTask::new(BuildResearchZip { files, store })
 }
 
-pub struct CompressResearchGzip(Buffer);
+pub struct CompressGzip(Buffer, Compression);
 
-impl Task for CompressResearchGzip {
+impl Task for CompressGzip {
     type Output = Buffer;
     type JsValue = Buffer;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        research_archive::gzip_bytes(&self.0)
+        archive::gzip_bytes(&self.0, self.1)
             .map(Buffer::from)
             .map_err(|err| Error::from_reason(err.to_string()))
     }
@@ -388,8 +390,13 @@ impl Task for CompressResearchGzip {
 }
 
 #[napi]
-pub fn compress_research_gzip(input: Buffer) -> AsyncTask<CompressResearchGzip> {
-    AsyncTask::new(CompressResearchGzip(input))
+pub fn compress_research_gzip(input: Buffer) -> AsyncTask<CompressGzip> {
+    AsyncTask::new(CompressGzip(input, Compression::default()))
+}
+
+#[napi]
+pub fn compress_artifact_gzip(input: Buffer) -> AsyncTask<CompressGzip> {
+    AsyncTask::new(CompressGzip(input, Compression::best()))
 }
 
 pub struct ResearchFeatureGrid {

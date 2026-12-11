@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
-import { gunzip } from 'node:zlib';
+import { gzip, gunzip } from 'node:zlib';
 import { logger } from '../logger.js';
 import type { MmdbGeoData } from './geoIpMmdb.js';
 
@@ -100,6 +100,7 @@ type ReplayNativeBinding = {
     decodeResearchJpegFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer | null>;
     sampleResearchFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer>;
     compressResearchGzip?: (input: Buffer) => Promise<Buffer>;
+    compressArtifactGzip?: (input: Buffer) => Promise<Buffer>;
     buildResearchZip?: (files: { name: string; buffer: Buffer }[], store: boolean) => Promise<Buffer>;
     computeMobileAttentionTouchScores?: (
         tiles: Uint32Array,
@@ -166,6 +167,7 @@ export function summarizeNativeNetworkArtifact(input: Buffer): Promise<NativeNet
 }
 
 const gunzipAsync = promisify(gunzip);
+const gzipAsync = promisify(gzip);
 const NATIVE_ARTIFACT_OUTPUT_LIMIT = 256 * 1024 * 1024;
 
 export function projectNativeWebAttention(input: Buffer): Promise<string | null> | undefined {
@@ -184,11 +186,14 @@ export function summarizeNativeBinaryScreenshotArchive(input: Buffer): Promise<B
 }
 
 /** Decode gzip off the request thread and accept legacy uncompressed objects. */
-export async function decodeArtifactBytes(data: Buffer): Promise<Buffer> {
+export async function decodeArtifactBytes(data: Buffer, maxOutputLength?: number): Promise<Buffer> {
     if (data[0] !== 0x1f || data[1] !== 0x8b) return data;
     const reportedSize = data.length >= 18 ? data.readUInt32LE(data.length - 4) : 0;
-    if (Math.max(data.length, reportedSize) >= 32 * 1024 && process.env.RJ_NATIVE_REPLAY_JSON !== 'false') {
-        const native = loadBinding()?.inspectIngestJsonArtifact?.(data, NATIVE_ARTIFACT_OUTPUT_LIMIT, undefined);
+    const nativeLimit = maxOutputLength ?? NATIVE_ARTIFACT_OUTPUT_LIMIT;
+    if (Number.isInteger(nativeLimit) && nativeLimit >= 1 && nativeLimit <= 0xffff_ffff
+        && reportedSize <= nativeLimit && Math.max(data.length, reportedSize) >= 8 * 1024
+        && process.env.RJ_NATIVE_REPLAY_JSON !== 'false') {
+        const native = loadBinding()?.inspectIngestJsonArtifact?.(data, nativeLimit, undefined);
         if (native) {
             try {
                 const { inflated } = await native;
@@ -198,7 +203,21 @@ export async function decodeArtifactBytes(data: Buffer): Promise<Buffer> {
             }
         }
     }
-    return gunzipAsync(data);
+    return maxOutputLength === undefined
+        ? gunzipAsync(data)
+        : gunzipAsync(data, { maxOutputLength });
+}
+
+export async function compressArtifactGzip(data: Buffer): Promise<Buffer> {
+    if (data.byteLength >= 8 * 1024 && process.env.RJ_NATIVE_ARTIFACT_GZIP !== 'false') {
+        try {
+            const compressed = await loadBinding()?.compressArtifactGzip?.(data);
+            if (compressed) return compressed;
+        } catch (err) {
+            logger.warn({ err }, 'Rust artifact gzip writer failed; falling back to Node gzip');
+        }
+    }
+    return gzipAsync(data, { level: 9 });
 }
 
 export function computeNativeMobileAttentionTouchScores(

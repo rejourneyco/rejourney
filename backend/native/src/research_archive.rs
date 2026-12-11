@@ -1,5 +1,4 @@
-use flate2::{Compression, write::GzEncoder};
-use std::io::{self, Cursor, Write};
+use std::io::{Cursor, Write};
 use zip::{CompressionMethod, ZipWriter, result::ZipResult, write::SimpleFileOptions};
 
 pub(crate) fn create_zip<'a>(
@@ -22,21 +21,14 @@ pub(crate) fn create_zip<'a>(
     Ok(archive.finish()?.into_inner())
 }
 
-pub(crate) fn gzip_bytes(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
-    encoder.write_all(bytes)?;
-    encoder.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::read::GzDecoder;
     use std::io::Read;
     use zip::ZipArchive;
 
     #[test]
-    fn stores_and_compresses_archive_entries_without_changing_bytes() {
+    fn preserves_archive_entry_bytes() {
         let file = b"synthetic research contents".repeat(8192);
         for store in [true, false] {
             let output = create_zip(
@@ -62,11 +54,5 @@ mod tests {
             entry.read_to_end(&mut bytes).unwrap();
             assert_eq!(bytes, file);
         }
-        let compressed = gzip_bytes(&file).unwrap();
-        let mut bytes = Vec::new();
-        GzDecoder::new(compressed.as_slice())
-            .read_to_end(&mut bytes)
-            .unwrap();
-        assert_eq!(bytes, file);
     }
 }

@@ -109,6 +109,23 @@ describe('storage artifact reader', () => {
         expect(batches.flatMap((batch) => batch.events)).toHaveLength(2);
     });
 
+    it('enforces the per-artifact cap across gzip members', async () => {
+        const events = [{ type: 'custom', text: 'é'.repeat(9000) }];
+        const raw = Buffer.from(JSON.stringify(events));
+        const split = Math.floor(raw.length / 2);
+        const data = Buffer.concat([gzipSync(raw.subarray(0, split)), gzipSync(raw.subarray(split))]);
+        const withLimit = (maxDecompressedBytesPerArtifact: number) => createStorageArtifactReader({
+            db: harness.db,
+            download: async (_project, key) => key === 'k/events-1.json.gz' ? data : null,
+            maxDecompressedBytesPerArtifact,
+        });
+
+        expect(await collect(withLimit(raw.length).readEventBatches({ projectId, sessionId })))
+            .toEqual([{ events, bytes: raw.length }]);
+        expect(await collect(withLimit(raw.length - 1).readEventBatches({ projectId, sessionId })))
+            .toEqual([{ events: [], capReached: true }]);
+    });
+
     it('stops at the artifact-count cap', async () => {
         const batches = await collect(reader({ maxArtifactsPerSession: 1 }).readEventBatches({ projectId, sessionId }));
         expect(batches).toEqual([{ events: [{ type: 'touch', n: 1 }, { type: 'touch', n: 2 }], bytes: expect.any(Number) }, { events: [], capReached: true }]);

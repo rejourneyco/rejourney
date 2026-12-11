@@ -129,7 +129,8 @@ describe('screenshot frame clock normalization', () => {
     });
 
     it('reuses frames when verifying a normalized legacy archive from storage', async () => {
-        const archive = tarGzipFile(`${rawSessionStartMs}_1_500.jpeg`, jpeg);
+        const frame = Buffer.concat([jpeg, Buffer.alloc(12 * 1024)]);
+        const archive = tarGzipFile(`${rawSessionStartMs}_1_500.jpeg`, frame);
         vi.mocked(uploadToS3ForArtifact).mockResolvedValueOnce({ success: true, endpointId: 'endpoint' });
         const normalized = await normalizeScreenshotArchiveClockFieldsInStorage({
             data: archive,
@@ -139,7 +140,7 @@ describe('screenshot frame clock normalization', () => {
         });
         expect(normalized.normalized).toBe(true);
         expect(normalized.frames).toEqual(await extractFramesFromArchive(normalized.data, normalizedSessionStartMs));
-        expect(normalized.frames?.[0].data).toEqual(jpeg);
+        expect(normalized.frames?.[0].data).toEqual(frame);
     });
 
     it('matches fallback output for concatenated binaries with frames out of order', async () => {

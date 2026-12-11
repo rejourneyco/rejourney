@@ -1,5 +1,9 @@
-use flate2::bufread::{GzDecoder, MultiGzDecoder};
-use std::io::{self, BufRead, BufReader, Read};
+use flate2::{
+    Compression,
+    bufread::{GzDecoder, MultiGzDecoder},
+    write::GzEncoder,
+};
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 const MAX_JPEG_BYTES: usize = 10 * 1024 * 1024;
 const FRAME_HEADER_BYTES: usize = 12;
@@ -17,6 +21,12 @@ pub(crate) struct Archive {
     pub inflated: Option<Vec<u8>>,
     pub binary: bool,
     pub entries: Vec<Entry>,
+}
+
+pub(crate) fn gzip_bytes(bytes: &[u8], compression: Compression) -> io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), compression);
+    encoder.write_all(bytes)?;
+    encoder.finish()
 }
 
 pub(crate) fn inflate_gzip(mut input: &[u8], limit: u32) -> io::Result<Vec<u8>> {
@@ -230,13 +240,22 @@ pub(crate) fn decode(input: &[u8], limit: u32) -> io::Result<Archive> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::{Compression, write::GzEncoder};
-    use std::io::Write;
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-        enc.write_all(bytes).unwrap();
-        enc.finish().unwrap()
+        gzip_bytes(bytes, Compression::fast()).unwrap()
+    }
+
+    #[test]
+    fn preserves_bytes_at_research_and_artifact_compression_levels() {
+        let input = b"synthetic replay artifact contents".repeat(8192);
+        for level in [Compression::default(), Compression::best()] {
+            let compressed = gzip_bytes(&input, level).unwrap();
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(compressed.as_slice())
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, input);
+        }
     }
 
     #[test]
