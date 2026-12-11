@@ -87,3 +87,5 @@ mod tests {
         unsafe { rejourney_rust_gzip_free(invalid.data, invalid.len) };
     }
 }
+
+mod frames;

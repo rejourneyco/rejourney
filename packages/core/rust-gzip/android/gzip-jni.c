@@ -2,14 +2,7 @@
 #include <limits.h>
 #include "RejourneyRustGzip.h"
 
-JNIEXPORT jbyteArray JNICALL Java_com_rejourney_utility_NativeGzip_compress(JNIEnv *env, jclass type, jbyteArray input) {
-    (void)type;
-    if (!input) return NULL;
-    jsize size = (*env)->GetArrayLength(env, input);
-    jbyte *source = (*env)->GetByteArrayElements(env, input, NULL);
-    if (!source) return NULL;
-    RejourneyGzipBytes encoded = rejourney_rust_gzip((uint8_t *)source, (size_t)size);
-    (*env)->ReleaseByteArrayElements(env, input, source, JNI_ABORT);
+static jbyteArray copy_gzip_result(JNIEnv *env, RejourneyGzipBytes encoded) {
     if (!encoded.data) return NULL;
     jbyteArray output = NULL;
     if (encoded.len <= INT_MAX) {
@@ -18,4 +11,51 @@ JNIEXPORT jbyteArray JNICALL Java_com_rejourney_utility_NativeGzip_compress(JNIE
     }
     rejourney_rust_gzip_free(encoded.data, encoded.len);
     return output;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_rejourney_utility_NativeGzip_compress(JNIEnv *env, jclass type, jbyteArray input) {
+    (void)type;
+    if (!input) return NULL;
+    jsize size = (*env)->GetArrayLength(env, input);
+    jbyte *source = (*env)->GetByteArrayElements(env, input, NULL);
+    if (!source) return NULL;
+    RejourneyGzipBytes encoded = rejourney_rust_gzip((uint8_t *)source, (size_t)size);
+    (*env)->ReleaseByteArrayElements(env, input, source, JNI_ABORT);
+    return copy_gzip_result(env, encoded);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_rejourney_utility_NativeGzip_compressFrames(
+    JNIEnv *env, jclass type, jobjectArray frames, jlongArray offsets
+) {
+    (void)type;
+    if (!frames || !offsets) return NULL;
+    jsize count = (*env)->GetArrayLength(env, frames);
+    if (count != (*env)->GetArrayLength(env, offsets) || count == 0) return NULL;
+    jlong *timestamps = (*env)->GetLongArrayElements(env, offsets, NULL);
+    if (!timestamps) return NULL;
+
+    FrameEncoder *encoder = rejourney_rust_frame_encoder_new();
+    bool complete = true;
+    for (jsize index = 0; index < count; index++) {
+        jbyteArray frame = (jbyteArray)(*env)->GetObjectArrayElement(env, frames, index);
+        if (!frame) {
+            complete = false;
+            break;
+        }
+        jsize size = (*env)->GetArrayLength(env, frame);
+        jbyte *bytes = size ? (*env)->GetByteArrayElements(env, frame, NULL) : NULL;
+        complete = (!size || bytes) && rejourney_rust_frame_encoder_push(
+            encoder, (const uint8_t *)bytes, (size_t)size, (uint64_t)timestamps[index]
+        );
+        if (bytes) (*env)->ReleaseByteArrayElements(env, frame, bytes, JNI_ABORT);
+        (*env)->DeleteLocalRef(env, frame);
+        if (!complete) break;
+    }
+    (*env)->ReleaseLongArrayElements(env, offsets, timestamps, JNI_ABORT);
+
+    if (!complete) {
+        rejourney_rust_frame_encoder_free(encoder);
+        return NULL;
+    }
+    return copy_gzip_result(env, rejourney_rust_frame_encoder_finish(encoder));
 }

@@ -18,6 +18,7 @@ package com.rejourney.utility
 
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
 import java.util.zip.Deflater
 import java.util.zip.GZIPOutputStream
 
@@ -53,6 +54,30 @@ object DataCompression {
         }
     }
 
+    // Android replay bundles use a big-endian offset and length before each JPEG.
+    internal fun gzipScreenshotFrames(frames: Array<ByteArray>, offsetsMillis: LongArray): ByteArray? {
+        if (frames.size != offsetsMillis.size) return null
+        if (frames.sumOf { it.size.toLong() + 12 } >= 8 * 1024) {
+            NativeGzip.tryCompressFrames(frames, offsetsMillis)?.let { return it }
+        }
+        return try {
+            val output = ByteArrayOutputStream()
+            val header = ByteBuffer.allocate(12)
+            GzipLevel9OutputStream(output).use { gzip ->
+                for (index in frames.indices) {
+                    val jpeg = frames[index]
+                    header.clear()
+                    header.putLong(offsetsMillis[index]).putInt(jpeg.size)
+                    gzip.write(header.array())
+                    gzip.write(jpeg)
+                }
+            }
+            output.toByteArray()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
      * Compress string using gzip
      */
@@ -74,10 +99,18 @@ private object NativeGzip {
     @JvmStatic
     private external fun compress(data: ByteArray): ByteArray?
 
-    fun tryCompress(data: ByteArray): ByteArray? {
+    @JvmStatic
+    private external fun compressFrames(frames: Array<ByteArray>, offsetsMillis: LongArray): ByteArray?
+
+    fun tryCompress(data: ByteArray): ByteArray? = withNative { compress(data) }
+
+    fun tryCompressFrames(frames: Array<ByteArray>, offsetsMillis: LongArray): ByteArray? =
+        withNative { compressFrames(frames, offsetsMillis) }
+
+    private inline fun withNative(compress: () -> ByteArray?): ByteArray? {
         if (!loaded) return null
         return try {
-            compress(data)
+            compress()
         } catch (_: UnsatisfiedLinkError) {
             null
         }

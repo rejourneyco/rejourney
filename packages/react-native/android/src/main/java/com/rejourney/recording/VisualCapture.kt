@@ -36,7 +36,7 @@ import android.widget.ImageView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.rejourney.engine.DiagnosticLog
-import com.rejourney.utility.gzipCompress
+import com.rejourney.utility.DataCompression
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.ref.WeakReference
@@ -1128,28 +1128,11 @@ class VisualCapture private constructor(private val context: Context) {
     }
     
     private fun packageFrameBundle(images: List<Pair<ByteArray, Long>>, sessionEpoch: Long): ByteArray? {
-        // Create simple tar-like format and gzip it
-        val tarStream = ByteArrayOutputStream()
-        
-        for ((jpeg, timestamp) in images) {
-            // Simple frame header: timestamp (8 bytes) + size (4 bytes) + data
-            val ts = (timestamp - sessionEpoch).coerceAtLeast(0L)
-            tarStream.write(longToBytes(ts))
-            tarStream.write(intToBytes(jpeg.size))
-            tarStream.write(jpeg)
-        }
-        
-        return tarStream.toByteArray().gzipCompress()
+        val frames = Array(images.size) { images[it].first }
+        val offsets = LongArray(images.size) { (images[it].second - sessionEpoch).coerceAtLeast(0L) }
+        return DataCompression.gzipScreenshotFrames(frames, offsets)
     }
-    
-    private fun longToBytes(value: Long): ByteArray {
-        return ByteArray(8) { i -> (value shr (56 - 8 * i)).toByte() }
-    }
-    
-    private fun intToBytes(value: Int): ByteArray {
-        return ByteArray(4) { i -> (value shr (24 - 8 * i)).toByte() }
-    }
-    
+
     private fun flushBufferToDisk() {
         val frames = stateLock.withLock { screenshots.toList() }
         val path = framesDiskPath ?: return
