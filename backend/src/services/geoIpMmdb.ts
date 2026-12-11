@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { logger } from '../logger.js';
+import { lookupNativeGeoIp } from './nativeArtifactProcessing.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -188,6 +189,24 @@ export async function lookupGeoIpFromMmdb(ip: string): Promise<MmdbGeoData | nul
     const ready = await ensureMmdbReady();
     if (!ready) {
         return null;
+    }
+
+    const native = lookupNativeGeoIp(MMDB_PATH, ip);
+    if (native) {
+        try {
+            const result = await native;
+            if (!result || !Object.values(result).some((value) => value != null)) return null;
+            return {
+                city: result.city ?? null,
+                region: result.region ?? null,
+                countryCode: result.countryCode ?? null,
+                latitude: result.latitude ?? null,
+                longitude: result.longitude ?? null,
+                timezone: result.timezone ?? null,
+            };
+        } catch (error) {
+            logger.debug({ error }, 'Native GeoIP lookup failed, using mmdblookup');
+        }
     }
 
     const [countryCodeOut, cityOut, regionOut, timezoneOut, latitudeOut, longitudeOut] = await Promise.all([
