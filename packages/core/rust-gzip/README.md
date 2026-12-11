@@ -1,6 +1,8 @@
 # Rejourney SDK gzip
 
-The native iOS Swift package links a static XCFramework built from this crate. The shared Swift source uses Rust for payloads of at least 8 KiB when the module is available. The platform gzip implementation handles smaller payloads and builds without the binary module.
+The native iOS Swift package links a static XCFramework. The React Native, Flutter, and Unity Android packages ship the JNI library. On these paths, Rust compresses payloads of at least 8 KiB when the native library is available. The platform compressor handles smaller payloads and serves as the fallback.
+
+## iOS
 
 Rebuild the checked-in XCFramework with Xcode and Rust 1.100.1. From the repository root, run the following commands.
 
@@ -26,3 +28,16 @@ xcodebuild -scheme Rejourney -destination 'platform=iOS Simulator,id=<simulator-
 ```
 
 The native headers and Rust ownership contract live in `include/`. Update the notices in `packages/ios/Native/Notices` when dependencies or the Rust toolchain change.
+
+## Android
+
+Rebuild with Android NDK r27c and the same Rust toolchain.
+
+```sh
+rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+RUSTUP_TOOLCHAIN=1.100.1 packages/core/rust-gzip/build-android.sh /path/to/android-ndk /tmp/rejourney-jniLibs
+```
+
+Copy the four ABI directories from the output to `packages/react-native/android/src/main/jniLibs` and `packages/rejourney/android/src/main/jniLibs`. Copy the arm64-v8a, armeabi-v7a, and x86_64 outputs to `packages/unity/Native~/Android/src/main/jniLibs` and rebuild the Unity AAR with `packages/unity/Tools~/build-native.sh android`. After updating the artifacts, refresh `packages/core/rust-gzip/android-checksums.sha256` with the same checksum command used for iOS. The package checks verify the vendored JNI files and Unity verifies the rebuilt AAR.
+
+Update each Android package’s `src/main/assets/rejourney-rust-gzip-notices` directory when dependencies or the Rust toolchain change.
