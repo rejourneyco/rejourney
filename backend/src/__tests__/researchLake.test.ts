@@ -660,22 +660,25 @@ describe('research lake anonymized payload shape', () => {
 
     it('preserves screen-version signatures, order and legacy buckets across native processing', async () => {
         const build = __researchLakeTestInternals.buildV2ScreenVersions;
+        const frame = (frame_key: string, screen_key: string, elapsed_ms: number, source_index: number) => ({
+            frame_key, screen_key, elapsed_ms, source_index, source_kind: 'hierarchy' as const, elapsed_ms_bucket: 0,
+        });
         const frames = [
-            { frame_key: 'second', screen_key: 'shop', elapsed_ms: 250 },
-            { frame_key: 'first', screen_key: 'shop', elapsed_ms: 100 },
-            { frame_key: 'second', screen_key: 'shop', elapsed_ms: 280 },
-            { frame_key: 'first', screen_key: 'shop', elapsed_ms: 400 },
-            { frame_key: 'other', screen_key: 'separate', elapsed_ms: 410 },
-        ] as Parameters<typeof build>[0];
+            frame('second', 'shop', 250, 1),
+            frame('first', 'shop', 100, 0),
+            frame('second', 'shop', 280, 2),
+            frame('first', 'shop', 400, 3),
+            frame('other', 'separate', 410, 4),
+        ];
         const node = (frame_key: string, role = 'control') => ({
-            frame_key, source_kind: 'hierarchy', role, type_family: 'interactive',
+            element_key: 'fixture-element', frame_key, screen_key: 'shop', source_kind: 'hierarchy', role, type_family: 'interactive',
             hierarchy_depth_bucket: 0, child_count_bucket: 0, width_bucket: 80,
         });
-        const skeleton = [
+        const skeleton: Parameters<typeof build>[1] = [
             ...Array.from({ length: 1025 }, () => node('first')),
             ...Array.from({ length: 1030 }, () => node('second')),
             node('second', 'input'),
-        ] as Parameters<typeof build>[1];
+        ];
         const binding = nativeArtifacts.getNativeResearchScreenVersionBuilder();
         const getter = vi.spyOn(nativeArtifacts, 'getNativeResearchScreenVersionBuilder').mockReturnValue(undefined);
         try {
