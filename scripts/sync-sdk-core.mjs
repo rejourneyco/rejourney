@@ -39,10 +39,6 @@ const SURFACES = [
         //                    Merging them is its own change, with device
         //                    verification; it is not drift.
         platformOwned: ['Recording/VisualCapture.swift'],
-        platformOwnedByTarget: {
-            // Only the native Swift package links the Rust compressor.
-            'packages/ios/Sources/Rejourney': ['Utility/DataCompression.swift'],
-        },
     },
     {
         name: 'kotlin',
@@ -85,7 +81,6 @@ for (const surface of SURFACES) {
         const source = readFileSync(join(canonicalDir, rel));
 
         for (const target of surface.targets) {
-            if (surface.platformOwnedByTarget?.[target]?.includes(rel)) continue;
             const dest = join(REPO, target, rel);
             let current = null;
             try {

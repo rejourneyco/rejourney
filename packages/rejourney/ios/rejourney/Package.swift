@@ -10,11 +10,16 @@ let package = Package(
         .package(name: "FlutterFramework", path: "../FlutterFramework")
     ],
     targets: [
+        .binaryTarget(
+            name: "RejourneyRustGzip",
+            path: "Native/RejourneyRustGzip.xcframework"
+        ),
         .target(
             name: "rejourney",
             dependencies: [
                 .product(name: "FlutterFramework", package: "FlutterFramework"),
-                "RejourneySignalSupport"
+                "RejourneySignalSupport",
+                "RejourneyRustGzip"
             ],
             resources: [
                 .process("Core/Resources/PrivacyInfo.xcprivacy")
