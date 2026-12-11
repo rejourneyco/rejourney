@@ -93,6 +93,14 @@ pub fn project_sdk_events(input: Buffer) -> AsyncTask<ProjectArtifactJson> {
     ))
 }
 
+#[napi]
+pub fn project_research_dom(input: Buffer) -> AsyncTask<ProjectArtifactJson> {
+    AsyncTask::new(ProjectArtifactJson(
+        input,
+        json_projection::project_research_dom,
+    ))
+}
+
 #[napi(object)]
 pub struct ArchiveEntry {
     pub name: Option<String>,

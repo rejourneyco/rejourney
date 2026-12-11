@@ -97,6 +97,7 @@ type ReplayNativeBinding = {
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
     projectSdkEvents?: (input: Buffer) => Promise<string | null>;
+    projectResearchDom?: (input: Buffer) => Promise<string | null>;
     summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
     decodeResearchJpegFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer | null>;
     sampleResearchFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer>;
@@ -192,6 +193,30 @@ export function projectNativeSdkEvents(input: Buffer): Promise<string | null> | 
     if (!input.includes('"payload"') && !input.includes('"properties"') && !input.includes('"message"')
         && !input.includes('"stack"') && !input.includes('"responseBody"') && !input.includes('"requestBody"')) return undefined;
     return loadBinding()?.projectSdkEvents?.(input);
+}
+
+export function projectNativeResearchDom(input: Buffer): Promise<string | null> | undefined {
+    if (input.length < 2 * 1024 * 1024 || input.length > NATIVE_ARTIFACT_OUTPUT_LIMIT
+        || process.env.RJ_NATIVE_RESEARCH_DOM_PROJECTION === 'false') return undefined;
+
+    // V8 is faster for compact DOM trees. Sample quote density to route only
+    // payloads likely to spend most of their bytes on long strings.
+    let sparseWindows = 0;
+    for (const fraction of [0.25, 0.5, 0.75]) {
+        const start = Math.floor(input.length * fraction);
+        const sample = input.subarray(start, start + 4096);
+        let offset = 0;
+        for (let quotes = 0; quotes < 96; quotes++) {
+            const next = sample.indexOf(0x22, offset);
+            if (next === -1) {
+                sparseWindows++;
+                break;
+            }
+            offset = next + 1;
+        }
+    }
+    if (sparseWindows < 2) return undefined;
+    return loadBinding()?.projectResearchDom?.(input);
 }
 
 export function summarizeNativeBinaryScreenshotArchive(input: Buffer): Promise<BinaryScreenshotSummary | null> | undefined {

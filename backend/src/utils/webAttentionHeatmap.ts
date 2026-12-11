@@ -1,4 +1,9 @@
-import { accumulateNativeWebAttention, decodeArtifactBytes, projectNativeWebAttention } from '../services/nativeArtifactProcessing.js';
+import {
+    accumulateNativeWebAttention,
+    decodeArtifactBytes,
+    projectNativeResearchDom,
+    projectNativeWebAttention,
+} from '../services/nativeArtifactProcessing.js';
 import { normalizeHeatmapScreenName } from './heatmapScreens.js';
 
 const EVENT_TYPE_INCREMENTAL = 3;
@@ -171,10 +176,21 @@ export async function extractRrwebEventsFromArtifact(data: Buffer, _s3ObjectKey?
     return parseRrwebEvents((await decodeArtifactBytes(data)).toString('utf8'));
 }
 
-export async function extractRrwebAttentionEvents(data: Buffer): Promise<ExtractedRrwebEvents> {
+export function extractRrwebAttentionEvents(data: Buffer): Promise<ExtractedRrwebEvents> {
+    return extractProjectedRrwebEvents(data, projectNativeWebAttention);
+}
+
+export function extractRrwebResearchEvents(data: Buffer): Promise<ExtractedRrwebEvents> {
+    return extractProjectedRrwebEvents(data, projectNativeResearchDom);
+}
+
+async function extractProjectedRrwebEvents(
+    data: Buffer,
+    project: (input: Buffer) => Promise<string | null> | undefined,
+): Promise<ExtractedRrwebEvents> {
     const decoded = await decodeArtifactBytes(data);
     try {
-        const projected = await projectNativeWebAttention(decoded);
+        const projected = await project(decoded);
         if (projected != null) return parseRrwebEvents(projected);
     } catch {
         // Let the full parser handle old artifact shapes and report malformed data.

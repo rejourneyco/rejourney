@@ -29,7 +29,7 @@ import { withResearchLakeSectionLock } from './researchLakeSectionLock.js';
 import { extractFramesFromArchive, type ExtractedFrame } from './screenshotFrames.js';
 import {
     dimensionsFromRrwebEnvelope,
-    extractRrwebEventsFromArtifact,
+    extractRrwebResearchEvents,
 } from '../utils/webAttentionHeatmap.js';
 import {
     extractMobileHierarchySnapshotsFromArtifact,
@@ -2755,7 +2755,7 @@ async function buildRrwebVisualRows(
             continue;
         }
 
-        const extracted = await extractRrwebEventsFromArtifact(data, artifact.s3ObjectKey);
+        const extracted = await extractRrwebResearchEvents(data);
         const envelopeDimensions = dimensionsFromRrwebEnvelope(extracted.page, extracted.viewport);
         currentDimensions = {
             pageWidth: positiveNumber(envelopeDimensions.pageWidth) ?? currentDimensions.pageWidth,
@@ -6933,6 +6933,7 @@ export const __researchLakeTestInternals = {
     buildHierarchyCaptureProfile,
     hierarchyCaptureWarnings,
     buildRrwebCaptureProfile,
+    buildRrwebVisualRows,
     rrwebCaptureWarnings,
     buildMaskingCaptureProfile,
     maskingCaptureWarnings,
