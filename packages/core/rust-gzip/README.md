@@ -31,6 +31,8 @@ The native headers and Rust ownership contract live in `include/`. Update the `N
 
 ## Android
 
+Screenshot batches feed each JPEG and its big-endian offset and length into the gzip stream. Android uses the same streaming layout with the platform compressor when the JNI library is unavailable.
+
 Rebuild with Android NDK r27c and the same Rust toolchain.
 
 ```sh

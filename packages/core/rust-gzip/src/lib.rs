@@ -87,3 +87,6 @@ mod tests {
         unsafe { rejourney_rust_gzip_free(invalid.data, invalid.len) };
     }
 }
+
+#[cfg(any(target_os = "android", test))]
+mod android_frames;

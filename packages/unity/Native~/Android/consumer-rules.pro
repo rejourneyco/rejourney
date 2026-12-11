@@ -6,4 +6,5 @@
 # Keep the class and method referenced by the Rust gzip JNI entry point.
 -keep class com.rejourney.utility.NativeGzip {
     private static native byte[] compress(byte[]);
+    private static native byte[] compressFrames(byte[][], long[]);
 }
