@@ -22,6 +22,8 @@ vi.mock('../db/redis.js', () => ({
 
 vi.mock('../db/s3.js', () => ({
     downloadFromS3ForArtifact: vi.fn(),
+    downloadRawFromS3ForArtifact: vi.fn(),
+    decodeDownloadedArtifact: vi.fn(async (bytes: Buffer) => bytes),
     getSignedDownloadUrl: vi.fn(),
     getSignedDownloadUrlForProject: vi.fn(),
     uploadToS3ForArtifact: vi.fn(),
