@@ -1,6 +1,6 @@
-import { gzip, gunzip, gunzipSync } from 'node:zlib';
+import { gunzip, gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
-import { inspectNativeIngestJsonArtifact, type HierarchySummary, type NativeIngestVerification } from './nativeArtifactProcessing.js';
+import { compressArtifactGzip, inspectNativeIngestJsonArtifact, type HierarchySummary, type NativeIngestVerification } from './nativeArtifactProcessing.js';
 import { uploadToS3ForArtifact } from '../db/s3.js';
 import {
     MAX_FUTURE_CLIENT_CLOCK_SKEW_MS,
@@ -85,7 +85,6 @@ const NATIVE_CLOCK_SCAN_MIN_BYTES = 32 * 1024;
 const NATIVE_COMPRESSED_EVENT_VERIFY_MIN_BYTES = 1024;
 const NATIVE_JSON_OUTPUT_LIMIT = 256 * 1024 * 1024;
 const gunzipAsync = promisify(gunzip);
-const gzipAsync = promisify(gzip);
 
 export type ArtifactPayloadClockNormalizationResult = {
     data: Buffer;
@@ -370,7 +369,7 @@ export async function normalizeArtifactPayloadClockFieldsInStorage(params: {
     if (!normalized.normalized) return normalized;
 
     const uploadBody = params.s3Key.endsWith('.gz')
-        ? await gzipAsync(normalized.data, { level: 9 })
+        ? await compressArtifactGzip(normalized.data)
         : normalized.data;
     const contentType = params.s3Key.endsWith('.gz')
         ? 'application/gzip'

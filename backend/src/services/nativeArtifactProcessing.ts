@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
-import { gunzip } from 'node:zlib';
+import { gzip, gunzip } from 'node:zlib';
 import { logger } from '../logger.js';
 import type { MmdbGeoData } from './geoIpMmdb.js';
 
@@ -95,6 +95,7 @@ type ReplayNativeBinding = {
     decodeResearchJpegFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer | null>;
     sampleResearchFeatureGrid?: (input: Buffer, width: number, height: number, columns: number, rows: number) => Promise<Buffer>;
     compressResearchGzip?: (input: Buffer) => Promise<Buffer>;
+    compressArtifactGzip?: (input: Buffer) => Promise<Buffer>;
     buildResearchZip?: (files: { name: string; buffer: Buffer }[], store: boolean) => Promise<Buffer>;
     computeMobileAttentionTouchScores?: (
         tiles: Uint32Array,
@@ -161,6 +162,7 @@ export function summarizeNativeNetworkArtifact(input: Buffer): Promise<NativeNet
 }
 
 const gunzipAsync = promisify(gunzip);
+const gzipAsync = promisify(gzip);
 const NATIVE_ARTIFACT_OUTPUT_LIMIT = 256 * 1024 * 1024;
 
 export function projectNativeWebAttention(input: Buffer): Promise<string | null> | undefined {
@@ -194,6 +196,18 @@ export async function decodeArtifactBytes(data: Buffer): Promise<Buffer> {
         }
     }
     return gunzipAsync(data);
+}
+
+export async function compressArtifactGzip(data: Buffer): Promise<Buffer> {
+    if (data.byteLength >= 8 * 1024 && process.env.RJ_NATIVE_ARTIFACT_GZIP !== 'false') {
+        try {
+            const compressed = await loadBinding()?.compressArtifactGzip?.(data);
+            if (compressed) return compressed;
+        } catch (err) {
+            logger.warn({ err }, 'Rust artifact gzip writer failed; falling back to Node gzip');
+        }
+    }
+    return gzipAsync(data, { level: 9 });
 }
 
 export function computeNativeMobileAttentionTouchScores(
