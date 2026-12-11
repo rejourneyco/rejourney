@@ -91,7 +91,9 @@ jobs:
       # copy has been edited instead of packages/core. See packages/core/README.
       - name: Verify the shared SDK core has not drifted
         working-directory: .
-        run: node scripts/sync-sdk-core.mjs --check
+        run: |
+          node scripts/sync-sdk-core.mjs --check
+          shasum -a 256 -c packages/core/rust-gzip/android-checksums.sha256
       - name: Verify release versions and changelog agree
         run: |
           version="$(sed -n 's/^version: //p' pubspec.yaml)"
