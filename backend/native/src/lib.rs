@@ -1,6 +1,7 @@
 mod archive;
 mod attention;
 mod attention_grid;
+mod attention_raster;
 mod clock_scan;
 mod event_summary;
 mod feature_grid;
@@ -16,6 +17,7 @@ mod web_attention_grid;
 
 pub use attention::compute_mobile_attention_touch_scores;
 pub use attention_grid::score_mobile_attention_grid;
+pub use attention_raster::rasterize_mobile_attention_areas;
 pub use research_identifiers::hash_research_identifiers;
 pub use session_csv::encode_session_csv;
 pub use web_attention_grid::accumulate_web_attention;

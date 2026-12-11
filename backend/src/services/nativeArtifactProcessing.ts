@@ -90,6 +90,14 @@ type NativeAttentionGridInput = {
 
 type WebAttentionSurface = { buckets: Float64Array; depth: Float64Array };
 
+type MobileAttentionRaster = {
+    candidates: Uint32Array;
+    exposure: Float64Array;
+    aoiExposure: Float64Array;
+    saliency: Float64Array;
+    suppression: Float64Array;
+};
+
 type ReplayNativeBinding = {
     encodeSessionCsv?: (packed: Buffer, columns: number, rows: number) => Promise<Buffer | null>;
     hashResearchIdentifiers?: (secret: Buffer, messages: string[]) => Promise<Buffer>;
@@ -116,6 +124,7 @@ type ReplayNativeBinding = {
         radius: number,
     ) => Promise<Float64Array>;
     scoreMobileAttentionGrid?: (input: NativeAttentionGridInput) => Promise<NativeAttentionGridState>;
+    rasterizeMobileAttentionAreas?: (areas: Float64Array, width: number, height: number) => Promise<MobileAttentionRaster>;
     extractScreenshotArchive(input: Buffer, maxOutputBytes: number): Promise<NativeScreenshotArchive>;
     selectBinaryScreenshotThumbnail?(input: Buffer, maxOutputBytes: number, sessionStartTime: number, targetTimestampMs?: number): Promise<Buffer | null>;
     summarizeBinaryScreenshotArchive?: (input: Buffer, maxOutputBytes: number) => Promise<BinaryScreenshotSummary | null>;
@@ -304,6 +313,14 @@ export function computeNativeMobileAttentionTouchScores(
     radius: number,
 ): Promise<Float64Array> | undefined {
     return loadBinding()?.computeMobileAttentionTouchScores?.(tiles, touches, width, height, radius);
+}
+
+export function rasterizeNativeMobileAttentionAreas(
+    areas: Float64Array,
+    width: number,
+    height: number,
+): Promise<MobileAttentionRaster> | undefined {
+    return loadBinding()?.rasterizeMobileAttentionAreas?.(areas, width, height);
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {

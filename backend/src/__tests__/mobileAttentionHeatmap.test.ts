@@ -53,6 +53,51 @@ const containerNode = (
 });
 
 describe('mobileAttentionHeatmap', () => {
+    it('matches JavaScript rasterization across overlapping, clipped, and masked mobile regions', async () => {
+        const time = 10_000;
+        const content = containerNode(22, 90, 340, 570, 'Content', [
+            buttonNode(-12, 0, 128, 58),
+            imageNode(25, 105, 245, 150),
+            textNode(5, 232, 300, 90, 240),
+            containerNode(12, 300, 257, 240, 'UIInput', [], { masked: true, focused: true }),
+            textNode(265, 507, 180, 100, 16),
+        ]);
+        const inputs = [{
+            platform: 'ios',
+            events: [
+                { type: 'touch', timestamp: time + 733, screenName: 'Home', x: 122, y: 163 },
+                { type: 'scroll', timestamp: time + 2533, screenName: 'Home' },
+            ],
+            hierarchySnapshots: [
+                hierarchy(time, [content, imageNode(300, 20, 120, 70)]),
+                hierarchy(time + 2400, [content, buttonNode(12, 650, 390, 182)]),
+            ],
+            screenshotTimestamps: Array.from({ length: 16 }, (_, index) => time + index * 400),
+        }];
+        const raster = vi.spyOn(nativeArtifacts, 'rasterizeNativeMobileAttentionAreas');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            vi.stubEnv('RJ_NATIVE_MOBILE_ATTENTION_RASTER', 'false');
+            const reference = await buildMobileAttentionHeatmap(inputs, {}, null, 'Home');
+            expect(raster).not.toHaveBeenCalled();
+            expect(reference.hotspots.length).toBeGreaterThan(0);
+
+            vi.stubEnv('RJ_NATIVE_MOBILE_ATTENTION_RASTER', 'true');
+            expect(await buildMobileAttentionHeatmap(inputs, {}, null, 'Home')).toEqual(reference);
+            expect(raster).toHaveBeenCalled();
+            for (const call of raster.mock.results) {
+                if (call.value) expect(await call.value).toBeDefined();
+            }
+
+            raster.mockRejectedValueOnce(new Error('Rust raster unavailable'));
+            expect(await buildMobileAttentionHeatmap(inputs, {}, null, 'Home')).toEqual(reference);
+        } finally {
+            raster.mockRestore();
+            vi.unstubAllEnvs();
+            vi.useRealTimers();
+        }
+    });
+
     it('preserves hotspots and dwell across Rust interval batches and hierarchy changes', async () => {
         const timestamp = 10_000;
         const changedAt = timestamp + 148 * 400;
