@@ -22,6 +22,8 @@ vi.mock('../db/redis.js', () => ({
 
 vi.mock('../db/s3.js', () => ({
     downloadFromS3ForArtifact: vi.fn(),
+    downloadRawFromS3ForArtifact: vi.fn(),
+    decodeDownloadedArtifact: vi.fn(async (bytes: Buffer) => bytes),
     getSignedDownloadUrl: vi.fn(),
     getSignedDownloadUrlForProject: vi.fn(),
     uploadToS3ForArtifact: vi.fn(),
@@ -42,6 +44,7 @@ import {
     normalizeScreenshotArchiveClockFieldsInStorage,
 } from '../services/screenshotFrames.js';
 
+import { extractThumbnailAtTimestampFromArchive, extractThumbnailFromScreenshotArchive } from '../services/sessionThumbnail.js';
 import { uploadToS3ForArtifact } from '../db/s3.js';
 
 function tarHeader(name: string, size: number): Buffer {
@@ -81,6 +84,25 @@ describe('screenshot frame clock normalization', () => {
     const rawSessionStartMs = Date.UTC(2026, 5, 27, 12, 15, 14, 606);
     const normalizedSessionStartMs = Date.UTC(2026, 5, 12, 18, 0, 0, 0);
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+
+    it('selects the first and nearest JPEG from a large unordered frame bundle', async () => {
+        const first = Buffer.from([0xff, 0xd8, 0xff, 1]);
+        const last = Buffer.from([0xff, 0xd8, 0xff, 2]);
+        const filler = Buffer.alloc(1024 * 1024);
+        jpeg.copy(filler);
+        const frames: Array<[number, Buffer]> = [[30, last], [10, first], [80, filler]];
+        const raw = frames.flatMap(([offset, data]) => {
+            const header = Buffer.alloc(12);
+            header.writeBigUInt64BE(BigInt(offset));
+            header.writeUInt32BE(data.length, 8);
+            return [header, data];
+        });
+        const archive = gzipSync(Buffer.concat(raw), { level: 0 });
+
+        await expect(extractThumbnailFromScreenshotArchive(archive, {}, rawSessionStartMs)).resolves.toEqual(first);
+        await expect(extractThumbnailAtTimestampFromArchive(archive, rawSessionStartMs + 20, {}, rawSessionStartMs)).resolves.toEqual(first);
+        await expect(extractThumbnailAtTimestampFromArchive(archive, rawSessionStartMs + 29, {}, rawSessionStartMs)).resolves.toEqual(last);
+    });
 
     it('maps legacy relative frame filenames onto the normalized session start', async () => {
         const archive = tarGzipFile(`${rawSessionStartMs}_1_500.jpeg`, jpeg);
@@ -139,10 +161,16 @@ describe('screenshot frame clock normalization', () => {
             session: { startedAt: new Date(normalizedSessionStartMs) },
         });
         expect(normalized.normalized).toBe(true);
-        expect(normalized.frames).toEqual(await extractFramesFromArchive(normalized.data, normalizedSessionStartMs));
-        expect(normalized.frames?.[0].data).toEqual(frame);
+        const extracted = await extractFramesFromArchive(normalized.data, normalizedSessionStartMs);
+        expect(normalized.frames).toHaveLength(1);
+        expect(extracted).toHaveLength(1);
+        const [{ data: extractedBytes, ...extractedFrame }] = extracted;
+        const [{ data: verifiedBytes, ...verifiedFrame }] = normalized.frames!;
+        expect(verifiedFrame).toEqual(extractedFrame);
+        expect(verifiedBytes.equals(extractedBytes)).toBe(true);
+        expect(verifiedBytes.equals(frame)).toBe(true);
         const buffered = normalizeScreenshotArchiveClockFields(archive, normalizedSessionStartMs);
-        expect(gunzipSync(normalized.data)).toEqual(gunzipSync(buffered.data));
+        expect(gunzipSync(normalized.data).equals(gunzipSync(buffered.data))).toBe(true);
     });
 
     it('matches fallback output for concatenated binaries with frames out of order', async () => {

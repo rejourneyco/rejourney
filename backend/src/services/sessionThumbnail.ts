@@ -10,8 +10,9 @@ import { randomUUID } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
 import { db, recordingArtifacts, sessions } from '../db/client.js';
 import { getRedis } from '../db/redis.js';
-import { downloadFromS3ForArtifact } from '../db/s3.js';
+import { decodeDownloadedArtifact, downloadRawFromS3ForArtifact } from '../db/s3.js';
 import { logger } from '../logger.js';
+import { selectNativeBinaryScreenshotThumbnail } from './nativeArtifactProcessing.js';
 import { extractFramesFromArchive } from './screenshotFrames.js';
 
 export interface ThumbnailOptions {
@@ -49,9 +50,13 @@ interface ArchiveImage {
 
 async function extractImagesFromArchive(
     archiveBuffer: Buffer,
-    sessionStartTime: number
+    sessionStartTime: number,
+    artifactKey?: string,
 ): Promise<ArchiveImage[]> {
-    const frames = await extractFramesFromArchive(archiveBuffer, sessionStartTime);
+    const decoded = artifactKey === undefined
+        ? archiveBuffer
+        : await decodeDownloadedArtifact(archiveBuffer, artifactKey);
+    const frames = await extractFramesFromArchive(decoded, sessionStartTime);
     return frames.map((frame) => ({
         name: frame.filename,
         data: frame.data,
@@ -62,10 +67,14 @@ async function extractImagesFromArchive(
 export async function extractThumbnailFromScreenshotArchive(
     archiveBuffer: Buffer,
     options: ThumbnailOptions = {},
-    sessionStartTime: number = 0
+    sessionStartTime: number = 0,
+    artifactKey?: string,
 ): Promise<Buffer | null> {
+    const thumbnail = await selectNativeBinaryScreenshotThumbnail(archiveBuffer, sessionStartTime);
+    if (thumbnail) return thumbnail;
+
     const opts = { ...DEFAULT_OPTIONS, ...options };
-    const files = await extractImagesFromArchive(archiveBuffer, sessionStartTime);
+    const files = await extractImagesFromArchive(archiveBuffer, sessionStartTime, artifactKey);
 
     logger.info(
         {
@@ -112,10 +121,14 @@ export async function extractThumbnailAtTimestampFromArchive(
     archiveBuffer: Buffer,
     targetTimestampMs: number,
     options: ThumbnailOptions = {},
-    sessionStartTime: number = 0
+    sessionStartTime: number = 0,
+    artifactKey?: string,
 ): Promise<Buffer | null> {
+    const thumbnail = await selectNativeBinaryScreenshotThumbnail(archiveBuffer, sessionStartTime, targetTimestampMs);
+    if (thumbnail) return thumbnail;
+
     const opts = { ...DEFAULT_OPTIONS, ...options };
-    const files = await extractImagesFromArchive(archiveBuffer, sessionStartTime);
+    const files = await extractImagesFromArchive(archiveBuffer, sessionStartTime, artifactKey);
 
     logger.info(
         {
@@ -226,7 +239,7 @@ async function extractCoverFromArtifact(
         '[sessionThumbnail] Downloading first screenshot artifact for thumbnail'
     );
 
-    const archiveData = await downloadFromS3ForArtifact(
+    const archiveData = await downloadRawFromS3ForArtifact(
         session.projectId,
         artifact.s3ObjectKey,
         artifact.endpointId
@@ -255,7 +268,12 @@ async function extractCoverFromArtifact(
         '[sessionThumbnail] Screenshot artifact downloaded for thumbnail'
     );
 
-    const thumbnail = await extractThumbnailFromScreenshotArchive(archiveData, options, session.startedAt.getTime());
+    const thumbnail = await extractThumbnailFromScreenshotArchive(
+        archiveData,
+        options,
+        session.startedAt.getTime(),
+        artifact.s3ObjectKey,
+    );
     if (!thumbnail) {
         logger.warn(
             {
@@ -590,7 +608,7 @@ export async function getThumbnailAtTimestamp(
             '[sessionThumbnail] Selected artifact for timestamped thumbnail'
         );
 
-        const archiveData = await downloadFromS3ForArtifact(
+        const archiveData = await downloadRawFromS3ForArtifact(
             session.projectId,
             bestArtifact.s3ObjectKey,
             bestArtifact.endpointId
@@ -625,7 +643,8 @@ export async function getThumbnailAtTimestamp(
             archiveData,
             targetTimestampMs,
             options,
-            sessionStartMs
+            sessionStartMs,
+            bestArtifact.s3ObjectKey,
         );
         if (!thumbnail) {
             logger.warn(

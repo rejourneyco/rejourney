@@ -28,7 +28,9 @@ const mocks = vi.hoisted(() => {
     return {
         redis,
         db: { select: vi.fn() },
-        downloadFromS3ForArtifact: vi.fn(),
+        downloadRawFromS3ForArtifact: vi.fn(),
+        decodeDownloadedArtifact: vi.fn(async (bytes: Buffer) => bytes),
+        selectNativeBinaryScreenshotThumbnail: vi.fn(),
         extractFramesFromArchive: vi.fn(),
     };
 });
@@ -61,10 +63,15 @@ vi.mock('../db/redis.js', () => ({
 }));
 
 vi.mock('../db/s3.js', () => ({
-    downloadFromS3ForArtifact: mocks.downloadFromS3ForArtifact,
+    downloadRawFromS3ForArtifact: mocks.downloadRawFromS3ForArtifact,
+    decodeDownloadedArtifact: mocks.decodeDownloadedArtifact,
     getSignedDownloadUrl: vi.fn(),
     getSignedDownloadUrlForProject: vi.fn(),
     uploadToS3ForArtifact: vi.fn(),
+}));
+
+vi.mock('../services/nativeArtifactProcessing.js', () => ({
+    selectNativeBinaryScreenshotThumbnail: mocks.selectNativeBinaryScreenshotThumbnail,
 }));
 
 vi.mock('../services/screenshotFrames.js', () => ({
@@ -95,7 +102,7 @@ const coverKey = buildSessionCoverCacheKey(session.id, artifact.id);
 const coverBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
 
 function mockArchiveWithFirstFrame(data: Buffer) {
-    mocks.downloadFromS3ForArtifact.mockResolvedValue(Buffer.from('archive'));
+    mocks.downloadRawFromS3ForArtifact.mockResolvedValue(Buffer.from('archive'));
     mocks.extractFramesFromArchive.mockResolvedValue([
         { filename: '1.jpg', data, timestamp: 1_700_000_000_100 },
         { filename: '2.jpg', data: Buffer.from('second'), timestamp: 1_700_000_000_200 },
@@ -171,11 +178,25 @@ describe('getOrBuildSessionCover', () => {
 
         expect(result.cacheStatus).toBe('miss');
         expect(result.cover?.equals(coverBytes)).toBe(true);
-        expect(mocks.downloadFromS3ForArtifact).toHaveBeenCalledWith('project-1', artifact.s3ObjectKey, 'endpoint-1');
+        expect(mocks.downloadRawFromS3ForArtifact).toHaveBeenCalledWith('project-1', artifact.s3ObjectKey, 'endpoint-1');
+        expect(mocks.decodeDownloadedArtifact).toHaveBeenCalledWith(Buffer.from('archive'), artifact.s3ObjectKey);
         expect(mocks.extractFramesFromArchive).toHaveBeenCalledWith(Buffer.from('archive'), session.startedAt.getTime());
         expect(setexTtlFor(coverKey)).toBe(60 * 60);
         // The build lock is released once the cover is cached.
         expect(mocks.redis.store.has(`${coverKey}:lock`)).toBe(false);
+    });
+
+    it('selects the cover from stored gzip before decoding the whole artifact', async () => {
+        const compressed = Buffer.from([0x1f, 0x8b, 0x08]);
+        mocks.downloadRawFromS3ForArtifact.mockResolvedValue(compressed);
+        mocks.selectNativeBinaryScreenshotThumbnail.mockResolvedValueOnce(coverBytes);
+
+        const result = await getOrBuildSessionCover(session, artifact, { stable: true });
+
+        expect(result.cover).toEqual(coverBytes);
+        expect(mocks.selectNativeBinaryScreenshotThumbnail).toHaveBeenCalledWith(compressed, session.startedAt.getTime());
+        expect(mocks.decodeDownloadedArtifact).not.toHaveBeenCalled();
+        expect(mocks.extractFramesFromArchive).not.toHaveBeenCalled();
     });
 
     it('keeps an unstable session cover only briefly', async () => {
@@ -193,12 +214,12 @@ describe('getOrBuildSessionCover', () => {
 
         expect(result.cacheStatus).toBe('hit');
         expect(result.cover?.equals(coverBytes)).toBe(true);
-        expect(mocks.downloadFromS3ForArtifact).not.toHaveBeenCalled();
+        expect(mocks.downloadRawFromS3ForArtifact).not.toHaveBeenCalled();
         expect(mocks.redis.set).not.toHaveBeenCalled();
     });
 
     it('caches a missing cover for a minute and then answers it from Redis', async () => {
-        mocks.downloadFromS3ForArtifact.mockResolvedValue(null);
+        mocks.downloadRawFromS3ForArtifact.mockResolvedValue(null);
 
         const first = await getOrBuildSessionCover(session, artifact, { stable: true });
         expect(first).toEqual({ cover: null, cacheStatus: 'miss' });
@@ -206,11 +227,11 @@ describe('getOrBuildSessionCover', () => {
 
         const second = await getOrBuildSessionCover(session, artifact, { stable: true });
         expect(second).toEqual({ cover: null, cacheStatus: 'hit' });
-        expect(mocks.downloadFromS3ForArtifact).toHaveBeenCalledTimes(1);
+        expect(mocks.downloadRawFromS3ForArtifact).toHaveBeenCalledTimes(1);
     });
 
     it('caches an archive without frames as a miss', async () => {
-        mocks.downloadFromS3ForArtifact.mockResolvedValue(Buffer.from('archive'));
+        mocks.downloadRawFromS3ForArtifact.mockResolvedValue(Buffer.from('archive'));
         mocks.extractFramesFromArchive.mockResolvedValue([]);
 
         const result = await getOrBuildSessionCover(session, artifact, { stable: true });
@@ -220,7 +241,7 @@ describe('getOrBuildSessionCover', () => {
     });
 
     it('treats a storage error as no cover, like the uncached path', async () => {
-        mocks.downloadFromS3ForArtifact.mockRejectedValue(new Error('storage down'));
+        mocks.downloadRawFromS3ForArtifact.mockRejectedValue(new Error('storage down'));
 
         const result = await getOrBuildSessionCover(session, artifact, { stable: true });
 
@@ -230,7 +251,7 @@ describe('getOrBuildSessionCover', () => {
 
     it('builds once for concurrent misses', async () => {
         let releaseDownload!: (value: Buffer) => void;
-        mocks.downloadFromS3ForArtifact.mockImplementation(
+        mocks.downloadRawFromS3ForArtifact.mockImplementation(
             () => new Promise<Buffer>((resolve) => { releaseDownload = resolve; }),
         );
         mocks.extractFramesFromArchive.mockResolvedValue([
@@ -239,13 +260,13 @@ describe('getOrBuildSessionCover', () => {
 
         const first = getOrBuildSessionCover(session, artifact, { stable: true });
         const second = getOrBuildSessionCover(session, artifact, { stable: true });
-        await vi.waitFor(() => expect(mocks.downloadFromS3ForArtifact).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(mocks.downloadRawFromS3ForArtifact).toHaveBeenCalledTimes(1));
         releaseDownload(Buffer.from('archive'));
 
         const results = await Promise.all([first, second]);
         expect(results.map((result) => result.cacheStatus).sort()).toEqual(['miss', 'wait-hit']);
         for (const result of results) expect(result.cover?.equals(coverBytes)).toBe(true);
-        expect(mocks.downloadFromS3ForArtifact).toHaveBeenCalledTimes(1);
+        expect(mocks.downloadRawFromS3ForArtifact).toHaveBeenCalledTimes(1);
     });
 
     it('stops waiting on a held lock after about two seconds and builds itself', async () => {
@@ -255,7 +276,7 @@ describe('getOrBuildSessionCover', () => {
         try {
             const pending = getOrBuildSessionCover(session, artifact, { stable: true });
             await vi.advanceTimersByTimeAsync(1900);
-            expect(mocks.downloadFromS3ForArtifact).not.toHaveBeenCalled();
+            expect(mocks.downloadRawFromS3ForArtifact).not.toHaveBeenCalled();
             await vi.advanceTimersByTimeAsync(300);
             const result = await pending;
             expect(result.cacheStatus).toBe('bypass');
@@ -274,7 +295,7 @@ describe('getOrBuildSessionCover', () => {
         try {
             const pending = getOrBuildSessionCover(session, artifact, { stable: true });
             await vi.advanceTimersByTimeAsync(0);
-            await vi.waitFor(() => expect(mocks.downloadFromS3ForArtifact).toHaveBeenCalledTimes(1));
+            await vi.waitFor(() => expect(mocks.downloadRawFromS3ForArtifact).toHaveBeenCalledTimes(1));
             const result = await pending;
             expect(result.cacheStatus).toBe('bypass');
             expect(result.cover?.equals(coverBytes)).toBe(true);
@@ -294,7 +315,7 @@ describe('getOrBuildSessionCover', () => {
             const pending = getOrBuildSessionCover(session, artifact, { stable: true });
             await vi.advanceTimersByTimeAsync(250);
             await vi.advanceTimersByTimeAsync(250);
-            await vi.waitFor(() => expect(mocks.downloadFromS3ForArtifact).toHaveBeenCalledTimes(1));
+            await vi.waitFor(() => expect(mocks.downloadRawFromS3ForArtifact).toHaveBeenCalledTimes(1));
             await vi.advanceTimersByTimeAsync(250);
             const result = await pending;
             expect(result.cacheStatus).toBe('bypass');
@@ -332,7 +353,7 @@ describe('resolveSessionCoverResponse', () => {
 
         expect(result).toEqual({ status: 304, etag: buildSessionCoverEtag(artifact.id) });
         expect(mocks.redis.getBuffer).not.toHaveBeenCalled();
-        expect(mocks.downloadFromS3ForArtifact).not.toHaveBeenCalled();
+        expect(mocks.downloadRawFromS3ForArtifact).not.toHaveBeenCalled();
     });
 
     it('serves the cover with its ETag when the browser holds an older artifact', async () => {
@@ -360,12 +381,12 @@ describe('resolveSessionCoverResponse', () => {
         });
 
         expect(result).toEqual({ status: 404 });
-        expect(mocks.downloadFromS3ForArtifact).not.toHaveBeenCalled();
+        expect(mocks.downloadRawFromS3ForArtifact).not.toHaveBeenCalled();
     });
 
     it('is a 404 when the artifact yields no cover', async () => {
         mockCoverArtifactRows([artifact]);
-        mocks.downloadFromS3ForArtifact.mockResolvedValue(null);
+        mocks.downloadRawFromS3ForArtifact.mockResolvedValue(null);
 
         await expect(resolveSessionCoverResponse(session, { ifNoneMatch: undefined, stable: true }))
             .resolves.toEqual({ status: 404 });
