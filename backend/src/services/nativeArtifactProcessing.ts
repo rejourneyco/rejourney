@@ -98,7 +98,30 @@ type MobileAttentionRaster = {
     suppression: Float64Array;
 };
 
+export type NativeJourneyStats = {
+    count: number;
+    exitCount: number;
+    continuationCount: number;
+    replayCount: number;
+    crashCount: number;
+    anrCount: number;
+    rageTapCount: number;
+    apiErrorCount: number;
+    apiTotalCount: number;
+    latencySum: number;
+    sampleSessionRows: number[];
+};
+
 type ReplayNativeBinding = {
+    aggregatePositionedJourney?: (
+        paths: Uint8Array,
+        metrics: Float64Array,
+        labelAliases: Uint8Array,
+        stride: number,
+    ) => {
+        nodes: { node: number; stats: NativeJourneyStats }[];
+        links: { source: number; target: number; stats: NativeJourneyStats }[];
+    } | null;
     encodeSessionCsv?: (packed: Buffer, columns: number, rows: number) => Promise<Buffer | null>;
     hashResearchIdentifiers?: (secret: Buffer, messages: string[]) => Promise<Buffer>;
     accumulateWebAttention?: (signals: Float64Array, readCells: Float64Array, normalizer: number) => Promise<WebAttentionSurface>;
@@ -335,6 +358,11 @@ export function rasterizeNativeMobileAttentionAreas(
 
 export function getNativeTimelineRageTapInference(): ReplayNativeBinding['inferTimelineRageTaps'] {
     return loadBinding()?.inferTimelineRageTaps;
+}
+
+export function getNativePositionedJourneyAggregation(): ReplayNativeBinding['aggregatePositionedJourney'] {
+    if (process.env.RJ_NATIVE_POSITIONED_JOURNEY === 'false') return undefined;
+    return loadBinding()?.aggregatePositionedJourney;
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
