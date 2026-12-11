@@ -88,6 +88,14 @@ type NativeAttentionGridInput = {
     useSeparableTouchScores: boolean;
 };
 
+type MobileAttentionRaster = {
+    candidates: Uint32Array;
+    exposure: Float64Array;
+    aoiExposure: Float64Array;
+    saliency: Float64Array;
+    suppression: Float64Array;
+};
+
 type ReplayNativeBinding = {
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
@@ -104,6 +112,7 @@ type ReplayNativeBinding = {
         radius: number,
     ) => Promise<Float64Array>;
     scoreMobileAttentionGrid?: (input: NativeAttentionGridInput) => Promise<NativeAttentionGridState>;
+    rasterizeMobileAttentionAreas?: (areas: Float64Array, width: number, height: number) => Promise<MobileAttentionRaster>;
     extractScreenshotArchive(input: Buffer, maxOutputBytes: number): Promise<NativeScreenshotArchive>;
     summarizeBinaryScreenshotArchive?: (input: Buffer, maxOutputBytes: number) => Promise<BinaryScreenshotSummary | null>;
     inspectIngestJsonArtifact?: (
@@ -204,6 +213,14 @@ export function computeNativeMobileAttentionTouchScores(
     radius: number,
 ): Promise<Float64Array> | undefined {
     return loadBinding()?.computeMobileAttentionTouchScores?.(tiles, touches, width, height, radius);
+}
+
+export function rasterizeNativeMobileAttentionAreas(
+    areas: Float64Array,
+    width: number,
+    height: number,
+): Promise<MobileAttentionRaster> | undefined {
+    return loadBinding()?.rasterizeMobileAttentionAreas?.(areas, width, height);
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
