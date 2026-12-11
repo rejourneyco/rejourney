@@ -78,6 +78,9 @@ object DataCompression {
         }
     }
 
+    internal fun gzipSerializedTelemetry(events: Array<ByteArray>, deviceInfo: ByteArray): ByteArray? =
+        NativeGzip.tryCompressTelemetry(events, deviceInfo)
+
     /**
      * Compress string using gzip
      */
@@ -102,10 +105,16 @@ private object NativeGzip {
     @JvmStatic
     private external fun compressFrames(frames: Array<ByteArray>, offsetsMillis: LongArray): ByteArray?
 
+    @JvmStatic
+    private external fun compressTelemetry(events: Array<ByteArray>, deviceInfo: ByteArray): ByteArray?
+
     fun tryCompress(data: ByteArray): ByteArray? = withNative { compress(data) }
 
     fun tryCompressFrames(frames: Array<ByteArray>, offsetsMillis: LongArray): ByteArray? =
         withNative { compressFrames(frames, offsetsMillis) }
+
+    fun tryCompressTelemetry(events: Array<ByteArray>, deviceInfo: ByteArray): ByteArray? =
+        withNative { compressTelemetry(events, deviceInfo) }
 
     private inline fun withNative(compress: () -> ByteArray?): ByteArray? {
         if (!loaded) return null

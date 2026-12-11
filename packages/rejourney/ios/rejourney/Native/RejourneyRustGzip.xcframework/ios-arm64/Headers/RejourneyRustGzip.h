@@ -28,6 +28,16 @@ bool rejourney_rust_frame_encoder_push(FrameEncoder *encoder, const uint8_t *dat
 RejourneyGzipBytes rejourney_rust_frame_encoder_finish(FrameEncoder *encoder);
 void rejourney_rust_frame_encoder_free(FrameEncoder *encoder);
 
+typedef struct TelemetryEncoder TelemetryEncoder;
+
+// Events and deviceInfo must be JSON objects serialized by the caller.
+// The encoder does not retain the input buffers.
+TelemetryEncoder *rejourney_rust_telemetry_encoder_new(void);
+bool rejourney_rust_telemetry_encoder_push(TelemetryEncoder *encoder, const uint8_t *data, size_t len);
+// Both operations consume the encoder. Release a successful result with rejourney_rust_gzip_free.
+RejourneyGzipBytes rejourney_rust_telemetry_encoder_finish(TelemetryEncoder *encoder, const uint8_t *device_info, size_t len);
+void rejourney_rust_telemetry_encoder_free(TelemetryEncoder *encoder);
+
 #ifdef __cplusplus
 }
 #endif

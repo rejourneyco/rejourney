@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "ios": {
-    "sourceSha256": "093f111aaaf3b57fd6b15076510fbf64c3c2a88a4ac1fab2577ebb442df75e3c",
-    "artifactSha256": "c93b0c42f0f8fd0229a565c8549eba6f56ec2593456c877de49dc4c9e81d6473"
+    "sourceSha256": "4f67bef4593b3fbdcdd638d03decabec522cfb19d5487af056235c87a7845f73",
+    "artifactSha256": "b28878314cec4b27ed5379988bb96fc8ad45cdaf11b11ceb15b384aa1d7b3c19"
   },
   "android": {
-    "sourceSha256": "72af41d6d6b13379c2a855a10bddabde31542f544839f982a97b1bc127e95b4d",
-    "artifactSha256": "49c30b020574552840e148453706ad83aaa53299be718ffed28e2f51496cbb6a"
+    "sourceSha256": "a5630871aaa00fb7bd6af5d05b290be60ff6f0e10d227240f4d9c031d2df705d",
+    "artifactSha256": "db083c7690f50d1191d80cd119e52f285a133fcdbd92a99226a469da8c4ffd1d"
   }
 }
