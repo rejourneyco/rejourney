@@ -16,14 +16,11 @@
 
 import Foundation
 import zlib
-#if canImport(RejourneyRustGzip)
 import RejourneyRustGzip
-#endif
 
 extension Data {
     /// Compress data using gzip
     func gzipCompress() -> Data? {
-        #if canImport(RejourneyRustGzip)
         // On small payloads, the platform compressor has comparable cost.
         if count >= 8 * 1024 {
             let encoded = withUnsafeBytes { bytes in
@@ -35,7 +32,6 @@ extension Data {
                 })
             }
         }
-        #endif
         return self.withUnsafeBytes { (sourceBytes: UnsafeRawBufferPointer) -> Data? in
             var stream = z_stream()
             stream.next_in = UnsafeMutablePointer<Bytef>(mutating: sourceBytes.bindMemory(to: Bytef.self).baseAddress)
