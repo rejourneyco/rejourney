@@ -20,7 +20,14 @@ pub(crate) struct Archive {
 }
 
 pub(crate) fn inflate_gzip(mut input: &[u8], limit: u32) -> io::Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(input.len().min(limit as usize));
+    // The last gzip member advertises its decoded size modulo 2^32. Treat it
+    // only as a bounded reservation hint and still validate the actual length.
+    let advertised_size = input
+        .last_chunk()
+        .map_or(0, |size| u32::from_le_bytes(*size) as usize);
+    let reserve_limit = input.len().saturating_mul(8).min(2 * 1024 * 1024);
+    let capacity = input.len().max(advertised_size.min(reserve_limit));
+    let mut output = Vec::with_capacity(capacity.min(limit as usize));
     let limit = u64::from(limit);
     loop {
         let mut decoder = GzDecoder::new(input);
@@ -241,6 +248,16 @@ mod tests {
         assert!(inflate_gzip(&input, 10).is_err());
         input[12] ^= 1;
         assert!(inflate_gzip(&input, 11).is_err());
+    }
+
+    #[test]
+    fn rejects_an_incorrect_gzip_length_trailer() {
+        let raw = vec![42; 8192];
+        let mut input = gzip(&raw);
+        assert_eq!(inflate_gzip(&input, raw.len() as u32).unwrap(), raw);
+        let trailer = input.last_chunk_mut::<4>().unwrap();
+        *trailer = u32::MAX.to_le_bytes();
+        assert!(inflate_gzip(&input, raw.len() as u32).is_err());
     }
 
     #[test]
