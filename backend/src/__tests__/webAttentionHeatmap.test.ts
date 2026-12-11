@@ -264,9 +264,10 @@ describe('webAttentionHeatmap', () => {
                 meta(1000, 1400, 900, 'https://example.test/home'),
                 { type: 2, timestamp: 1300, data: { node: dom, payload: { route: '/pricing' } } },
                 incremental(1600, { source: '3', x: null, y: '400' }),
-                incremental(2000, { source: 1, positions: [{ x: 200, y: 300 }, { x: '400', y: '450' }] }),
+                incremental(2000, { source: 1, positions: [{ x: 200, y: 300 }, { x: 400, y: 450 }] }),
                 incremental(2500, { source: 2, type: 4, x: 200, y: 350 }),
                 incremental(3000, { source: 0, adds: [{ parentId: 7, node: dom.childNodes[0] }] }),
+                incremental(4000, { source: 6, positions: [{ x: 20, y: 30 }, { x: '430', y: null }, { x: 'invalid', y: 80 }] }),
                 { type: 5, timestamp: '4500', route: '/home', data: null },
             ],
         }));
@@ -278,6 +279,8 @@ describe('webAttentionHeatmap', () => {
         const projected = await extractRrwebAttentionEvents(gzipSync(artifact));
         expect(projected.events).toHaveLength(full.events.length);
         expect(projected.events[1].data.node).toBeUndefined();
+        expect(projected.events[3].data.positions).toEqual([{ x: 400, y: 450 }]);
+        expect(projected.events[6].data.positions).toEqual(full.events[6].data.positions);
         const heatmap = ({ events, page, viewport }: typeof full) => ({
             ...buildWebAttentionHeatmap([{ events, dimensions: dimensionsFromRrwebEnvelope(page, viewport) }], {}, null, '/pricing'),
             generatedAt: '',
