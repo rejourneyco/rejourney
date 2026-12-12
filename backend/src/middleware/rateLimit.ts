@@ -34,6 +34,7 @@ interface RateLimitOptions {
     failOpen?: boolean; // Allow if Redis is down
     redisUnavailableFallback?: boolean;
     message?: string;
+    countAdmissionsOnly?: boolean;
 }
 
 interface InMemoryRateLimitBucket {
@@ -182,7 +183,9 @@ export function rateLimit(options: RateLimitOptions) {
         }
 
         try {
-            const result = await checkRateLimitStrict(key, windowMs, max);
+            const result = options.countAdmissionsOnly
+                ? await checkRateLimitStrict(key, windowMs, max, 'admissions')
+                : await checkRateLimitStrict(key, windowMs, max);
 
             // Set rate limit headers
             res.set('X-RateLimit-Limit', String(max));
@@ -315,6 +318,7 @@ export const ingestAuthProjectRateLimiter = rateLimit({
 
 export const ingestBatchProjectRateLimiter = rateLimit({
     ...rateLimits.ingest.perProjectBatch,
+    countAdmissionsOnly: true,
     keyGenerator: scopeRateLimitKey('batch-ingest', buildIngestProjectRateLimitKey),
     failOpen: false,
     message: 'Batch ingest rate limit exceeded for this project.',
