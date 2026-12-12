@@ -4,6 +4,7 @@ import { listenEphemeral, type TestServer } from './helpers/httpTestServer.js';
 
 const mocks = vi.hoisted(() => ({
     read: vi.fn(),
+    select: vi.fn(),
     upload: vi.fn(),
     acquire: vi.fn(),
     release: vi.fn(async () => undefined),
@@ -13,15 +14,16 @@ const mocks = vi.hoisted(() => ({
     deleteBuffer: vi.fn(),
 }));
 
-vi.mock('../db/client.js', () => {
-    const recordingArtifacts = { id: 'artifact.id', status: 'artifact.status', sessionId: 'artifact.session_id' };
-    const sessions = { id: 'session.id' };
+vi.mock('../db/client.js', async () => {
+    const { recordingArtifacts, sessions } = await import('../db/schema.js');
     const chain = { from: () => chain, innerJoin: () => chain, where: () => chain, limit: mocks.read };
-    return { recordingArtifacts, sessions, db: { select: () => chain } };
+    return { recordingArtifacts, sessions, db: { select: (fields: unknown) => {
+        mocks.select(fields);
+        return chain;
+    } } };
 });
-vi.mock('drizzle-orm', () => ({ eq: vi.fn() }));
 vi.mock('../logger.js', () => ({
-    logger: { child: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) },
+    logger: { warn: vi.fn(), child: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) },
 }));
 vi.mock('../config.js', () => ({
     config: { INGEST_MAX_OBJECT_BYTES: 4096, INGEST_RELAY_DIRECT_STORAGE_MIN_BYTES: 128 },
@@ -33,7 +35,6 @@ vi.mock('../middleware/index.js', async () => {
 vi.mock('../services/ingestUploadRelay.js', () => ({
     verifyArtifactUploadRelayTokenResult: () => ({ ok: true, payload: { projectId: 'project-1', sessionId: 'session-1' } }),
 }));
-vi.mock('../services/sessionIngestImmutability.js', () => ({ assertSessionAcceptsNewIngestWork: vi.fn() }));
 vi.mock('../services/ingestArtifactLifecycle.js', () => ({
     markArtifactBuffered: mocks.markBuffered,
     markArtifactUploadStored: mocks.store,
@@ -80,6 +81,37 @@ describe('relay storage routing', () => {
 
     const put = async (baseUrl: string, value: string) =>
         fetch(`${baseUrl}/artifacts/artifact-1?token=test`, { method: 'PUT', body: value });
+
+    it('reads only upload, scope and retention columns', async () => {
+        const { sessions, recordingArtifacts } = await import('../db/schema.js');
+        expect((await put(server.baseUrl, 'small')).status).toBe(204);
+        const { artifact, session } = mocks.select.mock.calls[0][0];
+        for (const [fields, table, keys] of [
+            [session, sessions, ['id', 'projectId', 'status', 'recordingDeleted', 'isReplayExpired']],
+            [artifact, recordingArtifacts, ['id', 'status', 'kind', 'endpointId', 's3ObjectKey']],
+        ] as const) {
+            expect(Object.keys(fields).sort()).toEqual([...keys].sort());
+            for (const key of keys) expect(fields[key]).toBe(Reflect.get(table, key));
+        }
+    });
+
+    it.each([
+        [{ projectId: 'other' }, 403],
+        [{ id: 'other' }, 403],
+        [{ status: 'deleted' }, 409],
+        [{ status: 'failed' }, 409],
+        [{ recordingDeleted: true }, 409],
+        [{ isReplayExpired: true }, 409],
+    ] as const)('rejects session %j before writing bytes', async (changes, expected) => {
+        mocks.read.mockReset().mockResolvedValueOnce([{
+            artifact: { id: 'artifact-1', status: 'pending' },
+            session: { id: 'session-1', projectId: 'project-1', status: 'ready', ...changes },
+        }]);
+        expect((await put(server.baseUrl, body)).status).toBe(expected);
+        expect(mocks.acquire).not.toHaveBeenCalled();
+        expect(mocks.upload).not.toHaveBeenCalled();
+        expect(mocks.buffer).not.toHaveBeenCalled();
+    });
 
     it('stores eligible bytes in object storage, avoiding the Redis payload and flush queue', async () => {
         const response = await put(server.baseUrl, body);

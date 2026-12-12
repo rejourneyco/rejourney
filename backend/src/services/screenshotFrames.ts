@@ -37,7 +37,7 @@ import {
 import { getRedis } from '../db/redis.js';
 import { acquireLock, type HeldLock } from './distributedLock.js';
 import { logger } from '../logger.js';
-import { extractNativeScreenshotArchive } from './nativeArtifactProcessing.js';
+import { compressNativeFrameIndex, extractNativeScreenshotArchive } from './nativeArtifactProcessing.js';
 
 // ============================================================================
 // Types
@@ -613,6 +613,8 @@ export async function extractFramesFromArchive(
 
 const FRAME_CACHE_PREFIX = 'screenshot_frames:v2:';
 const FRAME_CACHE_TTL = Number(process.env.RJ_SCREENSHOT_FRAME_CACHE_TTL_SECONDS ?? 604_800); // 7d default
+const FRAME_COMPRESSION_MIN_BYTES = 1024;
+const FRAME_COMPRESSION_MAX_BYTES = 32 * 1024 * 1024;
 const URL_SIGN_CONCURRENCY = Number(process.env.RJ_SCREENSHOT_URL_SIGN_CONCURRENCY ?? 16);
 // Frame URLs are signed as of the start of the current hour so every manifest
 // built within that hour hands out the same URL and the browser reuses its
@@ -686,9 +688,12 @@ interface CachedFrameIndex {
 async function getCachedFrameIndex(sessionId: string): Promise<CachedFrameIndex | null> {
     try {
         const redis = getRedis();
-        const cached = await redis.get(`${FRAME_CACHE_PREFIX}${sessionId}`);
+        const cached = await redis.getBuffer(`${FRAME_CACHE_PREFIX}${sessionId}`);
         if (cached) {
-            return JSON.parse(cached);
+            const json = cached[0] === 0x1f && cached[1] === 0x8b
+                ? await gunzipAsync(cached, { maxOutputLength: FRAME_COMPRESSION_MAX_BYTES })
+                : cached;
+            return JSON.parse(json.toString('utf8'));
         }
     } catch (err) {
         logger.warn({ err, sessionId }, '[screenshotFrames] Failed to get cached frame index');
@@ -699,13 +704,38 @@ async function getCachedFrameIndex(sessionId: string): Promise<CachedFrameIndex 
 /**
  * Cache frame index for a session
  */
-async function cacheFrameIndex(sessionId: string, index: CachedFrameIndex): Promise<void> {
+async function encodeFrameIndex(index: CachedFrameIndex): Promise<string | Buffer> {
+    const json = JSON.stringify(index);
+    if (index.status !== 'ready' || json.length < FRAME_COMPRESSION_MIN_BYTES
+        || process.env.RJ_FRAME_INDEX_COMPRESSION === 'false') return json;
+    const input = Buffer.from(json);
+    if (input.length > FRAME_COMPRESSION_MAX_BYTES) return json;
+
+    try {
+        const native = await compressNativeFrameIndex(input)?.catch(() => undefined);
+        const packed = native ?? await gzipAsync(input, { level: 1 });
+        return packed.length < input.length ? packed : json;
+    } catch {
+        return json;
+    }
+}
+
+async function cacheFrameIndex(sessionId: string, index: CachedFrameIndex, lock: HeldLock | null): Promise<void> {
     try {
         const redis = getRedis();
+        const payload = await encodeFrameIndex(index);
+        // Compression may outlive the lease. Recheck ownership immediately before publishing.
+        if (lock && !(await lock.isStillOwned())) {
+            logger.warn(
+                { event: 'screenshot_frames.build_lease_lost', sessionId },
+                '[screenshotFrames] Build lease lost; skipping frame index publish'
+            );
+            return;
+        }
         await redis.setex(
             `${FRAME_CACHE_PREFIX}${sessionId}`,
-            FRAME_CACHE_TTL,
-            JSON.stringify(index)
+            index.status === 'building' ? Math.min(FRAME_CACHE_TTL, 300) : FRAME_CACHE_TTL,
+            payload
         );
     } catch (err) {
         logger.warn({ err, sessionId }, '[screenshotFrames] Failed to cache frame index');
@@ -928,16 +958,7 @@ export async function getSessionScreenshotFrames(
      * A cache write must never outlive the lease that authorized it: if the lease expired
      * and another pod took over, publishing here would overwrite fresher state with ours.
      */
-    const publishIndex = async (index: CachedFrameIndex): Promise<void> => {
-        if (buildLock && !(await buildLock.isStillOwned())) {
-            logger.warn(
-                { event: 'screenshot_frames.build_lease_lost', sessionId },
-                '[screenshotFrames] Build lease lost; skipping frame index publish'
-            );
-            return;
-        }
-        await cacheFrameIndex(sessionId, index);
-    };
+    const publishIndex = (index: CachedFrameIndex) => cacheFrameIndex(sessionId, index, buildLock);
 
     try {
         // Get screenshot archive artifacts

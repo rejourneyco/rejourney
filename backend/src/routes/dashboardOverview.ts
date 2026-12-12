@@ -180,7 +180,7 @@ async function respondWithOverviewCache<T>({
     ttlSeconds?: number;
     logContext?: Record<string, unknown>;
 }): Promise<void> {
-    const cached = req ? await readRefreshableCache(req, cacheKey) : await redis.get(cacheKey);
+    const cached = await readRefreshableCache(req, cacheKey);
     if (cached) {
         setOverviewCacheHeaders(res);
         res.setHeader('X-Rejourney-Overview-Cache', 'hit');
@@ -356,7 +356,7 @@ async function loadRetentionPreview(
     }
 
     const cacheKey = `overview:retention-preview:${projectIds.slice().sort().join(',')}:${timeRange || 'all'}:${platform || 'all'}:v3-person`;
-    const cached = await redis.get(cacheKey);
+    const cached = await readRefreshableCache(undefined, cacheKey);
     if (cached) {
         return JSON.parse(cached);
     }
@@ -434,7 +434,7 @@ async function loadRetentionPreview(
         }),
     };
 
-    await redis.set(cacheKey, JSON.stringify(response), 'EX', RETENTION_PREVIEW_CACHE_TTL_SECONDS);
+    await persistOverviewCachePayload(cacheKey, JSON.stringify(response), { ttlSeconds: RETENTION_PREVIEW_CACHE_TTL_SECONDS });
     return response;
 }
 

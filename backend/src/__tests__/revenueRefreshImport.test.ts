@@ -124,6 +124,29 @@ describe('refreshRecentCustomEventRevenue', () => {
 });
 
 describe('the Rejourney Events revenue overview', () => {
+    it('shares a burst of identical requests only until the load settles', async () => {
+        mocks.refreshPending.mockClear();
+        mocks.selectResults.push([connection()], [{ activeProvider: 'custom_events' }]);
+        const load = () => getRevenueOverview('project-1', { canManage: true });
+        const results = await Promise.all(Array.from({ length: 100 }, load));
+        expect(mocks.refreshPending).toHaveBeenCalledTimes(1);
+        expect(results.every(result => result === results[0])).toBe(true);
+        expect(await load()).not.toBe(results[0]);
+    });
+
+    it('isolates concurrent projects, permissions, filters and polling', async () => {
+        const options = { canManage: true };
+        const loads = [
+            getRevenueOverview('a', options),
+            getRevenueOverview('b', options),
+            getRevenueOverview('a', { canManage: false }),
+            getRevenueOverview('a', { ...options, currency: 'eur' }),
+            getRevenueOverview('a', { ...options, timeRange: '7d' }),
+            getRevenueOverview('a', { ...options, checkPendingOnly: true }),
+        ];
+        expect(new Set(await Promise.all(loads)).size).toBe(loads.length);
+    });
+
     it('returns saved totals while a recent import is running without scanning session history', async () => {
         mocks.selectResults.push([connection()], [{ activeProvider: 'custom_events' }]);
         const overview = await getRevenueOverview('project-1', { canManage: true, currency: 'usd' });

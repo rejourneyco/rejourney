@@ -13,6 +13,7 @@ import {
     sessions,
 } from '../db/schema.js';
 import { logger } from '../logger.js';
+import { createSingleFlight } from '../utils/asyncWork.js';
 import { generateAnonymousName } from '../utils/anonymousName.js';
 import {
     buildClickHouseRevenueEventRow,
@@ -1660,9 +1661,24 @@ async function getUsdTotalInputs(
     return { perCurrency: [...perCurrency.values()], exclusions, dates };
 }
 
-export async function getRevenueOverview(
+type RevenueOverviewOptions = {
+    timeRange?: string;
+    currency?: string | null;
+    canManage: boolean;
+    checkPendingOnly?: boolean;
+};
+
+const loadRevenueOnce = createSingleFlight<RevenueOverview>();
+
+export function getRevenueOverview(projectId: string, options: RevenueOverviewOptions): Promise<RevenueOverview> {
+    // Permissions affect the response and polling must never schedule an import.
+    const key = JSON.stringify([projectId, options.timeRange, options.currency, options.canManage, !!options.checkPendingOnly]);
+    return loadRevenueOnce(key, () => loadRevenueOverview(projectId, options));
+}
+
+async function loadRevenueOverview(
     projectId: string,
-    options: { timeRange?: string; currency?: string | null; canManage: boolean; checkPendingOnly?: boolean },
+    options: RevenueOverviewOptions,
 ): Promise<RevenueOverview> {
     const [{ providers, customEventConfig }, activeProvider] = await Promise.all([
         getOverviewProviderState(projectId),

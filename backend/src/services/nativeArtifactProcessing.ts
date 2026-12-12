@@ -221,6 +221,11 @@ export function buildNativeResearchZip(
     return loadBinding()?.buildResearchZip?.(files, store);
 }
 
+export function compressNativeFrameIndex(input: Buffer): Promise<Buffer> | undefined {
+    if (process.env.RJ_NATIVE_FRAME_INDEX_GZIP === 'false') return undefined;
+    return loadBinding()?.compressResearchGzip?.(input);
+}
+
 export function compressNativeResearchGzip(input: Buffer): Promise<Buffer> | undefined {
     if (input.length < 128 * 1024 || process.env.RJ_NATIVE_RESEARCH_GZIP === 'false') return undefined;
     return loadBinding()?.compressResearchGzip?.(input);
