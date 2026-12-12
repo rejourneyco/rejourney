@@ -1427,6 +1427,8 @@ export const issueEvents = pgTable(
     },
     (table) => [
         index('issue_events_issue_idx').on(table.issueId, table.timestamp),
+        index('issue_events_issue_user_idx').on(table.issueId, table.userId)
+            .where(sql`${table.userId} IS NOT NULL`),
         index('issue_events_session_idx').on(table.sessionId),
         index('issue_events_timestamp_idx').on(table.timestamp),
     ]
