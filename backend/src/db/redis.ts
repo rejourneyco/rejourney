@@ -594,10 +594,9 @@ export async function invalidateSessionLimitCache(
 // findExistingProjectSession() queries the same sessions row on every presign
 // call. A typical session uploads 50-200 chunks, each requiring a presign —
 // that's 50-200 identical PK lookups. Keep a short-lived hydrated row for the
-// presign hot path, plus the legacy existence flag used by older code paths.
+// presign hot path. A miss always requires a scoped database lookup.
 // =============================================================================
 
-const SESSION_EXISTS_CACHE_TTL_SECONDS = 3600; // 1 hour
 const INGEST_SESSION_CACHE_TTL_SECONDS = 300; // 5 minutes
 const INGEST_PROJECT_CACHE_TTL_SECONDS = 30; // 30 seconds
 
@@ -648,26 +647,7 @@ function ingestProjectCacheKey(projectId: string): string {
     return `ingest:project:${projectId}`;
 }
 
-export async function getSessionExistsCache(projectId: string, sessionId: string): Promise<boolean> {
-    const redisClient = getRedis();
-    try {
-        const val = await redisClient.get(sessionExistsCacheKey(projectId, sessionId));
-        return val === '1';
-    } catch (err) {
-        logRedisOperationFailed('get_session_exists_cache', err, { projectId });
-        return false;
-    }
-}
-
-export async function setSessionExistsCache(projectId: string, sessionId: string): Promise<void> {
-    const redisClient = getRedis();
-    try {
-        await redisClient.setex(sessionExistsCacheKey(projectId, sessionId), SESSION_EXISTS_CACHE_TTL_SECONDS, '1');
-    } catch (err) {
-        logRedisOperationFailed('set_session_exists_cache', err, { projectId });
-    }
-}
-
+// Older pods may still have populated this flag during a rolling update.
 export async function invalidateSessionExistsCache(projectId: string, sessionId: string): Promise<void> {
     const redisClient = getRedis();
     try {
@@ -694,10 +674,7 @@ export async function setIngestSessionCache(projectId: string, session: Record<s
 
     const redisClient = getRedis();
     try {
-        const pipeline = redisClient.pipeline();
-        pipeline.setex(ingestSessionCacheKey(projectId, sessionId), INGEST_SESSION_CACHE_TTL_SECONDS, JSON.stringify(session));
-        pipeline.setex(sessionExistsCacheKey(projectId, sessionId), SESSION_EXISTS_CACHE_TTL_SECONDS, '1');
-        await pipeline.exec();
+        await redisClient.setex(ingestSessionCacheKey(projectId, sessionId), INGEST_SESSION_CACHE_TTL_SECONDS, JSON.stringify(session));
     } catch (err) {
         logRedisOperationFailed('set_ingest_session_cache', err, { projectId });
     }

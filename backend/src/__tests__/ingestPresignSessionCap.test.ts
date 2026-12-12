@@ -14,14 +14,18 @@ const mocks = vi.hoisted(() => ({
     prepareReplayArtifactForUpload: vi.fn(),
     setIdempotencyStatus: vi.fn(async () => undefined),
     session: null as any,
+    select: vi.fn(),
+    display: vi.fn(async () => false),
     logger: { child: vi.fn(), debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
 }));
 
 vi.mock('../db/client.js', () => ({
-    db: {},
+    db: { select: mocks.select },
     projects: { id: 'projects.id' },
     sessionMetrics: { sessionId: 'session_metrics.session_id' },
-    sessions: { id: 'sessions.id', projectId: 'sessions.project_id' },
+    sessions: { id: 'sessions.id', projectId: 'sessions.project_id',
+        deviceId: 'deviceId', userDisplayId: 'userDisplayId', status: 'status',
+        recordingDeleted: 'recordingDeleted', isReplayExpired: 'isReplayExpired', events: 'events', metadata: 'metadata' },
 }));
 
 vi.mock('../logger.js', () => ({ logger: mocks.logger }));
@@ -87,7 +91,7 @@ vi.mock('../services/ingestSessionLifecycle.js', () => ({
     ensureIngestSession: mocks.ensureIngestSession,
     ingestSessionSelection: {},
     maybeBackfillSessionStartedAt: vi.fn(async () => null),
-    setSessionUserDisplayIdIfChanged: vi.fn(async () => false),
+    setSessionUserDisplayIdIfChanged: mocks.display,
 }));
 
 vi.mock('../services/quotaCheck.js', () => ({
@@ -99,7 +103,7 @@ vi.mock('../services/quotaCheck.js', () => ({
 vi.mock('../services/ingestByteBudget.js', () => ({ enforceIngestByteBudget: vi.fn(async () => undefined) }));
 
 vi.mock('../services/ingestArtifactLifecycle.js', () => ({
-    completeArtifactUpload: vi.fn(),
+    completeArtifactUpload: vi.fn(async () => ({ queued: true, alreadyCompleted: false })),
     prepareReplayArtifactForUpload: mocks.prepareReplayArtifactForUpload,
     registerPendingArtifact: mocks.registerPendingArtifact,
 }));
@@ -158,6 +162,28 @@ const requests: Array<[string, string, Record<string, unknown>]> = [
     ['hierarchy', '/segment/presign', { sessionId: SESSION_ID, kind: 'hierarchy', startTime: SESSION_START + 1_000, endTime: SESSION_START + 2_000, sizeBytes: 512 }],
     ['rrweb', '/rrweb/presign', { sessionId: SESSION_ID, sequence: 1, startTime: SESSION_START + 1_000, endTime: SESSION_START + 2_000, sizeBytes: 512 }],
 ];
+
+describe('batch completion', () => {
+    it.each([
+        [{}, true],
+        [{ recordingDeleted: true }, false],
+        [{ isReplayExpired: true }, false],
+        [{ status: 'failed' }, false],
+        [{ status: 'deleted' }, false],
+    ] as const)('keeps identity updates guarded for %j', async (changes, allowed) => {
+        vi.clearAllMocks();
+        mocks.logger.child.mockReturnValue(mocks.logger);
+        const row = makeSession({ deviceId: 'known', ...changes });
+        mocks.select.mockReturnValue({ from: () => ({ where: () => ({ limit: async () => [row] }) }) });
+        const result = await post('/batch/complete', { batchId: `batch_${SESSION_ID}_events_3_test`, userId: 'person' });
+        expect(result.body).toEqual({ success: true, queued: true, alreadyCompleted: false });
+        expect(mocks.select).toHaveBeenCalledExactlyOnceWith({
+            id: 'sessions.id', deviceId: 'deviceId', userDisplayId: 'userDisplayId',
+            status: 'status', recordingDeleted: 'recordingDeleted', isReplayExpired: 'isReplayExpired',
+        });
+        expect(mocks.display).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    });
+});
 
 describe('presign per-session cap', () => {
     beforeEach(() => {

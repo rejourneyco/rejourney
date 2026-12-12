@@ -1,6 +1,6 @@
 import { eq, sql } from 'drizzle-orm';
 import { db, projects, recordingArtifacts, sessions, sessionMetrics, teams } from '../db/client.js';
-import { setIngestSessionCache, setSessionExistsCache } from '../db/redis.js';
+import { setIngestSessionCache } from '../db/redis.js';
 import { logger } from '../logger.js';
 import { ApiError } from '../middleware/index.js';
 import { getRequestIp } from '../utils/requestIp.js';
@@ -705,7 +705,6 @@ export async function ensureIngestSession(
 
     if (session && (created || loadedSessionFromDb || updatedSessionMetadata || !prefetchedWasCacheHit)) {
         setIngestSessionCache(projectId, session as unknown as Record<string, unknown>).catch(() => {});
-        setSessionExistsCache(projectId, sessionId).catch(() => {});
     }
 
     return { session, created };

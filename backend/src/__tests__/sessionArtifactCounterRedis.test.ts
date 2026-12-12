@@ -7,6 +7,7 @@ vi.mock('../logger.js', () => ({
 import {
     claimSessionArtifactCapLog,
     getRedis,
+    setIngestSessionCache,
     incrementSessionArtifactCount,
 } from '../db/redis.js';
 
@@ -22,6 +23,13 @@ function mockMulti(exec: () => Promise<unknown>) {
 describe('per-session artifact counter Redis helpers', () => {
     afterEach(() => {
         vi.restoreAllMocks();
+    });
+
+    it('writes only the hydrated session with the original five-minute expiry', async () => {
+        const write = vi.spyOn(getRedis(), 'setex').mockResolvedValue('OK');
+        const row = { id: 'session_1', status: 'ready' };
+        await setIngestSessionCache('project-1', row);
+        expect(write).toHaveBeenCalledExactlyOnceWith('ingest:session:row:project-1:session_1', 300, JSON.stringify(row));
     });
 
     it('increments and sets the TTL in one MULTI so the key can never lack an expiry', async () => {
