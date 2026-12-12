@@ -20,13 +20,13 @@ export function isDashboardRefresh(req: Pick<Request, 'get'>): boolean {
  * Cached response for `cacheKey`, or null when the caller should recompute: on a
  * miss, or on a refresh that won this key's recompute slot.
  */
-export async function readRefreshableCache(req: Pick<Request, 'get'>, cacheKey: string): Promise<string | null> {
+export async function readRefreshableCache(req: Pick<Request, 'get'> | undefined, cacheKey: string): Promise<string | null> {
     const redis = getRedis();
-    if (isDashboardRefresh(req)) {
+    if (req && isDashboardRefresh(req)) {
         const won = await redis
             .set(`refresh-slot:${cacheKey}`, '1', 'EX', REFRESH_MIN_INTERVAL_SECONDS, 'NX')
             .catch(() => null);
         if (won) return null;
     }
-    return redis.get(cacheKey);
+    return redis.get(cacheKey).catch(() => null);
 }

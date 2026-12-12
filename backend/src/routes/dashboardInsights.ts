@@ -32,6 +32,7 @@ import {
 } from '../services/productRollupsClickHouse.js';
 import { normalizeHeatmapScreenName, normalizeHeatmapScreenPath } from '../utils/heatmapScreens.js';
 import { parseMaybeGzippedJson } from '../utils/gzipJson.js';
+import { persistOverviewCachePayload } from '../services/dashboardOverviewCache.js';
 import { readRefreshableCache } from '../services/dashboardRefreshCache.js';
 import { createPersonResolver, deviceUserCteSql, deviceUserJoinSql, personKeySql, sessionPersonColumns } from '../services/personIdentity.js';
 
@@ -418,7 +419,7 @@ router.get(
 
         // For realtime, use shorter cache TTL
         if (!isRealtime) {
-            const cached = await redis.get(cacheKey);
+            const cached = await readRefreshableCache(undefined, cacheKey);
             if (cached) {
                 res.json(JSON.parse(cached));
                 return;
@@ -825,7 +826,7 @@ router.get(
 
         const response = { screens };
 
-        await redis.set(cacheKey, JSON.stringify(response), 'EX', CACHE_TTL);
+        await persistOverviewCachePayload(cacheKey, JSON.stringify(response), { ttlSeconds: CACHE_TTL });
 
         // Force browser to bypass cache
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -863,7 +864,7 @@ router.get(
         }
 
         const cacheKey = `insights:alltime-heatmap:${productRollupSourceKey()}:${projectIds.sort().join(',')}:v8:${req.query.previews === 'false' ? 'metrics' : 'previews'}`;
-        const cached = await redis.get(cacheKey);
+        const cached = await readRefreshableCache(undefined, cacheKey);
         if (cached) {
             res.json(JSON.parse(cached));
             return;
@@ -1145,7 +1146,7 @@ router.get(
         };
 
         // Cache for 5 minutes (all-time data doesn't change frequently)
-        await redis.set(cacheKey, JSON.stringify(response), 'EX', 300);
+        await persistOverviewCachePayload(cacheKey, JSON.stringify(response), { ttlSeconds: 300 });
 
         res.json(response);
     })
@@ -1268,7 +1269,7 @@ router.get(
             }),
         };
 
-        await redis.set(cacheKey, JSON.stringify(response), 'EX', CACHE_TTL);
+        await persistOverviewCachePayload(cacheKey, JSON.stringify(response), { ttlSeconds: CACHE_TTL });
         res.json(response);
     })
 );
@@ -1524,7 +1525,7 @@ router.get(
                 });
 
             const response = { daily, dataCompleteThrough: lastRolledUpDate };
-            await redis.set(cacheKey, JSON.stringify(response), 'EX', CACHE_TTL);
+            await persistOverviewCachePayload(cacheKey, JSON.stringify(response), { ttlSeconds: CACHE_TTL });
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
             res.setHeader('Pragma', 'no-cache');
             res.setHeader('Expires', '0');
@@ -1703,7 +1704,7 @@ router.get(
             daily,
             dataCompleteThrough: lastRolledUpDate,
         };
-        await redis.set(cacheKey, JSON.stringify(response), 'EX', CACHE_TTL);
+        await persistOverviewCachePayload(cacheKey, JSON.stringify(response), { ttlSeconds: CACHE_TTL });
 
         // Force browser to bypass cache
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');

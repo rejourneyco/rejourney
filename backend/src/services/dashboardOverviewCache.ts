@@ -23,5 +23,6 @@ export async function persistOverviewCachePayload(
 ): Promise<void> {
     const redisClient = options?.redisClient ?? getRedis();
     const ttlSeconds = options?.ttlSeconds ?? OVERVIEW_CACHE_TTL_SECONDS;
-    await redisClient.set(liveCacheKey, serializedPayload, 'EX', ttlSeconds);
+    // A rejected cache fill (including Redis OOM) must not discard a valid response.
+    await redisClient.set(liveCacheKey, serializedPayload, 'EX', ttlSeconds).catch(() => undefined);
 }
