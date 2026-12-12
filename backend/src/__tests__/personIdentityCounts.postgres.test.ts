@@ -1,5 +1,5 @@
 /**
- * User counts keyed by person (see personIdentity) against real PostgreSQL. Run with
+ * Run person identity checks on isolated PGlite by default. For PostgreSQL run with
  * PERSON_IDENTITY_TEST_DATABASE_URL pointing at a disposable database that has the
  * schema pushed (`DATABASE_URL=... npx drizzle-kit push --force`); rows are written
  * as a fixture and removed afterwards.
@@ -14,6 +14,15 @@ const today = new Date().toISOString().slice(0, 10);
 
 vi.mock('../db/client.js', async () => {
     const schema = await import('../db/schema.js');
+    if (!process.env.PERSON_IDENTITY_TEST_DATABASE_URL) {
+        const { createPgliteHarness } = await import('./helpers/pgliteHarness.js');
+        const { client, db, close } = await createPgliteHarness({ tables: 'all', seed: false });
+        const pool = {
+            query: (text: string, args?: unknown[]) => args ? client.query(text, args) : client.exec(text),
+            end: close,
+        };
+        return { ...schema, db, dbRead: db, pool };
+    }
     const { drizzle } = await import('drizzle-orm/node-postgres');
     const pg = (await import('pg')).default;
     const pool = new pg.Pool({ connectionString: process.env.PERSON_IDENTITY_TEST_DATABASE_URL || 'postgres://localhost:1/none', max: 4 });
@@ -62,7 +71,7 @@ async function call(router: unknown, path: string, query: Record<string, string>
     });
 }
 
-describe.skipIf(!url)('person-keyed user counts (PostgreSQL)', () => {
+describe('person-keyed user counts (PostgreSQL)', () => {
     beforeAll(async () => {
         await pool.query(`
             INSERT INTO users (id, email) VALUES ('${USER}', 'person-identity@test.local');
@@ -101,6 +110,7 @@ describe.skipIf(!url)('person-keyed user counts (PostgreSQL)', () => {
     });
 
     afterAll(async () => {
+        if (!url) return pool.end();
         await pool.query(`
             DELETE FROM errors WHERE project_id = '${PROJECT}';
             DELETE FROM anrs WHERE project_id = '${PROJECT}';
@@ -125,6 +135,8 @@ describe.skipIf(!url)('person-keyed user counts (PostgreSQL)', () => {
         const byDate = new Map(body.daily.map((day: { date: string }) => [day.date, day]));
         expect((byDate.get(at(3).slice(0, 10)) as any).dau).toBe(1);
         expect((byDate.get(at(1).slice(0, 10)) as any).dau).toBe(2);
+        expect((byDate.get(at(1).slice(0, 10)) as any).countryDauBreakdown).toEqual({ US: 2 });
+        expect((byDate.get(at(1).slice(0, 10)) as any).appVersionDauBreakdown).toEqual({ Unknown: 2 });
         expect((byDate.get(today) as any).mau).toBe(3);
     });
 

@@ -563,6 +563,10 @@ export const sessions = pgTable(
             .where(sql`${table.replayAvailable} = true AND COALESCE(${table.replayRetentionState}, 'saved') = 'saved'`),
         /** Speeds “first session for device” checks on the archive list */
         index('sessions_project_device_started_idx').on(table.projectId, table.deviceId, table.startedAt),
+        /** Cover project/time device-user joins, excluding sessions without a usable mapping. */
+        index('sessions_dashboard_device_users_idx')
+            .on(table.projectId, table.startedAt, table.deviceId, table.userDisplayId)
+            .where(sql`nullif(trim(${table.deviceId}), '') IS NOT NULL AND nullif(trim(${table.userDisplayId}), '') IS NOT NULL`),
         /** Legacy: served the pre-ledger first-session / new_user / live-badge subqueries on coalesce(device_id, anonymous_hash, user_display_id). Still used by sessionReconciliation successor checks; droppable once those move to visitor_key. */
         index('sessions_visitor_identity_started_idx').on(
             table.projectId,
