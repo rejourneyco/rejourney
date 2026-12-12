@@ -1250,7 +1250,9 @@ router.get(
             .select({
                 userKey: scopedIdentitySql,
                 weekStartKey: weekStartKeySql,
-                firstWeekStartKey: ledgerFirstWeekKeySql,
+                // Multiple devices for one person can have different first visits.
+                // The cohort reducer uses only the earliest and sorts weeks itself.
+                firstWeekStartKey: sql<string | null>`min(${ledgerFirstWeekKeySql})`,
             })
             .from(sessions)
             .leftJoin(sql`(${deviceUserCteSql(and(...deviceUserScope)!)}) du`, deviceUserJoinSql(personColumns))
@@ -1259,8 +1261,7 @@ router.get(
                 eq(projectVisitors.visitorKey, sessions.visitorKey),
             ))
             .where(and(...conditions, sql`${scopedIdentitySql} is not null`))
-            .groupBy(scopedIdentitySql, weekStartKeySql, ledgerFirstWeekKeySql)
-            .orderBy(asc(weekStartKeySql), asc(scopedIdentitySql));
+            .groupBy(scopedIdentitySql, weekStartKeySql);
 
         const response = {
             rows: buildRetentionCohortRows(activityRows, {
@@ -1412,44 +1413,37 @@ router.get(
                 .groupBy(sessionDate)
                 .orderBy(asc(sessionDate));
 
-            const normalizedVersion = sql<string>`COALESCE(NULLIF(${sessions.appVersion}, ''), 'Unknown')`;
-            const versionQuery = db
-                .select({
-                    date: sessionDate,
-                    version: normalizedVersion,
-                    sessions: sql<number>`count(*)::int`,
-                    uniqueUsers: sql<number>`count(distinct ${identitySql})::int`,
-                })
-                .from(sessions)
-                .leftJoin(deviceUserJoin, deviceUserJoinSql(personColumns))
-                .where(and(...rawConditions))
-                .groupBy(sessionDate, normalizedVersion);
-
-            const normalizedCountry = sql<string>`COALESCE(NULLIF(${sessions.geoCountry}, ''), 'Unknown')`;
-            const countryQuery = db
-                .select({
-                    date: sessionDate,
-                    country: normalizedCountry,
-                    uniqueUsers: sql<number>`count(distinct ${identitySql})::int`,
-                })
-                .from(sessions)
-                .leftJoin(deviceUserJoin, deviceUserJoinSql(personColumns))
-                .where(and(...rawConditions, sql`${sessions.geoCountry} IS NOT NULL`))
-                .groupBy(sessionDate, normalizedCountry);
-
-            const userQuery = db
-                .select({
-                    date: sessionDate,
-                    userKey: identitySql,
-                })
-                .from(sessions)
-                .leftJoin(deviceUserJoin, deviceUserJoinSql(personColumns))
-                .where(and(...rawConditions, sql`${identitySql} IS NOT NULL`))
-                .groupBy(sessionDate, identitySql);
-
-            const [rawDailyRows, versionRows, countryRows, userRows] = await Promise.all([
-                rawDailyQuery, versionQuery, countryQuery, userQuery,
-            ]);
+            // The same platform window used to sort the signed-in device history
+            // three times in parallel. Resolve each person once per session.
+            const dimensions = db.execute<{
+                date: string;
+                dimension: 'version' | 'country' | 'person';
+                key: string;
+                sessions: number;
+                users: number;
+            }>(sql`
+                WITH activity AS MATERIALIZED (
+                    SELECT ${sessionDate} AS day,
+                           COALESCE(NULLIF(${sessions.appVersion}, ''), 'Unknown') AS version,
+                           ${sessions.geoCountry} AS country,
+                           ${identitySql} AS person
+                    FROM ${sessions}
+                    LEFT JOIN ${deviceUserJoin} ON ${deviceUserJoinSql(personColumns)}
+                    WHERE ${and(...rawConditions)}
+                )
+                SELECT day AS date, 'version' AS dimension, version AS key,
+                       count(*)::int AS sessions, count(DISTINCT person)::int AS users
+                FROM activity GROUP BY day, version
+                UNION ALL
+                SELECT day, 'country', COALESCE(NULLIF(country, ''), 'Unknown'),
+                       0, count(DISTINCT person)::int
+                FROM activity WHERE country IS NOT NULL
+                GROUP BY day, COALESCE(NULLIF(country, ''), 'Unknown')
+                UNION ALL
+                SELECT day, 'person', person, 0, 0
+                FROM activity WHERE person IS NOT NULL GROUP BY day, person
+            `);
+            const [rawDailyRows, dimensionResult] = await Promise.all([rawDailyQuery, dimensions]);
 
             const dailyMap: Record<string, TrendDay> = {};
             for (const row of rawDailyRows) {
@@ -1468,16 +1462,16 @@ router.get(
                     : 0;
                 day.apiErrorRate = totalApiCalls > 0 ? Number(row.apiErrors || 0) / totalApiCalls : 0;
             }
-            for (const row of versionRows) {
+            for (const row of dimensionResult.rows) {
                 const day = ensureDay(dailyMap, row.date);
-                day.appVersionBreakdown[row.version] = Number(row.sessions || 0);
-                day.appVersionDauBreakdown[row.version] = Number(row.uniqueUsers || 0);
-            }
-            for (const row of countryRows) {
-                ensureDay(dailyMap, row.date).countryDauBreakdown[row.country] = Number(row.uniqueUsers || 0);
-            }
-            for (const row of userRows) {
-                ensureDay(dailyMap, row.date).uniqueUserIds.add(row.userKey);
+                if (row.dimension === 'version') {
+                    day.appVersionBreakdown[row.key] = Number(row.sessions);
+                    day.appVersionDauBreakdown[row.key] = Number(row.users);
+                } else if (row.dimension === 'country') {
+                    day.countryDauBreakdown[row.key] = Number(row.users);
+                } else {
+                    day.uniqueUserIds.add(row.key);
+                }
             }
 
             const firstDate = Object.keys(dailyMap).sort()[0];

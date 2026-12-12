@@ -789,48 +789,12 @@ async function loadTopUsersPreview(projectIds: string[], timeRange?: string, pla
         is_replay_expired: boolean;
         replay_available: boolean | null;
     }>(sql`
+        -- Keep the ranked set narrow. Fetch metadata and geography only for the winners.
         WITH filtered AS (
             SELECT
                 ${sessions.id},
-                ${sessions.projectId},
                 ${sessions.startedAt},
-                ${sessions.endedAt},
                 ${sessions.durationSeconds},
-                ${sessions.platform},
-                ${sessions.appVersion},
-                ${sessions.deviceModel},
-                ${sessions.osVersion},
-                ${sessions.sdkVersion},
-                nullif(coalesce(
-                    ${sessions.webReferral},
-                    ${sessions.metadata}->>'webReferral',
-                    ${sessions.metadata}->>'webReferrerDomain',
-                    ${sessions.metadata}->>'webAttributionSource'
-                ), '') AS web_referral,
-                nullif(coalesce(
-                    ${sessions.metadata}->>'webLandingRoute',
-                    ${sessions.metadata}->>'webEntryPath'
-                ), '') AS web_landing_route,
-                ${sessions.metadata},
-                ${sessions.userDisplayId},
-                ${sessions.anonymousDisplayId},
-                ${sessions.anonymousHash},
-                ${sessions.deviceId},
-                ${sessions.geoCity},
-                ${sessions.geoRegion},
-                ${sessions.geoCountry},
-                ${sessions.geoCountryCode},
-                ${sessions.geoLatitude},
-                ${sessions.geoLongitude},
-                ${sessions.geoTimezone},
-                ${sessions.status},
-                ${sessions.recordingDeleted},
-                ${sessions.recordingDeletedAt},
-                ${sessions.retentionDays},
-                ${sessions.retentionTier},
-                ${sessions.isReplayExpired},
-                ${sessions.replayAvailable},
-                ${sessions.replayRetentionState},
                 coalesce(nullif(trim(${sessions.userDisplayId}), ''), du.user_id) AS person_user_id,
                 -- One row per person: pre-sign-in sessions join the user later signed
                 -- in on the same device (see personIdentity).
@@ -864,8 +828,8 @@ async function loadTopUsersPreview(projectIds: string[], timeRange?: string, pla
             ORDER BY count(*) DESC, max(started_at) DESC
             LIMIT ${TOP_USERS_LIMIT}
         ),
-        latest AS (
-            SELECT DISTINCT ON (filtered.user_key) filtered.*
+        winners AS (
+            SELECT DISTINCT ON (filtered.user_key) filtered.user_key, filtered.id, filtered.person_user_id
             FROM filtered
             JOIN ranked ON ranked.user_key = filtered.user_key
             ORDER BY filtered.user_key, filtered.started_at DESC, filtered.id DESC
@@ -884,8 +848,16 @@ async function loadTopUsersPreview(projectIds: string[], timeRange?: string, pla
             latest.device_model,
             latest.os_version,
             latest.sdk_version,
-            latest.web_referral,
-            latest.web_landing_route,
+            nullif(coalesce(
+                latest.web_referral,
+                latest.metadata->>'webReferral',
+                latest.metadata->>'webReferrerDomain',
+                latest.metadata->>'webAttributionSource'
+            ), '') AS web_referral,
+            nullif(coalesce(
+                latest.metadata->>'webLandingRoute',
+                latest.metadata->>'webEntryPath'
+            ), '') AS web_landing_route,
             latest.metadata,
             latest.user_display_id,
             latest.anonymous_display_id,
@@ -906,9 +878,10 @@ async function loadTopUsersPreview(projectIds: string[], timeRange?: string, pla
             latest.is_replay_expired,
             latest.replay_available,
             latest.replay_retention_state,
-            latest.person_user_id
+            winners.person_user_id
         FROM ranked
-        JOIN latest ON latest.user_key = ranked.user_key
+        JOIN winners ON winners.user_key = ranked.user_key
+        JOIN ${sessions} latest ON latest.id = winners.id
         ORDER BY ranked.session_count DESC, ranked.latest_started_at DESC
     `);
 
