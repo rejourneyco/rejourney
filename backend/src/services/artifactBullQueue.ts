@@ -105,7 +105,9 @@ let _sessionEventRollupQueue: Queue<SessionEventRollupJobData> | null = null;
 const DEFAULT_JOB_OPTIONS = {
     attempts: 5,
     backoff: { type: 'exponential' as const, delay: 1000 },
-    removeOnComplete: { age: 3600 },        // keep completed jobs 1 h for observability
+    // Redis also holds incoming uploads. Trim successful history gradually so
+    // adopting a shorter window cannot block Redis on a large existing backlog.
+    removeOnComplete: { age: 5 * 60, limit: 16 },
     removeOnFail: { age: 7 * 24 * 3600 },   // keep failed jobs 7 days (DLQ window)
 };
 

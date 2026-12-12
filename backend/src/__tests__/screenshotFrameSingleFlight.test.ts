@@ -24,6 +24,10 @@ function createFakeRedis() {
     return {
         store,
         async get(key: string) { return store.get(key) ?? null; },
+        async getBuffer(key: string) {
+            const value = store.get(key);
+            return value == null ? null : Buffer.from(value);
+        },
         async setex(key: string, _ttl: number, value: string) { store.set(key, value); return 'OK'; },
         async del(key: string) { return store.delete(key) ? 1 : 0; },
         async set(key: string, value: string, ..._rest: unknown[]) {
@@ -70,7 +74,7 @@ vi.mock('../logger.js', () => ({
 // Shorten the wait-for-other-builder window; the service reads it at module load.
 process.env.RJ_SCREENSHOT_FRAME_BUILD_WAIT_MS = '600';
 
-const { getSessionScreenshotFrames } = await import('../services/screenshotFrames.js');
+const { getSessionScreenshotFrames, invalidateFrameCache } = await import('../services/screenshotFrames.js');
 
 const START = new Date('2026-06-12T18:00:00.000Z');
 const SESSION_ID = 'session-single-flight';
@@ -153,6 +157,24 @@ describe('screenshot frame build single-flight', () => {
         // Both callers still get the frames.
         expect(first?.totalFrames).toBe(2);
         expect(second?.totalFrames).toBe(2);
+    });
+
+    it('round trips a compressed ready index without downloading again and invalidates it', async () => {
+        const files = Array.from({ length: 40 }, (_, i) => ({
+            name: `${START.getTime()}_${START.getTime() + i * 100}.jpeg`,
+            data: Buffer.from([0xff, 0xd8, i, 0xff, 0xd9]),
+        }));
+        mocks.downloadFromS3ForArtifact.mockResolvedValue(tarGzipFiles(files));
+        const first = await getSessionScreenshotFrames(SESSION_ID, { urlMode: 'none' });
+        const key = `screenshot_frames:v2:${SESSION_ID}`;
+        const packed = await mocks.redis.getBuffer(key);
+        expect(packed.subarray(0, 2)).toEqual(Buffer.from([0x1f, 0x8b]));
+        const cached = await getSessionScreenshotFrames(SESSION_ID, { urlMode: 'none' });
+        expect(cached?.cached).toBe(true);
+        expect(cached?.frames).toEqual(first?.frames);
+        expect(mocks.downloadFromS3ForArtifact).toHaveBeenCalledTimes(1);
+        await invalidateFrameCache(SESSION_ID);
+        expect(await mocks.redis.getBuffer(key)).toBeNull();
     });
 
     it('releases the lease so a later build can proceed', async () => {
