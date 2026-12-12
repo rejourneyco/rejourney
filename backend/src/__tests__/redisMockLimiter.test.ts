@@ -111,6 +111,35 @@ describe('ioredis-mock as an in-process Redis substitute', () => {
         expect(later.remaining).toBe(2);
     });
 
+    it('keeps a full batch quota bounded under retries and admits only newly available slots', async () => {
+        const key = 'rate:ingest:project:a:bucket:batch-ingest';
+        const now = 1_800_000_000_000;
+        const check = (ms: number, id: string) =>
+            checkRateLimitWithClient(redis, key, 60_000, 3, now + ms, id, 'admissions');
+        await check(0, 'first');
+        await check(10, 'second');
+        await check(20, 'third');
+        const retries = await Promise.all(Array.from({ length: 100 }, (_, i) => check(59_999, String(i))));
+        expect(retries.every(result => !result.allowed && result.remaining === 0)).toBe(true);
+        expect(await redis.zcard(key)).toBe(3);
+        expect((await check(60_000, 'next')).allowed).toBe(true);
+        expect((await check(60_000, 'too-soon')).allowed).toBe(false);
+        expect((await check(60_010, 'next-again')).allowed).toBe(true);
+    });
+
+    it('preserves attempt counting by default and drains pre-existing over-limit entries safely', async () => {
+        const key = 'rate:test';
+        const now = 1_800_000_000_000;
+        for (let i = 0; i < 4; i++) {
+            await checkRateLimitWithClient(redis, key, 60_000, 2, now + i, String(i));
+        }
+        expect(await redis.zcard(key)).toBe(4);
+        const check = (ms: number) =>
+            checkRateLimitWithClient(redis, key, 60_000, 2, now + ms, 'new', 'admissions');
+        expect((await check(60_001)).allowed).toBe(false);
+        expect((await check(60_002)).allowed).toBe(true);
+    });
+
     it('a Lua credit counter cannot be overshot by parallel calls', async () => {
         const key = 'mcp:credits:team-a:2026-11';
         const limit = 25;

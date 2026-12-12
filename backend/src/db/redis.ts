@@ -152,6 +152,12 @@ export async function deleteRedisKeyWithoutBlocking(
  */
 const CHECK_RATE_LIMIT_SCRIPT = `
 redis.call('zremrangebyscore', KEYS[1], 0, ARGV[1])
+-- A project batch quota protects admitted work. Once full, retries should
+-- neither add members nor extend the TTL. Other policies count all attempts.
+if ARGV[5] then
+    local count = redis.call('zcard', KEYS[1])
+    if count >= tonumber(ARGV[5]) then return count + 1 end
+end
 redis.call('zadd', KEYS[1], ARGV[2], ARGV[3])
 local count = redis.call('zcard', KEYS[1])
 redis.call('pexpire', KEYS[1], ARGV[4])
@@ -167,6 +173,7 @@ export async function checkRateLimitWithClient(
     maxRequests: number,
     now: number = Date.now(),
     member: string = `${now}-${Math.random()}`,
+    policy: 'attempts' | 'admissions' = 'attempts',
 ): Promise<{ allowed: boolean; remaining: number; resetAt: number }> {
     const windowStart = now - windowMs;
     const resetAt = now + windowMs;
@@ -178,6 +185,7 @@ export async function checkRateLimitWithClient(
         String(now),
         member,
         String(windowMs),
+        ...(policy === 'admissions' ? [String(maxRequests)] : []),
     );
     const count = Number(rawCount);
     if (!Number.isFinite(count)) {
@@ -212,13 +220,14 @@ export async function checkRateLimit(
 export async function checkRateLimitStrict(
     key: string,
     windowMs: number,
-    maxRequests: number
+    maxRequests: number,
+    policy: 'attempts' | 'admissions' = 'attempts',
 ): Promise<{ allowed: boolean; remaining: number; resetAt: number }> {
     const redisClient = getRedis();
     const now = Date.now();
 
     try {
-        return await checkRateLimitWithClient(redisClient, key, windowMs, maxRequests, now);
+        return await checkRateLimitWithClient(redisClient, key, windowMs, maxRequests, now, undefined, policy);
     } catch (err) {
         logRedisOperationFailed('check_rate_limit_strict', err, { rateLimitKeyPrefix: key.split(':').slice(0, 3).join(':') });
         throw err;
