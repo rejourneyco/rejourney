@@ -1,3 +1,4 @@
+import { sessionEventAppend } from './sessionEventAppend.js';
 import { decodeArtifactBytes, summarizeNativeNetworkArtifact } from './nativeArtifactProcessing.js';
 import { createHash } from 'crypto';
 import { gunzipSync } from 'zlib';
@@ -55,8 +56,6 @@ export {
     registerTapForMobileRageInference as registerTapForIngestRageInference,
 } from '../utils/mobileFrustration.js';
 const MAX_SCREEN_PATH_LENGTH = 200;
-const SESSION_CUSTOM_EVENT_CAP = 2000;
-const SESSION_GAMEPLAY_MARKER_CAP = 2500;
 const WEB_ATTRIBUTION_METADATA_KEYS = [
     'webReferral',
     'webReferrer',
@@ -1336,22 +1335,7 @@ export async function processEventsArtifact(
             const updates: any = {};
 
             if (customEventsForStorage.length > 0 || gameplayMarkersForStorage.length > 0) {
-                // Gameplay markers keep headroom past the custom-event cap: a long
-                // session's periodic events must not hide where play started or ended.
-                updates.events = sql`
-                    CASE 
-                        WHEN jsonb_typeof(${sessions.events}) = 'array' THEN
-                            (CASE WHEN jsonb_array_length(${sessions.events}) < ${SESSION_CUSTOM_EVENT_CAP}
-                                THEN ${sessions.events} || ${JSON.stringify(customEventsForStorage)}::jsonb
-                                ELSE ${sessions.events}
-                            END)
-                            || (CASE WHEN jsonb_array_length(${sessions.events}) < ${SESSION_GAMEPLAY_MARKER_CAP}
-                                THEN ${JSON.stringify(gameplayMarkersForStorage)}::jsonb
-                                ELSE '[]'::jsonb
-                            END)
-                        ELSE ${sessions.events}
-                    END
-                `;
+                updates.events = sessionEventAppend(sessions.events, customEventsForStorage, gameplayMarkersForStorage);
             }
 
             if (Object.keys(metadataUpdates).length > 0) {
