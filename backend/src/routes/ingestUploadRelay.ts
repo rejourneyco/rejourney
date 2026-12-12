@@ -71,8 +71,21 @@ router.put(
         const payload = tokenResult.payload;
 
         const [artifactResult] = await db.select({
-            artifact: recordingArtifacts,
-            session: sessions,
+            // Avoid transferring and decoding the session event history on every PUT.
+            artifact: {
+                id: recordingArtifacts.id,
+                status: recordingArtifacts.status,
+                kind: recordingArtifacts.kind,
+                endpointId: recordingArtifacts.endpointId,
+                s3ObjectKey: recordingArtifacts.s3ObjectKey,
+            },
+            session: {
+                id: sessions.id,
+                projectId: sessions.projectId,
+                status: sessions.status,
+                recordingDeleted: sessions.recordingDeleted,
+                isReplayExpired: sessions.isReplayExpired,
+            },
         })
             .from(recordingArtifacts)
             .innerJoin(sessions, eq(recordingArtifacts.sessionId, sessions.id))
