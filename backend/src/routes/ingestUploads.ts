@@ -8,11 +8,8 @@ import {
     getIngestSessionCache,
     getIdempotencyStatus,
     setIdempotencyStatus,
-    getSessionExistsCache,
-    invalidateSessionExistsCache,
     setIngestProjectCache,
     setIngestSessionCache,
-    setSessionExistsCache,
 } from '../db/redis.js';
 import { generateS3Key, getEndpointForSession } from '../db/s3.js';
 import { apiKeyAuth, requireScope, asyncHandler, ApiError } from '../middleware/index.js';
@@ -177,10 +174,6 @@ async function findExistingProjectSession(
         } as any;
     }
 
-    // Retain the legacy existence check for observability/backward compatibility,
-    // but hydrate the ingest projection once so repeat presigns use the cache.
-    const cachedExists = await getSessionExistsCache(projectId, sessionId);
-
     const [session] = await db
         .select(ingestSessionSelection)
         .from(sessions)
@@ -189,9 +182,6 @@ async function findExistingProjectSession(
 
     if (session) {
         setIngestSessionCache(projectId, session as unknown as Record<string, unknown>).catch(() => {});
-        setSessionExistsCache(projectId, sessionId).catch(() => {});
-    } else if (cachedExists) {
-        invalidateSessionExistsCache(projectId, sessionId).catch(() => {});
     }
 
     return session ?? null;
@@ -440,8 +430,16 @@ router.post(
             batchNumber,
         });
 
+        // Read current ingest guards and identity without decoding session events or metadata.
         const [session] = await db
-            .select()
+            .select({
+                id: sessions.id,
+                deviceId: sessions.deviceId,
+                userDisplayId: sessions.userDisplayId,
+                status: sessions.status,
+                recordingDeleted: sessions.recordingDeleted,
+                isReplayExpired: sessions.isReplayExpired,
+            })
             .from(sessions)
             .where(and(eq(sessions.id, sessionId), eq(sessions.projectId, projectId)))
             .limit(1);
