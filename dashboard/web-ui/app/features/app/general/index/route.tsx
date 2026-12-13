@@ -1,3 +1,4 @@
+import { usePanelProximity } from './usePanelProximity';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -2635,6 +2636,9 @@ export const GeneralOverview: React.FC = () => {
     // Stored lenses are read after hydration; wait for them so the first
     // request set already uses the saved time range and platform.
     const lensReady = timeRangeReady && platformLensReady;
+    const [retentionRef, retentionNear] = usePanelProximity(selectedProject?.id);
+    const [topUsersRef, topUsersNear] = usePanelProximity(selectedProject?.id);
+    const loadRetention = isDemoMode || retentionNear;
     const platform = platformLensToSessionPlatform(platformLens);
     const customEventSelectionStorageKey = useMemo(
         () => selectedProject?.id ? `${CUSTOM_EVENT_SELECTION_STORAGE_PREFIX}:${selectedProject.id}:${platformLens}` : null,
@@ -2893,22 +2897,33 @@ export const GeneralOverview: React.FC = () => {
                 markFailed('geo');
             });
 
+        return () => {
+            isCancelled = true;
+        };
+    }, [lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
+
+    useEffect(() => {
+        if (!lensReady || !selectedProject?.id || !loadRetention) return;
+        let isCancelled = false;
+        const normalizedPlatform = platform && platform !== 'all' ? platform : undefined;
         getRetentionCohorts(selectedProject.id, timeRange, normalizedPlatform)
             .then((data) => {
                 if (isCancelled) return;
                 setRetentionCohortRows(data?.rows || []);
-                markReady('retention');
+                setSectionStatus(current => ({ ...current, retention: 'ready' }));
             })
             .catch(() => {
                 if (isCancelled) return;
                 setRetentionCohortRows([]);
-                markFailed('retention');
+                setSectionStatus(current => ({ ...current, retention: 'error' }));
+                const label = GENERAL_SECTION_LABELS.retention;
+                setFailedSections(current => current.includes(label) ? current : [...current, label]);
             });
 
         return () => {
             isCancelled = true;
         };
-    }, [lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
+    }, [loadRetention, lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
 
     useEffect(() => {
         if (!lensReady) return;
@@ -2950,7 +2965,7 @@ export const GeneralOverview: React.FC = () => {
 
     useEffect(() => {
         if (!lensReady) return;
-        if (!selectedProject?.id || isDemoMode) {
+        if (!selectedProject?.id || isDemoMode || !topUsersNear) {
             topUsersDataScopeRef.current = null;
             setTopUsersFromBackend([]);
             setIsTopUsersLoading(false);
@@ -2984,7 +2999,7 @@ export const GeneralOverview: React.FC = () => {
         return () => {
             isCancelled = true;
         };
-    }, [isDemoMode, lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
+    }, [topUsersNear, isDemoMode, lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
 
     useEffect(() => {
         if (!lensReady) return;
@@ -3691,19 +3706,20 @@ export const GeneralOverview: React.FC = () => {
         [sectionStatus],
     );
     const isAnyOverviewSectionPending = useMemo(
-        () => GENERAL_SECTION_KEYS.some((key) => sectionStatus[key] === 'idle' || sectionStatus[key] === 'loading'),
-        [sectionStatus],
+        () => GENERAL_SECTION_KEYS.some(key =>
+            (key !== 'retention' || loadRetention) && isSectionLoading(key)),
+        [isSectionLoading, loadRetention],
     );
     const areAllOverviewSectionsPending = useMemo(
         () => GENERAL_SECTION_KEYS.every((key) => sectionStatus[key] === 'idle' || sectionStatus[key] === 'loading'),
         [sectionStatus],
     );
-    const isTopUsersSectionLoading = isDemoMode ? isSessionsLoading : isTopUsersLoading;
+    const isTopUsersSectionLoading = isDemoMode ? isSessionsLoading : !topUsersNear || isTopUsersLoading;
     const isRevenueImpactLoading = Boolean(selectedProject?.id) && !isDemoMode && isRevenueLoading && !revenueOverview;
     const isAnyAnalyticsCardLoading = isAnyOverviewSectionPending
         || isReferralLoading
         || isSessionsLoading
-        || isTopUsersSectionLoading
+        || (topUsersNear && isTopUsersSectionLoading)
         || isRevenueImpactLoading;
     const isTrendsLoading = isSectionLoading('trends');
     const isObservabilityLoading = isSectionLoading('observability');
@@ -4318,6 +4334,7 @@ export const GeneralOverview: React.FC = () => {
                             </GA4Card>
                             )}
 
+                            <div ref={retentionRef} className="min-w-0 xl:col-span-12">
                             {isRetentionLoading ? (
                                 <GA4CardGhost title="Retention cohorts" className="xl:col-span-12" minHeight="190px" rows={4} />
                             ) : (
@@ -4371,6 +4388,7 @@ export const GeneralOverview: React.FC = () => {
                                 </div>
                             </GA4Card>
                             )}
+                            </div>
                             </div>
 
                             <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
@@ -4571,7 +4589,7 @@ export const GeneralOverview: React.FC = () => {
                             )}
                             </div>
 
-                            <section className="space-y-4">
+                            <section ref={topUsersRef} className="space-y-4">
                             <div className="flex flex-wrap items-center justify-between gap-3">
                                 <div>
                                     <h2 className="text-[15px] font-medium text-[#202124]">Top users</h2>
