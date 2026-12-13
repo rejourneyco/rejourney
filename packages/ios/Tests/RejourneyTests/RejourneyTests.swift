@@ -830,9 +830,15 @@ final class RejourneyTests: XCTestCase {
     func testOpenCircuitDefersDurableUploadsWithoutBurningRetryAttempts() {
         let dispatcher = SegmentDispatcher.shared
         dispatcher.resetRetryStateForTesting()
-        defer { dispatcher.resetRetryStateForTesting() }
+        let previousEndpoint = dispatcher.endpoint
+        defer {
+            dispatcher.resetRetryStateForTesting()
+            dispatcher.endpoint = previousEndpoint
+        }
 
-        dispatcher.endpoint = "http://127.0.0.1:1"
+        // Trigger URLSession's unsupported-URL error for each presign. A closed
+        // TCP port can take longer than the test deadline on a busy simulator.
+        dispatcher.endpoint = "rj-test-unreachable://presign.invalid"
         dispatcher.configure(
             replayId: "session_circuit_breaker_test",
             apiToken: "rj_test",
@@ -847,7 +853,8 @@ final class RejourneyTests: XCTestCase {
                 replayId: "session_circuit_breaker_test",
                 hierarchyPayload: Data("hierarchy-\(index)".utf8),
                 timestampMs: UInt64(index)
-            ) { _ in
+            ) { accepted in
+                XCTAssertTrue(accepted, "The retry queue must take ownership of each payload")
                 failuresQueued.fulfill()
             }
         }

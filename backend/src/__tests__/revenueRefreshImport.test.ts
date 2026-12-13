@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
 function chain(): any {
     const result = mocks.selectResults.shift() ?? [];
     const builder: any = {};
-    for (const method of ['from', 'where', 'orderBy', 'groupBy', 'leftJoin', 'limit']) builder[method] = vi.fn(() => builder);
+    for (const method of ['from', 'where', 'orderBy', 'groupBy', 'innerJoin', 'leftJoin', 'limit']) builder[method] = vi.fn(() => builder);
     builder.then = (resolve: (value: unknown) => unknown, reject: (err: unknown) => unknown) => Promise.resolve(result).then(resolve, reject);
     return builder;
 }
@@ -49,7 +49,7 @@ vi.mock('../services/revenueRefreshQueue.js', () => ({
     getRecentRevenueRefreshPending: mocks.refreshPending,
 }));
 
-const { getRevenueOverview, refreshRecentCustomEventRevenue } = await import('../services/revenueSources.js');
+const { getRevenueOverview, refreshRecentCustomEventRevenue, sweepRecentRevenue, getConnectedGenericRevenueProvidersDueForSync } = await import('../services/revenueSources.js');
 const dialect = new PgDialect();
 
 function connection(status = 'connected') {
@@ -84,6 +84,7 @@ describe('refreshRecentCustomEventRevenue', () => {
         expect(mocks.deletes).toBe(0);
         const { sql, params } = dialect.sqlToQuery(mocks.executed[0] as SQL);
         expect(sql).toContain('s.started_at >=');
+        expect(sql).not.toContain('s.updated_at >=');
         // Re-importing unchanged purchases writes nothing.
         expect(sql).toContain('IS DISTINCT FROM');
         const since = params.find((param): param is Date => param instanceof Date);
@@ -164,5 +165,42 @@ describe('the Rejourney Events revenue overview', () => {
         await getRevenueOverview('project-1', { canManage: true, checkPendingOnly: true });
 
         expect(mocks.refreshPending).toHaveBeenLastCalledWith('project-1', false);
+    });
+});
+
+describe('scheduled revenue freshness', () => {
+    it('coalesces simultaneous ticks and scans only recently changed sessions', async () => {
+        mocks.selectResults.push([{ projectId: 'project-1' }], [connection()], []);
+        await Promise.all([sweepRecentRevenue(), sweepRecentRevenue()]);
+        expect(mocks.executed).toHaveLength(1);
+        expect(mocks.set).toHaveBeenCalledWith('revenue:scheduled-recent:project-1', '1', 'EX', 60, 'NX');
+        const { sql, params } = dialect.sqlToQuery(mocks.executed[0] as SQL);
+        expect(sql).toContain('s.started_at >=');
+        expect(sql).toContain('s.updated_at >=');
+        const dates = params.filter((p): p is Date => p instanceof Date);
+        expect(dates).toHaveLength(2);
+        expect(Math.round((Date.now() - dates[1].getTime()) / 60000)).toBe(15);
+        expect(mocks.deletes).toBe(0);
+    });
+
+    it('skips error connections and releases the import lease', async () => {
+        mocks.selectResults.push([connection('error')]);
+        expect(await refreshRecentCustomEventRevenue('project-1', true)).toBe(false);
+        expect(mocks.executed).toEqual([]);
+        expect(mocks.evalScript).toHaveBeenCalledOnce();
+    });
+
+    it('refreshes connected charts but backs off failures, empty accounts and full imports', async () => {
+        const ago = (minutes: number) => new Date(Date.now() - minutes * 60000);
+        const base = { provider: 'revenuecat', status: 'connected', newestSyncedAt: ago(60), lastSyncCompletedAt: ago(16) };
+        mocks.selectResults.push([
+            { ...base, projectId: 'due' },
+            { ...base, projectId: 'fresh', lastSyncCompletedAt: ago(14) },
+            { ...base, projectId: 'empty', newestSyncedAt: null },
+            { ...base, projectId: 'failed', status: 'error', lastSyncCompletedAt: ago(500), lastSyncStartedAt: ago(20) },
+            { ...base, projectId: 'busy', status: 'syncing', lastSyncStartedAt: ago(1) },
+            { ...base, projectId: 'events', provider: 'custom_events' },
+        ]);
+        expect(await getConnectedGenericRevenueProvidersDueForSync()).toEqual([{ projectId: 'due', provider: 'revenuecat' }]);
     });
 });

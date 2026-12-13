@@ -244,6 +244,10 @@ const PROVIDER_LABELS: Record<RevenueProvider, string> = {
 const MANUAL_REVENUE_SOURCE = 'manual_historical';
 const REVENUE_LEDGER_MAX_PAGE_SIZE = 100;
 const REVENUE_EXCLUSION_REASON_MAX_LENGTH = 200;
+const RECENT_SWEEP_MS = 2 * 60 * 1000;
+const RECENT_CHANGE_OVERLAP_MS = 15 * 60 * 1000;
+const PROVIDER_POLL_INTERVAL_MS = 5 * 60 * 1000;
+const CHART_SYNC_INTERVAL_MS = 15 * 60 * 1000;
 const GENERIC_REVENUE_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const GENERIC_REVENUE_SYNC_STALE_MS = 60 * 60 * 1000;
 const GENERIC_REVENUE_UPSERT_BATCH_SIZE = 500;
@@ -266,6 +270,8 @@ const CUSTOM_EVENT_IMPORT_LOCK_WAIT_MS = 60_000;
 const CUSTOM_EVENT_SYNC_PREVIEW_TTL_SECONDS = 15 * 60;
 
 const runningProviderSyncs = new Set<string>();
+let recentSweepInterval: ReturnType<typeof setInterval> | null = null;
+let recentSweepRunning = false;
 let schedulerInterval: ReturnType<typeof setInterval> | null = null;
 
 interface GenericRevenueProviderSyncResult {
@@ -1510,12 +1516,13 @@ async function releaseCustomEventImportLock(lease: RedisLease | null): Promise<v
  * once a minute per project. Skipped while another import holds the project, and when
  * Redis is unavailable to throttle it. Never throws.
  */
-export async function refreshRecentCustomEventRevenue(projectId: string): Promise<boolean> {
+export async function refreshRecentCustomEventRevenue(projectId: string, background = false): Promise<boolean> {
     let lease: RedisLease | null = null;
     try {
         if (runningProviderSyncs.has(providerSyncKey(projectId, 'custom_events'))) return false;
         const claimed = await getRedis().set(
-            `revenue:refresh-import:${projectId}`,
+            // A short background scan must never suppress the viewer's full refresh.
+            background ? `revenue:scheduled-recent:${projectId}` : `revenue:refresh-import:${projectId}`,
             '1',
             'EX',
             REVENUE_REFRESH_INTERVAL_SECONDS,
@@ -1527,10 +1534,13 @@ export async function refreshRecentCustomEventRevenue(projectId: string): Promis
         // Read under the lock, so a config saved meanwhile is the one imported.
         const connection = await getProviderConnection(projectId, 'custom_events');
         // 'syncing' means a full or scheduled import is running; it covers these sessions.
-        if (!connection || (connection.status !== 'connected' && connection.status !== 'error')) return false;
+        if (!connection || (connection.status !== 'connected' && (background || connection.status !== 'error'))) return false;
         const config = normalizeCustomEventConfig(connection.customEventConfig);
         if (!config) return false;
-        await rebuildCustomEventRevenueTransactions(connection, config, new Date(Date.now() - REFRESH_IMPORT_WINDOW_MS));
+        await rebuildCustomEventRevenueTransactions(
+            connection, config, new Date(Date.now() - REFRESH_IMPORT_WINDOW_MS),
+            background ? new Date(Date.now() - RECENT_CHANGE_OVERLAP_MS) : undefined,
+        );
         return true;
     } catch (err) {
         logger.warn({ err, projectId }, 'Recent custom-event revenue import failed');
@@ -3103,6 +3113,7 @@ async function rebuildCustomEventRevenueTransactions(
     connection: NonNullable<Awaited<ReturnType<typeof getProviderConnection>>>,
     config: CustomRevenueEventConfig,
     since: Date | null,
+    changedSince?: Date,
 ): Promise<number> {
     const normalizedConfig = normalizeCustomEventConfig(config);
     if (!normalizedConfig) throw new Error('A revenue custom event name is required');
@@ -3164,6 +3175,7 @@ async function rebuildCustomEventRevenueTransactions(
           CROSS JOIN LATERAL jsonb_array_elements(s.events) WITH ORDINALITY AS events(event, ordinality)
           WHERE s.project_id = ${connection.projectId}
             ${since ? sql`AND s.started_at >= ${since}` : sql``}
+            ${changedSince ? sql`AND s.updated_at >= ${changedSince}` : sql``}
         ),
         normalized AS (
           SELECT
@@ -3603,11 +3615,45 @@ export async function disconnectGenericRevenueProvider(projectId: string, provid
     if (provider === 'custom_events') await forgetCustomEventSyncPreview(projectId);
 }
 
+// The refresh worker runs independently of dashboard visits. Limit to one project
+// at a time per worker and skip overlapping ticks. The project lease coordinates
+// manual, on-demand and scheduled imports across replicas.
+export async function sweepRecentRevenue(): Promise<void> {
+    if (recentSweepRunning) return;
+    recentSweepRunning = true;
+    const started = Date.now();
+    try {
+        const active = await dbRead.select({ projectId: projectRevenueConnections.projectId })
+            .from(projectRevenueConnections)
+            .innerJoin(projectRevenueSourceSettings, and(
+                eq(projectRevenueSourceSettings.projectId, projectRevenueConnections.projectId),
+                eq(projectRevenueSourceSettings.activeProvider, projectRevenueConnections.provider),
+            ))
+            .where(and(
+                eq(projectRevenueConnections.provider, 'custom_events'),
+                eq(projectRevenueConnections.status, 'connected'),
+            ));
+        let refreshed = 0;
+        for (const { projectId } of active) {
+            if (await refreshRecentCustomEventRevenue(projectId, true)) refreshed++;
+        }
+        logger.info({ projects: active.length, refreshed, durationMs: Date.now() - started }, 'Recent revenue sweep complete');
+    } finally {
+        recentSweepRunning = false;
+    }
+}
+
+function runRecentSweep(): void {
+    void sweepRecentRevenue().catch(err => logger.warn({ err }, 'Recent revenue sweep failed'));
+}
+
 export async function getConnectedGenericRevenueProvidersDueForSync(): Promise<Array<{ projectId: string; provider: RevenueProvider }>> {
     const rows = await dbRead
         .select({
             projectId: projectRevenueConnections.projectId,
             provider: projectRevenueConnections.provider,
+            status: projectRevenueConnections.status,
+            newestSyncedAt: projectRevenueConnections.newestSyncedAt,
             lastSyncStartedAt: projectRevenueConnections.lastSyncStartedAt,
             lastSyncCompletedAt: projectRevenueConnections.lastSyncCompletedAt,
         })
@@ -3618,8 +3664,13 @@ export async function getConnectedGenericRevenueProvidersDueForSync(): Promise<A
     const due: Array<{ projectId: string; provider: RevenueProvider }> = [];
     for (const row of rows) {
         if (!isRevenueProvider(row.provider)) continue;
-        const lastSyncAt = row.lastSyncCompletedAt ?? row.lastSyncStartedAt ?? null;
-        if (lastSyncAt && Date.now() - lastSyncAt.getTime() < GENERIC_REVENUE_SYNC_INTERVAL_MS) continue;
+        // Poll due work frequently without retrying broken credentials on every tick
+        // or repeatedly requesting the initial full backfill on an empty account.
+        const lastAttempt = Math.max(row.lastSyncCompletedAt?.getTime() ?? 0, row.lastSyncStartedAt?.getTime() ?? 0);
+        const interval = row.status === 'syncing' ? GENERIC_REVENUE_SYNC_STALE_MS
+            : row.provider === 'revenuecat' && row.status === 'connected' && row.newestSyncedAt
+                ? CHART_SYNC_INTERVAL_MS : GENERIC_REVENUE_SYNC_INTERVAL_MS;
+        if (lastAttempt && Date.now() - lastAttempt < interval) continue;
         due.push({ projectId: row.projectId, provider: row.provider });
     }
     return due;
@@ -3640,7 +3691,9 @@ async function syncDueGenericRevenueConnections(): Promise<void> {
 export function startRevenueSourceSyncScheduler(): void {
     if (isTest || schedulerInterval) return;
 
+    recentSweepInterval = setInterval(runRecentSweep, RECENT_SWEEP_MS);
     initialSchedulerTimeout = setTimeout(() => {
+        runRecentSweep();
         void syncDueGenericRevenueConnections().catch((err) => {
             logger.error({ err }, 'Initial revenue provider scheduled sync failed');
         });
@@ -3650,12 +3703,16 @@ export function startRevenueSourceSyncScheduler(): void {
         void syncDueGenericRevenueConnections().catch((err) => {
             logger.error({ err }, 'Scheduled revenue provider sync failed');
         });
-    }, 6 * 60 * 60 * 1000);
+    }, PROVIDER_POLL_INTERVAL_MS);
 
     logger.info('Revenue provider sync scheduler started');
 }
 
 export function stopRevenueSourceSyncScheduler(): void {
+    if (recentSweepInterval) {
+        clearInterval(recentSweepInterval);
+        recentSweepInterval = null;
+    }
     if (initialSchedulerTimeout) {
         clearTimeout(initialSchedulerTimeout);
         initialSchedulerTimeout = null;
