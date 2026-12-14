@@ -762,7 +762,7 @@ export async function sendTeamInviteEmail(
   token: string
 ): Promise<void> {
   const transport = getTransporter();
-  if (!transport) return;
+  if (!transport) throw new Error('Invitation email transport unavailable');
 
   const inviteUrl = emailInviteAcceptUrl(token);
   const roleLabel = formatIssueType(role);
