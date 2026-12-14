@@ -5,7 +5,8 @@
  * Transforms raw session telemetry into ranked, comparable metrics.
  */
 
-import { calendarDateKeys } from '../utils/rollupCalendar.js';
+import { readSeries } from '../services/dashboardSeries.js';
+import { calendarDateKeys, trendCalendarStart, snapshotSuffix } from '../utils/rollupCalendar.js';
 import { readActivitySnapshots } from '../services/activitySnapshots.js';
 import { Router } from 'express';
 import { createSingleFlight } from '../utils/asyncWork.js';
@@ -1304,44 +1305,251 @@ router.get(
             ? req.query.platform
             : undefined;
 
-        // Redis caching for fast page loads
-        const cacheKey = `insights:trends:${productRollupSourceKey()}:${projectIds.sort().join(',')}:${normalizedTimeRange || '30d'}:${normalizedPlatform || 'all'}:v9-person:through:${await getLastRolledUpDate()}`;
-        const cached = await readRefreshableCache(req, cacheKey);
-        if (cached) {
-            res.json(JSON.parse(cached));
-            return;
-        }
-
-        const days = normalizedTimeRange ? boundedTimeRangeToDays(normalizedTimeRange) : undefined;
-
-        // For bounded windows fetch extra 30 days to compute MAU.
-        // "all" intentionally loads the full available timeline.
-        let startStr: string | undefined;
-        let queryStartStr: string | undefined;
-        if (typeof days === 'number') {
-            const extendedDays = days + 30;
-            const start = new Date();
-            start.setDate(start.getDate() - extendedDays);
-            startStr = start.toISOString().split('T')[0];
-
-            const queryStart = new Date();
-            queryStart.setDate(queryStart.getDate() - days);
-            queryStartStr = queryStart.toISOString().split('T')[0];
-        }
-
         const lastRolledUpDate = await getLastRolledUpDate();
-        const activitySnapshots = await readActivitySnapshots(
-            projectIds, normalizedPlatform || 'all', queryStartStr, lastRolledUpDate,
-        );
+        const allTime = normalizedTimeRange === 'all';
+        const cacheKey = `insights:trends:${productRollupSourceKey()}:${projectIds.sort().join(',')}:${normalizedTimeRange || '30d'}:${normalizedPlatform || 'all'}:v9-person:through:${lastRolledUpDate}`;
+        const created = allTime ? (await db.select({
+            date: sql<string>`min(${projects.createdAt})::date::text`,
+        }).from(projects).where(inArray(projects.id, projectIds)))[0]?.date : undefined;
+        const payload = await readSeries(req, cacheKey, allTime, async () => {
+            const days = normalizedTimeRange ? boundedTimeRangeToDays(normalizedTimeRange) : undefined;
 
-        if (normalizedPlatform) {
-            type TrendDay = {
+            // For bounded windows fetch extra 30 days to compute MAU.
+            // "all" intentionally loads the full available timeline.
+            let startStr: string | undefined;
+            let queryStartStr: string | undefined;
+            if (typeof days === 'number') {
+                const extendedDays = days + 30;
+                const start = new Date();
+                start.setDate(start.getDate() - extendedDays);
+                startStr = start.toISOString().split('T')[0];
+
+                const queryStart = new Date();
+                queryStart.setDate(queryStart.getDate() - days);
+                queryStartStr = queryStart.toISOString().split('T')[0];
+            }
+
+            const activitySnapshots = await readActivitySnapshots(
+                projectIds, normalizedPlatform || 'all', queryStartStr, lastRolledUpDate,
+            );
+
+            if (normalizedPlatform) {
+                type TrendDay = {
+                    sessions: number;
+                    crashes: number;
+                    rageTaps: number;
+                    deadTaps: number;
+                    avgUxScore: number;
+                    uniqueUserIds: Set<string>;
+                    avgApiResponseMs: number;
+                    apiErrorRate: number;
+                    avgDurationSeconds: number;
+                    errorCount: number;
+                    appVersionBreakdown: Record<string, number>;
+                    appVersionDauBreakdown: Record<string, number>;
+                    countryDauBreakdown: Record<string, number>;
+                    totalApiCalls: number;
+                };
+                const ensureDay = (map: Record<string, TrendDay>, date: string): TrendDay => {
+                    if (!map[date]) {
+                        map[date] = {
+                            sessions: 0,
+                            crashes: 0,
+                            rageTaps: 0,
+                            deadTaps: 0,
+                            avgUxScore: 0,
+                            uniqueUserIds: new Set<string>(),
+                            avgApiResponseMs: 0,
+                            apiErrorRate: 0,
+                            avgDurationSeconds: 0,
+                            errorCount: 0,
+                            appVersionBreakdown: {},
+                            appVersionDauBreakdown: {},
+                            countryDauBreakdown: {},
+                            totalApiCalls: 0,
+                        };
+                    }
+                    return map[date];
+                };
+
+                const sessionDate = sql<string>`(${sessions.startedAt}::date)::text`;
+                // One user per person (see personIdentity), resolved over the loaded window.
+                // Scrubbed sessions carry no identity and stay uncounted, as in the snapshots.
+                const personColumns = sessionPersonColumns('sessions');
+                const identitySql = sql<string>`CASE WHEN ${sessions.identityScrubbedAt} IS NULL
+                    THEN ${personKeySql(personColumns, sql`du.user_id`)} END`;
+                const platformCondition = buildSessionPlatformCondition(normalizedPlatform);
+                const rawConditions: SQL[] = [
+                    inArray(sessions.projectId, projectIds),
+                    sql`${sessions.startedAt} < ${lastRolledUpDate}::date + interval '1 day'`,
+                ];
+                if (startStr) rawConditions.push(sql`${sessions.startedAt} >= ${startStr}::date`);
+                if (platformCondition) rawConditions.push(platformCondition);
+                const deviceUserScope: SQL[] = [
+                    inArray(sql.raw('dus.project_id'), projectIds),
+                    sql`dus.started_at < ${lastRolledUpDate}::date + interval '1 day'`,
+                ];
+                if (startStr) deviceUserScope.push(sql`dus.started_at >= ${startStr}::date`);
+                const deviceUserJoin = sql`(${deviceUserCteSql(and(...deviceUserScope)!)}) du`;
+
+                const rawDailyQuery = db
+                    .select({
+                        date: sessionDate,
+                        sessions: sql<number>`count(*)::int`,
+                        crashes: sql<number>`sum(coalesce(${sessionMetrics.crashCount}, 0))::int`,
+                        rageTaps: sql<number>`sum(coalesce(${sessionMetrics.rageTapCount}, 0))::int`,
+                        deadTaps: sql<number>`sum(coalesce(${sessionMetrics.deadTapCount}, 0))::int`,
+                        avgUxScore: sql<number>`avg(coalesce(${sessionMetrics.uxScore}, 0))`,
+                        avgDurationSeconds: sql<number>`avg(coalesce(${sessions.durationSeconds}, 0))`,
+                        errorCount: sql<number>`sum(coalesce(${sessionMetrics.errorCount}, 0))::int`,
+                        totalApiCalls: sql<number>`sum(coalesce(${sessionMetrics.apiTotalCount}, 0))::int`,
+                        apiErrors: sql<number>`sum(coalesce(${sessionMetrics.apiErrorCount}, 0))::int`,
+                        weightedApiResponseMs: sql<number>`sum(coalesce(${sessionMetrics.apiAvgResponseMs}, 0)::numeric * coalesce(${sessionMetrics.apiTotalCount}, 0)::numeric)`,
+                    })
+                    .from(sessions)
+                    .leftJoin(sessionMetrics, eq(sessions.id, sessionMetrics.sessionId))
+                    .where(and(...rawConditions))
+                    .groupBy(sessionDate)
+                    .orderBy(asc(sessionDate));
+
+                // The same platform window used to sort the signed-in device history
+                // three times in parallel. Resolve each person once per session.
+                // Snapshot days already replace every distinct-person count. Only the
+                // contiguous tail can skip identity resolution without affecting gap MAU.
+                const coveredFrom = allTime ? snapshotSuffix(new Set(activitySnapshots.keys()), lastRolledUpDate) : undefined;
+                const dimensions = db.execute<{
+                    date: string;
+                    dimension: 'version' | 'country' | 'person';
+                    key: string;
+                    sessions: number;
+                    users: number;
+                }>(sql`
+                    WITH activity AS MATERIALIZED (
+                        SELECT ${sessionDate} AS day,
+                               COALESCE(NULLIF(${sessions.appVersion}, ''), 'Unknown') AS version,
+                               ${sessions.geoCountry} AS country,
+                               ${identitySql} AS person
+                        FROM ${sessions}
+                        LEFT JOIN ${deviceUserJoin} ON ${deviceUserJoinSql(personColumns)}
+                        WHERE ${and(...rawConditions)}
+                        ${coveredFrom ? sql`AND ${sessions.startedAt} < ${coveredFrom}::date` : sql``}
+                    )
+                    SELECT day AS date, 'version' AS dimension, version AS key,
+                           count(*)::int AS sessions, count(DISTINCT person)::int AS users
+                    FROM activity GROUP BY day, version
+                    UNION ALL
+                    SELECT day, 'country', COALESCE(NULLIF(country, ''), 'Unknown'),
+                           0, count(DISTINCT person)::int
+                    FROM activity WHERE country IS NOT NULL
+                    GROUP BY day, COALESCE(NULLIF(country, ''), 'Unknown')
+                    UNION ALL
+                    SELECT day, 'person', person, 0, 0
+                    FROM activity WHERE person IS NOT NULL GROUP BY day, person
+                    ${coveredFrom ? sql`
+                        UNION ALL
+                        SELECT ${sessionDate}, 'version', COALESCE(NULLIF(${sessions.appVersion}, ''), 'Unknown'),
+                               count(*)::int, 0
+                        FROM ${sessions}
+                        WHERE ${and(...rawConditions)} AND ${sessions.startedAt} >= ${coveredFrom}::date
+                        GROUP BY 1, 3
+                    ` : sql``}
+                `);
+                const [rawDailyRows, dimensionResult] = await Promise.all([rawDailyQuery, dimensions]);
+
+                const dailyMap: Record<string, TrendDay> = {};
+                for (const row of rawDailyRows) {
+                    const day = ensureDay(dailyMap, row.date);
+                    const totalApiCalls = Number(row.totalApiCalls || 0);
+                    day.sessions = Number(row.sessions || 0);
+                    day.crashes = Number(row.crashes || 0);
+                    day.rageTaps = Number(row.rageTaps || 0);
+                    day.deadTaps = Number(row.deadTaps || 0);
+                    day.avgUxScore = Number(row.avgUxScore || 0);
+                    day.avgDurationSeconds = Number(row.avgDurationSeconds || 0);
+                    day.errorCount = Number(row.errorCount || 0);
+                    day.totalApiCalls = totalApiCalls;
+                    day.avgApiResponseMs = totalApiCalls > 0
+                        ? Math.round(Number(row.weightedApiResponseMs || 0) / totalApiCalls)
+                        : 0;
+                    day.apiErrorRate = totalApiCalls > 0 ? Number(row.apiErrors || 0) / totalApiCalls : 0;
+                }
+                for (const row of dimensionResult.rows) {
+                    const day = ensureDay(dailyMap, row.date);
+                    if (row.dimension === 'version') {
+                        day.appVersionBreakdown[row.key] = Number(row.sessions);
+                        day.appVersionDauBreakdown[row.key] = Number(row.users);
+                    } else if (row.dimension === 'country') {
+                        day.countryDauBreakdown[row.key] = Number(row.users);
+                    } else {
+                        day.uniqueUserIds.add(row.key);
+                    }
+                }
+
+                const firstDate = Object.keys(dailyMap).sort()[0];
+                if (firstDate) for (const date of calendarDateKeys(trendCalendarStart(firstDate, created), lastRolledUpDate)) ensureDay(dailyMap, date);
+
+                const allDates = Object.keys(dailyMap).sort();
+                const dateIndex = new Map(allDates.map((date, index) => [date, index]));
+                const daily = allDates
+                    .filter(date => !queryStartStr || date >= queryStartStr)
+                    .map(date => {
+                        const data = dailyMap[date];
+                        const mauSet = new Set<string>();
+                        const currentIndex = dateIndex.get(date) ?? 0;
+                        for (let i = currentIndex; i >= 0; i--) {
+                            const lookbackDate = allDates[i];
+                            const daysDiff = (new Date(date).getTime() - new Date(lookbackDate).getTime()) / (1000 * 60 * 60 * 24);
+                            if (daysDiff < 30) {
+                                dailyMap[lookbackDate]?.uniqueUserIds.forEach(uid => mauSet.add(uid));
+                            } else {
+                                break;
+                            }
+                        }
+
+                        return {
+                            date,
+                            sessions: data.sessions,
+                            crashes: data.crashes,
+                            rageTaps: data.rageTaps,
+                            deadTaps: data.deadTaps,
+                            avgUxScore: Math.round(data.avgUxScore),
+                            dau: activitySnapshots.get(date)?.dau ?? data.uniqueUserIds.size,
+                            mau: activitySnapshots.get(date)?.mau ?? mauSet.size,
+                            identityCountsComplete: activitySnapshots.get(date)
+                                ? activitySnapshots.get(date)!.dauComplete && activitySnapshots.get(date)!.mauComplete
+                                : false,
+                            avgApiResponseMs: data.avgApiResponseMs,
+                            apiErrorRate: data.apiErrorRate,
+                            avgDurationSeconds: Math.round(data.avgDurationSeconds),
+                            errorCount: data.errorCount,
+                            appVersionBreakdown: data.appVersionBreakdown,
+                            appVersionDauBreakdown: activitySnapshots.get(date)?.appVersionDauBreakdown ?? data.appVersionDauBreakdown,
+                            countryDauBreakdown: activitySnapshots.get(date)?.countryDauBreakdown ?? data.countryDauBreakdown,
+                            totalApiCalls: data.totalApiCalls,
+                        };
+                    });
+
+                const response = { daily, dataCompleteThrough: lastRolledUpDate };
+                return response;
+            }
+
+            const stats = await queryProductDailyStatsFromClickHouse({
+                projectIds,
+                startDate: startStr,
+                endDate: lastRolledUpDate,
+            });
+
+            // Aggregate by date
+            const dailyMap: Record<string, {
                 sessions: number;
                 crashes: number;
                 rageTaps: number;
                 deadTaps: number;
                 avgUxScore: number;
+                count: number;
                 uniqueUserIds: Set<string>;
+                dau: number;
+                // Overview aggregates
                 avgApiResponseMs: number;
                 apiErrorRate: number;
                 avgDurationSeconds: number;
@@ -1350,150 +1558,122 @@ router.get(
                 appVersionDauBreakdown: Record<string, number>;
                 countryDauBreakdown: Record<string, number>;
                 totalApiCalls: number;
-            };
-            const ensureDay = (map: Record<string, TrendDay>, date: string): TrendDay => {
-                if (!map[date]) {
-                    map[date] = {
+            }> = {};
+
+            // First pass: Aggregate stats per day
+            for (const s of stats) {
+                const date = s.date;
+                if (!dailyMap[date]) {
+                    dailyMap[date] = {
                         sessions: 0,
                         crashes: 0,
                         rageTaps: 0,
                         deadTaps: 0,
                         avgUxScore: 0,
+                        count: 0,
                         uniqueUserIds: new Set<string>(),
+                        dau: 0,
+                        // Overview aggregates
                         avgApiResponseMs: 0,
                         apiErrorRate: 0,
                         avgDurationSeconds: 0,
                         errorCount: 0,
-                        appVersionBreakdown: {},
-                        appVersionDauBreakdown: {},
-                        countryDauBreakdown: {},
+                        appVersionBreakdown: {} as Record<string, number>,
+                        appVersionDauBreakdown: {} as Record<string, number>,
+                        countryDauBreakdown: {} as Record<string, number>,
                         totalApiCalls: 0,
                     };
                 }
-                return map[date];
-            };
+                dailyMap[date].sessions += s.totalSessions;
+                dailyMap[date].crashes += s.totalCrashes || 0;
+                dailyMap[date].rageTaps += s.totalRageTaps || 0;
+                dailyMap[date].deadTaps += s.totalDeadTaps || 0;
+                dailyMap[date].avgUxScore += s.avgUxScore || 0;
+                dailyMap[date].count++;
+                // Accumulate weighted values; normalize them after all rows are merged.
+                dailyMap[date].avgApiResponseMs += (s.avgApiResponseMs || 0) * s.totalSessions;
+                dailyMap[date].apiErrorRate += (s.avgApiErrorRate || 0) * s.totalSessions;
+                dailyMap[date].avgDurationSeconds += (s.avgDurationSeconds || 0) * s.totalSessions;
+                dailyMap[date].errorCount += s.totalErrors || 0;
+                dailyMap[date].dau += Number(s.uniqueUserCount || 0);
 
-            const sessionDate = sql<string>`(${sessions.startedAt}::date)::text`;
-            // One user per person (see personIdentity), resolved over the loaded window.
-            // Scrubbed sessions carry no identity and stay uncounted, as in the snapshots.
-            const personColumns = sessionPersonColumns('sessions');
-            const identitySql = sql<string>`CASE WHEN ${sessions.identityScrubbedAt} IS NULL
-                THEN ${personKeySql(personColumns, sql`du.user_id`)} END`;
-            const platformCondition = buildSessionPlatformCondition(normalizedPlatform);
-            const rawConditions: SQL[] = [
-                inArray(sessions.projectId, projectIds),
-                sql`${sessions.startedAt} < ${lastRolledUpDate}::date + interval '1 day'`,
-            ];
-            if (startStr) rawConditions.push(sql`${sessions.startedAt} >= ${startStr}::date`);
-            if (platformCondition) rawConditions.push(platformCondition);
-            const deviceUserScope: SQL[] = [
-                inArray(sql.raw('dus.project_id'), projectIds),
-                sql`dus.started_at < ${lastRolledUpDate}::date + interval '1 day'`,
-            ];
-            if (startStr) deviceUserScope.push(sql`dus.started_at >= ${startStr}::date`);
-            const deviceUserJoin = sql`(${deviceUserCteSql(and(...deviceUserScope)!)}) du`;
+                // Merge app version breakdown
+                if (s.appVersionBreakdown) {
+                    for (const [version, count] of Object.entries(s.appVersionBreakdown)) {
+                        dailyMap[date].appVersionBreakdown[version] = (dailyMap[date].appVersionBreakdown[version] || 0) + count;
+                        dailyMap[date].appVersionDauBreakdown[version] = (dailyMap[date].appVersionDauBreakdown[version] || 0) + count;
+                    }
+                }
 
-            const rawDailyQuery = db
-                .select({
-                    date: sessionDate,
-                    sessions: sql<number>`count(*)::int`,
-                    crashes: sql<number>`sum(coalesce(${sessionMetrics.crashCount}, 0))::int`,
-                    rageTaps: sql<number>`sum(coalesce(${sessionMetrics.rageTapCount}, 0))::int`,
-                    deadTaps: sql<number>`sum(coalesce(${sessionMetrics.deadTapCount}, 0))::int`,
-                    avgUxScore: sql<number>`avg(coalesce(${sessionMetrics.uxScore}, 0))`,
-                    avgDurationSeconds: sql<number>`avg(coalesce(${sessions.durationSeconds}, 0))`,
-                    errorCount: sql<number>`sum(coalesce(${sessionMetrics.errorCount}, 0))::int`,
-                    totalApiCalls: sql<number>`sum(coalesce(${sessionMetrics.apiTotalCount}, 0))::int`,
-                    apiErrors: sql<number>`sum(coalesce(${sessionMetrics.apiErrorCount}, 0))::int`,
-                    weightedApiResponseMs: sql<number>`sum(coalesce(${sessionMetrics.apiAvgResponseMs}, 0)::numeric * coalesce(${sessionMetrics.apiTotalCount}, 0)::numeric)`,
-                })
-                .from(sessions)
-                .leftJoin(sessionMetrics, eq(sessions.id, sessionMetrics.sessionId))
-                .where(and(...rawConditions))
-                .groupBy(sessionDate)
-                .orderBy(asc(sessionDate));
-
-            // The same platform window used to sort the signed-in device history
-            // three times in parallel. Resolve each person once per session.
-            const dimensions = db.execute<{
-                date: string;
-                dimension: 'version' | 'country' | 'person';
-                key: string;
-                sessions: number;
-                users: number;
-            }>(sql`
-                WITH activity AS MATERIALIZED (
-                    SELECT ${sessionDate} AS day,
-                           COALESCE(NULLIF(${sessions.appVersion}, ''), 'Unknown') AS version,
-                           ${sessions.geoCountry} AS country,
-                           ${identitySql} AS person
-                    FROM ${sessions}
-                    LEFT JOIN ${deviceUserJoin} ON ${deviceUserJoinSql(personColumns)}
-                    WHERE ${and(...rawConditions)}
-                )
-                SELECT day AS date, 'version' AS dimension, version AS key,
-                       count(*)::int AS sessions, count(DISTINCT person)::int AS users
-                FROM activity GROUP BY day, version
-                UNION ALL
-                SELECT day, 'country', COALESCE(NULLIF(country, ''), 'Unknown'),
-                       0, count(DISTINCT person)::int
-                FROM activity WHERE country IS NOT NULL
-                GROUP BY day, COALESCE(NULLIF(country, ''), 'Unknown')
-                UNION ALL
-                SELECT day, 'person', person, 0, 0
-                FROM activity WHERE person IS NOT NULL GROUP BY day, person
-            `);
-            const [rawDailyRows, dimensionResult] = await Promise.all([rawDailyQuery, dimensions]);
-
-            const dailyMap: Record<string, TrendDay> = {};
-            for (const row of rawDailyRows) {
-                const day = ensureDay(dailyMap, row.date);
-                const totalApiCalls = Number(row.totalApiCalls || 0);
-                day.sessions = Number(row.sessions || 0);
-                day.crashes = Number(row.crashes || 0);
-                day.rageTaps = Number(row.rageTaps || 0);
-                day.deadTaps = Number(row.deadTaps || 0);
-                day.avgUxScore = Number(row.avgUxScore || 0);
-                day.avgDurationSeconds = Number(row.avgDurationSeconds || 0);
-                day.errorCount = Number(row.errorCount || 0);
-                day.totalApiCalls = totalApiCalls;
-                day.avgApiResponseMs = totalApiCalls > 0
-                    ? Math.round(Number(row.weightedApiResponseMs || 0) / totalApiCalls)
-                    : 0;
-                day.apiErrorRate = totalApiCalls > 0 ? Number(row.apiErrors || 0) / totalApiCalls : 0;
-            }
-            for (const row of dimensionResult.rows) {
-                const day = ensureDay(dailyMap, row.date);
-                if (row.dimension === 'version') {
-                    day.appVersionBreakdown[row.key] = Number(row.sessions);
-                    day.appVersionDauBreakdown[row.key] = Number(row.users);
-                } else if (row.dimension === 'country') {
-                    day.countryDauBreakdown[row.key] = Number(row.users);
-                } else {
-                    day.uniqueUserIds.add(row.key);
+                if (s.geoCountryBreakdown) {
+                    for (const [country, count] of Object.entries(s.geoCountryBreakdown)) {
+                        dailyMap[date].countryDauBreakdown[country] = (dailyMap[date].countryDauBreakdown[country] || 0) + count;
+                    }
                 }
             }
 
-            const firstDate = Object.keys(dailyMap).sort()[0];
-            if (firstDate) for (const date of calendarDateKeys(firstDate, lastRolledUpDate)) ensureDay(dailyMap, date);
+            const apiStats = await queryDailyApiCallsFromClickHouse({
+                projectIds,
+                startDate: startStr,
+                endDate: lastRolledUpDate,
+            });
 
+            // Merge API stats into dailyMap
+            for (const s of apiStats) {
+                const date = s.date;
+                // Initialize day if it doesn't exist (e.g. only API calls, no sessions)
+                if (!dailyMap[date]) {
+                    dailyMap[date] = {
+                        sessions: 0,
+                        crashes: 0,
+                        rageTaps: 0,
+                        deadTaps: 0,
+                        avgUxScore: 0,
+                        count: 0,
+                        uniqueUserIds: new Set<string>(),
+                        dau: 0,
+                        avgApiResponseMs: 0,
+                        apiErrorRate: 0,
+                        avgDurationSeconds: 0,
+                        errorCount: 0,
+                        appVersionBreakdown: {} as Record<string, number>,
+                        appVersionDauBreakdown: {} as Record<string, number>,
+                        countryDauBreakdown: {} as Record<string, number>,
+                        totalApiCalls: 0,
+                    };
+                }
+                dailyMap[date].totalApiCalls += Number(s.totalCalls);
+            }
+
+            const firstDate = Object.keys(dailyMap).sort()[0];
+            if (firstDate) {
+                for (const date of calendarDateKeys(trendCalendarStart(firstDate, created), lastRolledUpDate)) {
+                    dailyMap[date] ??= {
+                        sessions: 0, crashes: 0, rageTaps: 0, deadTaps: 0, avgUxScore: 0, count: 0,
+                        uniqueUserIds: new Set<string>(), dau: 0, avgApiResponseMs: 0, apiErrorRate: 0,
+                        avgDurationSeconds: 0, errorCount: 0, appVersionBreakdown: {},
+                        appVersionDauBreakdown: {}, countryDauBreakdown: {}, totalApiCalls: 0,
+                    };
+                }
+            }
+
+            // Convert to sorted array of all dates (including the buffer period)
             const allDates = Object.keys(dailyMap).sort();
-            const dateIndex = new Map(allDates.map((date, index) => [date, index]));
+
+            // Build final daily stats with MAU
             const daily = allDates
-                .filter(date => !queryStartStr || date >= queryStartStr)
+                .filter(date => !queryStartStr || date >= queryStartStr) // Only return requested range
                 .map(date => {
                     const data = dailyMap[date];
-                    const mauSet = new Set<string>();
-                    const currentIndex = dateIndex.get(date) ?? 0;
-                    for (let i = currentIndex; i >= 0; i--) {
-                        const lookbackDate = allDates[i];
-                        const daysDiff = (new Date(date).getTime() - new Date(lookbackDate).getTime()) / (1000 * 60 * 60 * 24);
-                        if (daysDiff < 30) {
-                            dailyMap[lookbackDate]?.uniqueUserIds.forEach(uid => mauSet.add(uid));
-                        } else {
-                            break;
-                        }
-                    }
+
+                    // Weighted averages
+                    const totalSessions = Math.max(1, data.sessions);
+                    const avgApiResponseMs = Math.round(data.avgApiResponseMs / totalSessions);
+                    const apiErrorRate = data.apiErrorRate / totalSessions;
+                    const avgDurationSeconds = Math.round(data.avgDurationSeconds / totalSessions);
+
+                    // Calculate average UX score properly
+                    const avgUxScore = data.count > 0 ? Math.round(data.avgUxScore / data.count) : 0;
 
                     return {
                         date,
@@ -1501,15 +1681,17 @@ router.get(
                         crashes: data.crashes,
                         rageTaps: data.rageTaps,
                         deadTaps: data.deadTaps,
-                        avgUxScore: Math.round(data.avgUxScore),
-                        dau: activitySnapshots.get(date)?.dau ?? data.uniqueUserIds.size,
-                        mau: activitySnapshots.get(date)?.mau ?? mauSet.size,
+                        avgUxScore: avgUxScore,
+                        dau: activitySnapshots.get(date)?.dauComplete ? activitySnapshots.get(date)!.dau : data.dau,
+                        // No sum of DAU can reconstruct distinct MAU. Missing legacy
+                        // identities produce a documented lower bound, never fake precision.
+                        mau: activitySnapshots.get(date)?.mau ?? null,
                         identityCountsComplete: activitySnapshots.get(date)
                             ? activitySnapshots.get(date)!.dauComplete && activitySnapshots.get(date)!.mauComplete
                             : false,
-                        avgApiResponseMs: data.avgApiResponseMs,
-                        apiErrorRate: data.apiErrorRate,
-                        avgDurationSeconds: Math.round(data.avgDurationSeconds),
+                        avgApiResponseMs,
+                        apiErrorRate,
+                        avgDurationSeconds,
                         errorCount: data.errorCount,
                         appVersionBreakdown: data.appVersionBreakdown,
                         appVersionDauBreakdown: activitySnapshots.get(date)?.appVersionDauBreakdown ?? data.appVersionDauBreakdown,
@@ -1518,194 +1700,22 @@ router.get(
                     };
                 });
 
-            const response = { daily, dataCompleteThrough: lastRolledUpDate };
-            await persistOverviewCachePayload(cacheKey, JSON.stringify(response), { ttlSeconds: CACHE_TTL });
-            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-            res.setHeader('Pragma', 'no-cache');
-            res.setHeader('Expires', '0');
-            res.json(response);
-            return;
-        }
-
-        const stats = await queryProductDailyStatsFromClickHouse({
-            projectIds,
-            startDate: startStr,
-            endDate: lastRolledUpDate,
+            const response = {
+                daily,
+                dataCompleteThrough: lastRolledUpDate,
+            };
+            return response;
         });
-
-        // Aggregate by date
-        const dailyMap: Record<string, {
-            sessions: number;
-            crashes: number;
-            rageTaps: number;
-            deadTaps: number;
-            avgUxScore: number;
-            count: number;
-            uniqueUserIds: Set<string>;
-            dau: number;
-            // Overview aggregates
-            avgApiResponseMs: number;
-            apiErrorRate: number;
-            avgDurationSeconds: number;
-            errorCount: number;
-            appVersionBreakdown: Record<string, number>;
-            appVersionDauBreakdown: Record<string, number>;
-            countryDauBreakdown: Record<string, number>;
-            totalApiCalls: number;
-        }> = {};
-
-        // First pass: Aggregate stats per day
-        for (const s of stats) {
-            const date = s.date;
-            if (!dailyMap[date]) {
-                dailyMap[date] = {
-                    sessions: 0,
-                    crashes: 0,
-                    rageTaps: 0,
-                    deadTaps: 0,
-                    avgUxScore: 0,
-                    count: 0,
-                    uniqueUserIds: new Set<string>(),
-                    dau: 0,
-                    // Overview aggregates
-                    avgApiResponseMs: 0,
-                    apiErrorRate: 0,
-                    avgDurationSeconds: 0,
-                    errorCount: 0,
-                    appVersionBreakdown: {} as Record<string, number>,
-                    appVersionDauBreakdown: {} as Record<string, number>,
-                    countryDauBreakdown: {} as Record<string, number>,
-                    totalApiCalls: 0,
-                };
-            }
-            dailyMap[date].sessions += s.totalSessions;
-            dailyMap[date].crashes += s.totalCrashes || 0;
-            dailyMap[date].rageTaps += s.totalRageTaps || 0;
-            dailyMap[date].deadTaps += s.totalDeadTaps || 0;
-            dailyMap[date].avgUxScore += s.avgUxScore || 0;
-            dailyMap[date].count++;
-            // Accumulate weighted values; normalize them after all rows are merged.
-            dailyMap[date].avgApiResponseMs += (s.avgApiResponseMs || 0) * s.totalSessions;
-            dailyMap[date].apiErrorRate += (s.avgApiErrorRate || 0) * s.totalSessions;
-            dailyMap[date].avgDurationSeconds += (s.avgDurationSeconds || 0) * s.totalSessions;
-            dailyMap[date].errorCount += s.totalErrors || 0;
-            dailyMap[date].dau += Number(s.uniqueUserCount || 0);
-
-            // Merge app version breakdown
-            if (s.appVersionBreakdown) {
-                for (const [version, count] of Object.entries(s.appVersionBreakdown)) {
-                    dailyMap[date].appVersionBreakdown[version] = (dailyMap[date].appVersionBreakdown[version] || 0) + count;
-                    dailyMap[date].appVersionDauBreakdown[version] = (dailyMap[date].appVersionDauBreakdown[version] || 0) + count;
-                }
-            }
-
-            if (s.geoCountryBreakdown) {
-                for (const [country, count] of Object.entries(s.geoCountryBreakdown)) {
-                    dailyMap[date].countryDauBreakdown[country] = (dailyMap[date].countryDauBreakdown[country] || 0) + count;
-                }
-            }
-        }
-
-        const apiStats = await queryDailyApiCallsFromClickHouse({
-            projectIds,
-            startDate: startStr,
-            endDate: lastRolledUpDate,
-        });
-
-        // Merge API stats into dailyMap
-        for (const s of apiStats) {
-            const date = s.date;
-            // Initialize day if it doesn't exist (e.g. only API calls, no sessions)
-            if (!dailyMap[date]) {
-                dailyMap[date] = {
-                    sessions: 0,
-                    crashes: 0,
-                    rageTaps: 0,
-                    deadTaps: 0,
-                    avgUxScore: 0,
-                    count: 0,
-                    uniqueUserIds: new Set<string>(),
-                    dau: 0,
-                    avgApiResponseMs: 0,
-                    apiErrorRate: 0,
-                    avgDurationSeconds: 0,
-                    errorCount: 0,
-                    appVersionBreakdown: {} as Record<string, number>,
-                    appVersionDauBreakdown: {} as Record<string, number>,
-                    countryDauBreakdown: {} as Record<string, number>,
-                    totalApiCalls: 0,
-                };
-            }
-            dailyMap[date].totalApiCalls += Number(s.totalCalls);
-        }
-
-        const firstDate = Object.keys(dailyMap).sort()[0];
-        if (firstDate) {
-            for (const date of calendarDateKeys(firstDate, lastRolledUpDate)) {
-                dailyMap[date] ??= {
-                    sessions: 0, crashes: 0, rageTaps: 0, deadTaps: 0, avgUxScore: 0, count: 0,
-                    uniqueUserIds: new Set<string>(), dau: 0, avgApiResponseMs: 0, apiErrorRate: 0,
-                    avgDurationSeconds: 0, errorCount: 0, appVersionBreakdown: {},
-                    appVersionDauBreakdown: {}, countryDauBreakdown: {}, totalApiCalls: 0,
-                };
-            }
-        }
-
-        // Convert to sorted array of all dates (including the buffer period)
-        const allDates = Object.keys(dailyMap).sort();
-
-        // Build final daily stats with MAU
-        const daily = allDates
-            .filter(date => !queryStartStr || date >= queryStartStr) // Only return requested range
-            .map(date => {
-                const data = dailyMap[date];
-
-                // Weighted averages
-                const totalSessions = Math.max(1, data.sessions);
-                const avgApiResponseMs = Math.round(data.avgApiResponseMs / totalSessions);
-                const apiErrorRate = data.apiErrorRate / totalSessions;
-                const avgDurationSeconds = Math.round(data.avgDurationSeconds / totalSessions);
-
-                // Calculate average UX score properly
-                const avgUxScore = data.count > 0 ? Math.round(data.avgUxScore / data.count) : 0;
-
-                return {
-                    date,
-                    sessions: data.sessions,
-                    crashes: data.crashes,
-                    rageTaps: data.rageTaps,
-                    deadTaps: data.deadTaps,
-                    avgUxScore: avgUxScore,
-                    dau: activitySnapshots.get(date)?.dauComplete ? activitySnapshots.get(date)!.dau : data.dau,
-                    // No sum of DAU can reconstruct distinct MAU. Missing legacy
-                    // identities produce a documented lower bound, never fake precision.
-                    mau: activitySnapshots.get(date)?.mau ?? null,
-                    identityCountsComplete: activitySnapshots.get(date)
-                        ? activitySnapshots.get(date)!.dauComplete && activitySnapshots.get(date)!.mauComplete
-                        : false,
-                    avgApiResponseMs,
-                    apiErrorRate,
-                    avgDurationSeconds,
-                    errorCount: data.errorCount,
-                    appVersionBreakdown: data.appVersionBreakdown,
-                    appVersionDauBreakdown: activitySnapshots.get(date)?.appVersionDauBreakdown ?? data.appVersionDauBreakdown,
-                    countryDauBreakdown: activitySnapshots.get(date)?.countryDauBreakdown ?? data.countryDauBreakdown,
-                    totalApiCalls: data.totalApiCalls,
-                };
-            });
-
-        const response = {
-            daily,
-            dataCompleteThrough: lastRolledUpDate,
-        };
-        await persistOverviewCachePayload(cacheKey, JSON.stringify(response), { ttlSeconds: CACHE_TTL });
-
-        // Force browser to bypass cache
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
-
-        res.json(response);
+        const result = JSON.parse(payload);
+        // Older caches can still contain synthetic decades of empty rows.
+        if (created) {
+            result.daily = result.daily.filter((row: { date: string; sessions: number; dau: number; mau: number; totalApiCalls: number }) =>
+                row.date >= created || row.sessions || row.dau || row.mau || row.totalApiCalls);
+        }
+        res.json(result);
     })
 );
 

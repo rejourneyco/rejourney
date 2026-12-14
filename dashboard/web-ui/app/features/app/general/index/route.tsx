@@ -1695,7 +1695,7 @@ const RevenueImpactSectionView: React.FC<{
                 ? 'Disconnected'
                 : status === 'connected'
                     ? 'Connected'
-                    : 'Not connected';
+                    : error && !revenue ? 'Status unavailable' : 'Not connected';
 
     const activeProviderMeta = activeProvider ? REVENUE_PROVIDER_META[activeProvider] : null;
     const accountLabel = connection?.accountName || connection?.accountId || activeProviderMeta?.shortLabel || 'Revenue source';

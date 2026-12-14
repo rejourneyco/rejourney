@@ -2525,7 +2525,7 @@ export async function getRevenueOverview(
     if (currency) params.set('currency', currency);
     if (options?.checkPendingOnly) params.set('refresh', 'status');
     const qs = params.toString();
-    return fetchJson<RevenueOverview>(`/api/projects/${projectId}/revenue${qs ? `?${qs}` : ''}`);
+    return fetchJsonWithTransientRetry<RevenueOverview>(`/api/projects/${projectId}/revenue${qs ? `?${qs}` : ''}`, {}, 2);
 }
 
 export async function getRevenueRefreshStatus(projectId: string): Promise<{ pending: boolean }> {
