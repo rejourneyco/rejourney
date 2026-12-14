@@ -19,6 +19,7 @@
  *     and those must not be shared with the app's general Redis client.
  */
 
+import { recoverQueueWorker } from './recoverQueueWorker.js';
 import { createRequire } from 'module';
 import type { Job, Queue, Worker } from 'bullmq';
 import { config } from '../config.js';
@@ -351,6 +352,10 @@ export function createArtifactBullWorker<T = ArtifactJobData>(
             maxStalledCount: 3,
         },
     );
+
+    if (queueName === REPLAY_QUEUE_NAME || queueName === SESSION_EFFECTS_QUEUE_NAME) {
+        recoverQueueWorker(worker);
+    }
 
     worker.on('error', (err: Error) => {
         logger.error({ err, queueName }, 'bullmq.worker_error');
