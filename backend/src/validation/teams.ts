@@ -22,7 +22,7 @@ export const updateTeamSchema = z.object({
 });
 
 export const addTeamMemberSchema = z.object({
-    email: z.string().email('Invalid email address'),
+    email: z.string().trim().email('Invalid email address'),
     role: z.enum(['admin', 'member', 'billing_admin']).default('member'),
 });
 

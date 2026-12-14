@@ -179,12 +179,12 @@ export const TeamSettings: React.FC = () => {
   };
 
   const handleAddMember = async () => {
-    if (!currentTeam || !newMemberEmail) return;
+    if (!currentTeam || !newMemberEmail.trim()) return;
     try {
       setIsAddingMember(true);
       setMemberError(null);
       setMemberSuccess(null);
-      const result = await addTeamMember(currentTeam.id, newMemberEmail, newMemberRole);
+      const result = await addTeamMember(currentTeam.id, newMemberEmail.trim(), newMemberRole);
       if (result.invitation) {
         setMemberSuccess(result.message || 'Invitation sent. The user will receive an email.');
         await Promise.all([loadInvitations(), refreshMembers()]);
@@ -198,6 +198,7 @@ export const TeamSettings: React.FC = () => {
       setTimeout(() => setMemberSuccess(null), 5000);
     } catch (err) {
       setMemberError(err instanceof Error ? err.message : 'Failed to add member');
+      await Promise.all([loadInvitations(), refreshMembers()]);
     } finally {
       setIsAddingMember(false);
     }
@@ -238,6 +239,7 @@ export const TeamSettings: React.FC = () => {
   const handleResendInvitation = async (invitationId: string) => {
     if (!currentTeam) return;
     try {
+      setMemberError(null);
       await resendInvitation(currentTeam.id, invitationId);
       await loadInvitations();
       setMemberSuccess('Invitation resent.');
@@ -489,7 +491,7 @@ export const TeamSettings: React.FC = () => {
             <NeoButton
               size="sm"
               variant="primary"
-              onClick={() => setShowAddMember(true)}
+              onClick={() => { setMemberError(null); setShowAddMember(true); }}
               leftIcon={<Plus className="w-4 h-4" />}
             >
               Add member
@@ -497,7 +499,7 @@ export const TeamSettings: React.FC = () => {
           )}
         </div>
         <NeoCard disablePadding className="overflow-hidden">
-          {memberError && (
+          {!showAddMember && memberError && (
             <div className="border-b border-[#f6aea9] bg-[#fce8e6] p-3 text-sm text-[#a50e0e]">
               {memberError}
             </div>
@@ -642,7 +644,7 @@ export const TeamSettings: React.FC = () => {
             <NeoButton
               variant="primary"
               onClick={handleAddMember}
-              disabled={isAddingMember || !newMemberEmail}
+              disabled={isAddingMember || !newMemberEmail.trim()}
             >
               {isAddingMember ? 'Sending...' : 'Send invite'}
             </NeoButton>
@@ -650,6 +652,7 @@ export const TeamSettings: React.FC = () => {
         }
       >
         <div className="space-y-5">
+          {memberError && <div role="alert" className="text-sm text-[#a50e0e]">{memberError}</div>}
           <Input
             label="Email address"
             type="email"

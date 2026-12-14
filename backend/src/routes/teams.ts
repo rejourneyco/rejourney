@@ -5,14 +5,13 @@
  */
 
 import { Router } from 'express';
-import { randomBytes } from 'crypto';
 import { eq, and, count, sql, isNull } from 'drizzle-orm';
 import { db, teams, teamMembers, teamInvitations, users, projects } from '../db/client.js';
 import { logger } from '../logger.js';
 import { sessionAuth, requireTeamAccess, requireTeamAdmin, requireTeamOwner, asyncHandler, ApiError } from '../middleware/index.js';
 import { validate } from '../middleware/validation.js';
 import { dashboardRateLimiter, writeApiRateLimiter, inviteRateLimiter } from '../middleware/rateLimit.js';
-import { sendTeamInviteEmail } from '../services/email.js';
+import { deliverTeamInvitation } from '../services/teamInvitationDelivery.js';
 import { auditFromRequest, buildAuditFieldChanges } from '../services/auditLog.js';
 import { getVideoRetentionDetailsForTier, syncTeamVideoRetention } from '../services/videoRetention.js';
 import {
@@ -548,14 +547,14 @@ router.post(
                 .limit(1);
 
             if (existing) {
-                throw ApiError.conflict('User is already a team member');
+                throw ApiError.conflict('Already a team member. Change their role in the member list.');
             }
 
             // Add directly as member
             const [member] = await db.insert(teamMembers).values({
                 teamId,
                 userId: existingUser.id,
-                role: role === 'admin' ? 'admin' : 'member',
+                role,
             }).returning();
 
             logger.info({ teamId, userId: existingUser.id, addedBy: req.user!.id }, 'Team member added');
@@ -588,37 +587,11 @@ router.post(
                 throw ApiError.badRequest('Inviting disposable email domains is blocked.');
             }
 
-            // Check if there's already a pending invitation
-            const [existingInvite] = await db
-                .select()
-                .from(teamInvitations)
-                .where(and(
-                    eq(teamInvitations.teamId, teamId),
-                    eq(teamInvitations.email, normalizedEmail),
-                    isNull(teamInvitations.acceptedAt)
-                ))
-                .limit(1);
-
-            if (existingInvite) {
-                throw ApiError.conflict('An invitation has already been sent to this email');
-            }
-
-            // Generate secure token
-            const token = randomBytes(32).toString('hex');
-            const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
-
-            const [invitation] = await db.insert(teamInvitations).values({
-                teamId,
-                email: normalizedEmail,
-                role: role === 'admin' ? 'admin' : 'member',
-                token,
-                invitedBy: req.user!.id,
-                expiresAt,
-            }).returning();
-
-            // Send invitation email
-            const inviterName = req.user!.displayName || req.user!.email;
-            await sendTeamInviteEmail(normalizedEmail, team.name || 'Unnamed Team', inviterName, invitation.role, token);
+            const invitation = await deliverTeamInvitation({
+                teamId, email: normalizedEmail, role, invitedBy: req.user!.id,
+                teamName: team.name || 'Unnamed Team',
+                inviterName: req.user!.displayName || req.user!.email,
+            });
 
             logger.info({ teamId, email: normalizedEmail, invitedBy: req.user!.id }, 'Team invitation sent');
 
@@ -920,20 +893,12 @@ router.post(
             throw ApiError.notFound('Team not found');
         }
 
-        // Generate new token and extend expiry
-        const newToken = randomBytes(32).toString('hex');
-        const newExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-
-        await db.update(teamInvitations)
-            .set({
-                token: newToken,
-                expiresAt: newExpiresAt,
-            })
-            .where(eq(teamInvitations.id, invitationId));
-
-        // Resend email
-        const inviterName = req.user!.displayName || req.user!.email;
-        await sendTeamInviteEmail(invitation.email, team.name || 'Unnamed Team', inviterName, invitation.role, newToken);
+        const { expiresAt: newExpiresAt } = await deliverTeamInvitation({
+            teamId, email: invitation.email, role: invitation.role, invitedBy: invitation.invitedBy,
+            teamName: team.name || 'Unnamed Team',
+            inviterName: req.user!.displayName || req.user!.email,
+            resend: invitation,
+        });
 
         logger.info({ teamId, invitationId, email: invitation.email, resentBy: req.user!.id }, 'Team invitation resent');
 
