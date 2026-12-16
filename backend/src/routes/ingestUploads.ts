@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import { randomBytes } from 'crypto';
 import { and, eq } from 'drizzle-orm';
 import { db, projects, sessionMetrics, sessions } from '../db/client.js';
@@ -83,14 +83,22 @@ function logIngestPresignSkip(meta: {
     );
 }
 
+// The request stream can be destroyed just because its body was read.
+// Check the response instead. Never cancel upload bodies, completions or
+// mutations already in flight when a device loses its connection.
+function presignDisconnected(res: Response): boolean {
+    return res.destroyed || res.socket?.destroyed === true;
+}
+
 /**
  * Per-session upload cap. Answers a capped presign with the `skipUpload` body
  * every SDK already handles (drop the chunk, do not retry) and returns true so
  * the route stops. The once-per-session log line is written by the cap service;
- * rejected presigns are not logged individually.
+ * rejected presigns are not logged individually. A lost response also stops
+ * work here, without telling the SDK to drop anything.
  */
-async function rejectPresignIfSessionCapped(
-    res: { json: (body: unknown) => unknown },
+async function shouldStopPresign(
+    res: Response,
     params: {
         route: string;
         projectId: string;
@@ -98,6 +106,7 @@ async function rejectPresignIfSessionCapped(
         kind: string;
     },
 ): Promise<boolean> {
+    if (presignDisconnected(res)) return true;
     const decision = await checkSessionArtifactCap({
         projectId: params.projectId,
         sessionId: params.session.id,
@@ -105,6 +114,7 @@ async function rejectPresignIfSessionCapped(
         route: params.route,
         kind: params.kind,
     });
+    if (presignDisconnected(res)) return true;
     if (decision.allowed) return false;
 
     res.json({
@@ -213,6 +223,7 @@ router.post(
     requireScope('ingest'),
     ingestBatchPresignRateLimiter,
     asyncHandler(async (req, res) => {
+        if (presignDisconnected(res)) return;
         const data = req.body;
         const projectId = req.project!.id;
         const teamId = req.project!.teamId;
@@ -231,6 +242,7 @@ router.post(
         const idempotencyKey = req.headers['idempotency-key'] as string;
         if (idempotencyKey) {
             const existing = await getIdempotencyStatus(projectId, idempotencyKey);
+            if (presignDisconnected(res)) return;
             if (existing?.status === 'done') {
                 logIngestPresignSkip({
                     route: '/api/ingest/presign',
@@ -280,6 +292,7 @@ router.post(
             findExistingProjectSession(projectId, providedSessionId),
         ]);
 
+        if (presignDisconnected(res)) return;
         if (!project) {
             throw ApiError.notFound('Project not found');
         }
@@ -344,7 +357,7 @@ router.post(
         }
 
         const presignKind = data.contentType === 'crashes' || data.contentType === 'anrs' ? data.contentType : 'events';
-        if (await rejectPresignIfSessionCapped(res, { route: '/api/ingest/presign', projectId, session, kind: presignKind })) {
+        if (await shouldStopPresign(res, { route: '/api/ingest/presign', projectId, session, kind: presignKind })) {
             return;
         }
 
@@ -365,6 +378,7 @@ router.post(
         const filename = `${data.contentType}_${data.batchNumber}_${Date.now()}${suffix ? '_' + suffix : ''}.json.gz`;
         const s3Key = generateS3Key(teamId, projectId, session.id, kind, filename);
         const endpoint = await getEndpointForSession(session.id, projectId);
+        if (presignDisconnected(res)) return;
 
         const artifact = await registerPendingArtifact({
             projectId,
@@ -378,6 +392,7 @@ router.post(
             timestamp: Date.now(),
             prefetchedSession: session,
         });
+        if (presignDisconnected(res)) return;
         const batchId = artifact.clientUploadId ?? requestedBatchId;
         const presignedUrl = buildArtifactUploadRelayUrl({
             artifactId: artifact.id,
@@ -522,6 +537,7 @@ router.post(
     requireScope('ingest'),
     ingestSegmentPresignRateLimiter,
     asyncHandler(async (req, res) => {
+        if (presignDisconnected(res)) return;
         const data = req.body;
         const projectId = req.project!.id;
         const teamId = req.project!.teamId;
@@ -534,6 +550,7 @@ router.post(
         const idempotencyKey = req.headers['idempotency-key'] as string;
         if (idempotencyKey) {
             const existing = await getIdempotencyStatus(projectId, idempotencyKey);
+            if (presignDisconnected(res)) return;
             if (existing?.status === 'done') {
                 logIngestPresignSkip({
                     route: '/api/ingest/rrweb/presign',
@@ -581,6 +598,7 @@ router.post(
             findExistingProjectSession(projectId, data.sessionId, { hydrateCacheHit: true }),
         ]);
 
+        if (presignDisconnected(res)) return;
         if (!project) {
             throw ApiError.notFound('Project not found');
         }
@@ -770,7 +788,7 @@ router.post(
             updateDeviceUsage(deviceId, projectId, { requestCount: 1 }).catch(() => {});
         }
 
-        if (await rejectPresignIfSessionCapped(res, { route: '/api/ingest/rrweb/presign', projectId, session, kind: 'rrweb' })) {
+        if (await shouldStopPresign(res, { route: '/api/ingest/rrweb/presign', projectId, session, kind: 'rrweb' })) {
             return;
         }
 
@@ -785,6 +803,7 @@ router.post(
         const filename = `${startTimeInt}.rrweb.json.gz`;
         const s3Key = generateS3Key(teamId, projectId, session.id, 'rrweb', filename);
         const endpoint = await getEndpointForSession(session.id, projectId);
+        if (presignDisconnected(res)) return;
 
         const preparation = await prepareReplayArtifactForUpload({
             projectId,
@@ -816,6 +835,7 @@ router.post(
             return;
         }
 
+        if (presignDisconnected(res)) return;
         const artifact = preparation.artifact;
         const presignedUrl = buildArtifactUploadRelayUrl({
             artifactId: artifact.id,
@@ -919,6 +939,7 @@ router.post(
     requireScope('ingest'),
     ingestSegmentPresignRateLimiter,
     asyncHandler(async (req, res) => {
+        if (presignDisconnected(res)) return;
         const data = req.body;
         const projectId = req.project!.id;
         const teamId = req.project!.teamId;
@@ -932,14 +953,10 @@ router.post(
             throw ApiError.badRequest('kind must be "screenshots" or "hierarchy"');
         }
 
-        // Project lookup runs in parallel with the idempotency Redis check below — but
-        // we need the project before we can check recordingEnabled, so kick it off early
-        // and await it after the idempotency fast-paths.
-        const projectPromise = loadProjectForIngest(projectId);
-
         const idempotencyKey = req.headers['idempotency-key'] as string;
         if (idempotencyKey) {
             const existing = await getIdempotencyStatus(projectId, idempotencyKey);
+            if (presignDisconnected(res)) return;
             if (existing?.status === 'done') {
                 logIngestPresignSkip({
                     route: '/api/ingest/segment/presign',
@@ -986,10 +1003,11 @@ router.post(
                 bytes: requestedSizeBytes,
                 endpoint: 'segment/presign',
             }),
-            projectPromise,
+            loadProjectForIngest(projectId),
             findExistingProjectSession(projectId, data.sessionId, { hydrateCacheHit: true }),
         ]);
 
+        if (presignDisconnected(res)) return;
         if (!project) {
             throw ApiError.notFound('Project not found');
         }
@@ -1173,7 +1191,7 @@ router.post(
             }
         }
 
-        if (await rejectPresignIfSessionCapped(res, { route: '/api/ingest/segment/presign', projectId, session, kind: data.kind })) {
+        if (await shouldStopPresign(res, { route: '/api/ingest/segment/presign', projectId, session, kind: data.kind })) {
             return;
         }
 
@@ -1205,6 +1223,7 @@ router.post(
         const filename = `${startTimeInt}.${extension}`;
         const s3Key = generateS3Key(teamId, projectId, session.id, subFolder, filename);
         const endpoint = await getEndpointForSession(session.id, projectId);
+        if (presignDisconnected(res)) return;
 
         const preparation = await prepareReplayArtifactForUpload({
             projectId,
@@ -1245,6 +1264,7 @@ router.post(
             return;
         }
 
+        if (presignDisconnected(res)) return;
         const artifact = preparation.artifact;
         const presignedUrl = buildArtifactUploadRelayUrl({
             artifactId: artifact.id,

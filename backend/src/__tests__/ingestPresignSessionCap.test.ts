@@ -7,6 +7,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  */
 
 const mocks = vi.hoisted(() => ({
+    lookup: vi.fn(async () => ({ id: 'endpoint-1' })),
+    idempotency: vi.fn(),
     incrementSessionArtifactCount: vi.fn(),
     claimSessionArtifactCapLog: vi.fn(),
     ensureIngestSession: vi.fn(),
@@ -43,7 +45,7 @@ vi.mock('../db/redis.js', () => ({
         webMaxObservabilityMinutes: 30,
     })),
     getIngestSessionCache: vi.fn(async () => mocks.session),
-    getIdempotencyStatus: vi.fn(async () => null),
+    getIdempotencyStatus: mocks.idempotency,
     setIdempotencyStatus: mocks.setIdempotencyStatus,
     getSessionExistsCache: vi.fn(async () => true),
     invalidateSessionExistsCache: vi.fn(async () => undefined),
@@ -55,7 +57,7 @@ vi.mock('../db/redis.js', () => ({
 
 vi.mock('../db/s3.js', () => ({
     generateS3Key: vi.fn(() => 's3/key'),
-    getEndpointForSession: vi.fn(async () => ({ id: 'endpoint-1' })),
+    getEndpointForSession: mocks.lookup,
 }));
 
 vi.mock('../middleware/index.js', () => {
@@ -122,17 +124,25 @@ import { MAX_ARTIFACTS_PER_SESSION, MAX_SESSION_INGEST_AGE_MS } from '../service
 
 type RouteStack = { stack: Array<{ route?: { path: string; methods: Record<string, boolean>; stack: Array<{ handle: Function }> } }> };
 
-async function post(path: string, body: Record<string, unknown>) {
+async function post(
+    path: string, body: Record<string, unknown>,
+    options: { destroyed?: boolean; socket?: { destroyed: boolean }; key?: string } = {},
+) {
     const layer = (router as unknown as RouteStack).stack.find((candidate) => candidate.route?.path === path && candidate.route.methods.post);
     if (!layer?.route) throw new Error(`route ${path} not found`);
     const handler = layer.route.stack[layer.route.stack.length - 1].handle;
     const res = {
+        destroyed: options.destroyed,
+        socket: options.socket,
         statusCode: 200,
         body: undefined as any,
         status(code: number) { this.statusCode = code; return this; },
         json(payload: unknown) { this.body = payload; return this; },
     };
-    await handler({ body, headers: {}, project: { id: 'project-1', teamId: 'team-1' }, ip: '8.8.8.8', socket: {} }, res, () => undefined);
+    // IncomingMessage.destroyed is common after the body has been consumed.
+    const headers = options.key ? { 'idempotency-key': options.key } : {};
+    await handler({ body, headers, project: { id: 'project-1', teamId: 'team-1' },
+        ip: '8.8.8.8', socket: options.socket ?? {}, destroyed: true }, res, () => undefined);
     return res;
 }
 
@@ -195,6 +205,53 @@ describe('presign per-session cap', () => {
         mocks.claimSessionArtifactCapLog.mockResolvedValue(true);
         mocks.registerPendingArtifact.mockResolvedValue({ id: 'artifact-1' });
         mocks.prepareReplayArtifactForUpload.mockResolvedValue({ artifact: { id: 'artifact-1' }, action: 'created', alreadyCompleted: false });
+    });
+
+    it.each(requests)('does no additional presign work if the %s response already closed', async (_, path, body) => {
+        const result = await post(path, body, { destroyed: true, key: 'lost' });
+        expect(result.body).toBeUndefined();
+        expect(mocks.idempotency).not.toHaveBeenCalled();
+        expect(mocks.ensureIngestSession).not.toHaveBeenCalled();
+        expect(mocks.incrementSessionArtifactCount).not.toHaveBeenCalled();
+        expect(mocks.lookup).not.toHaveBeenCalled();
+    });
+
+    it.each(requests)('does not register an unreachable %s URL after the endpoint lookup', async (_, path, body) => {
+        const socket = { destroyed: false };
+        mocks.lookup.mockImplementationOnce(async () => {
+            socket.destroyed = true;
+            return { id: 'endpoint-1' };
+        });
+        const result = await post(path, body, { socket, key: 'lost' });
+        expect(mocks.lookup).toHaveBeenCalledOnce();
+        expect(result.body).toBeUndefined();
+        expect(mocks.registerPendingArtifact).not.toHaveBeenCalled();
+        expect(mocks.prepareReplayArtifactForUpload).not.toHaveBeenCalled();
+        expect(mocks.setIdempotencyStatus).not.toHaveBeenCalled();
+    });
+
+    it.each(requests)('leaves %s retriable if disconnect happens during registration', async (_, path, body) => {
+        const socket = { destroyed: false };
+        const register = path === '/presign' ? mocks.registerPendingArtifact : mocks.prepareReplayArtifactForUpload;
+        register.mockImplementationOnce(async () => {
+            socket.destroyed = true;
+            return path === '/presign' ? { id: 'created' } : { artifact: { id: 'created' }, action: 'created' };
+        });
+        const result = await post(path, body, { socket, key: 'retry' });
+        expect(register).toHaveBeenCalledOnce();
+        expect(result.body).toBeUndefined();
+        expect(mocks.setIdempotencyStatus).not.toHaveBeenCalled();
+
+        const retry = await post(path, body, { key: 'retry' });
+        expect(retry.body.presignedUrl).toEqual(expect.any(String));
+        expect(mocks.setIdempotencyStatus).toHaveBeenCalledExactlyOnceWith('project-1', 'retry', 'processing');
+    });
+
+    it('still records completion after the caller disconnects', async () => {
+        mocks.select.mockReturnValue({ from: () => ({ where: () => ({ limit: async () => [mocks.session] }) }) });
+        const batchId = `batch_${SESSION_ID}_events_3_test`;
+        await post('/batch/complete', { batchId }, { destroyed: true, key: 'complete' });
+        expect(mocks.setIdempotencyStatus).toHaveBeenCalledExactlyOnceWith('project-1', 'complete', 'done', batchId);
     });
 
     const upload = { ...requests[0][2], eventUploadKey: Buffer.alloc(32, 17).toString('base64') };
