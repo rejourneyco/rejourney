@@ -140,7 +140,13 @@ describe('relay storage routing', () => {
         pendingEvent();
         expect((await put(server.baseUrl, 'tiny')).status).toBe(204);
         expect(mocks.upload).toHaveBeenCalledOnce();
-        expect(mocks.store).toHaveBeenCalledWith(expect.objectContaining({ sizeBytes: 4, onlyIfPending: true }));
+        expect(mocks.store).toHaveBeenCalledWith(expect.objectContaining({
+            sizeBytes: 4, onlyIfPending: true,
+            storedEvent: {
+                body: Buffer.from('tiny'), objectKey: 'events.gz', endpointId: 'primary',
+                sessionId: 'session-1', projectId: 'project-1',
+            },
+        }));
         expect(mocks.buffer).not.toHaveBeenCalled();
         expect(mocks.release).toHaveBeenCalledOnce();
     });

@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
     or: vi.fn((...args) => ({ args })),
     sql: vi.fn((strings: TemplateStringsArray, ...values: unknown[]) => ({ strings, values })),
     enqueueArtifactJob: vi.fn(async () => true),
+    enqueueSessionEventRollupJob: vi.fn(),
+    verifyStoredEvent: vi.fn(),
     ensureArtifactFlushJob: vi.fn(async () => true),
     removeArtifactJobIfQueued: vi.fn(async () => undefined),
     db: {
@@ -67,6 +69,14 @@ vi.mock('../logger.js', () => ({
 vi.mock('../db/s3.js', () => ({
     getObjectSizeBytesForArtifact: mocks.getObjectSizeBytesForArtifact,
     inspectArtifactObject: mocks.inspectArtifactObject,
+}));
+
+vi.mock('../services/verifyStoredEvent.js', () => ({
+    canVerifyStoredEvent: (body?: Buffer) => Boolean(body),
+    verifyStoredEvent: mocks.verifyStoredEvent,
+}));
+vi.mock('../services/sessionEventRollupQueue.js', () => ({
+    enqueueSessionEventRollupJob: mocks.enqueueSessionEventRollupJob,
 }));
 
 vi.mock('../services/artifactBullQueue.js', () => ({
@@ -583,6 +593,83 @@ describe('ingestArtifactLifecycle', () => {
             status: 'uploaded',
             sizeBytes: 123,
         });
+    });
+
+    describe('stored event verification', () => {
+        const session = { id: 's', projectId: 'p', status: 'processing' };
+        const source = { projectId: 'p', sessionId: 's', objectKey: 'ev.gz', endpointId: 'primary', body: Buffer.from('data') };
+        const options = { artifactId: 'a', storedEvent: source, sizeBytes: 4, endpointId: 'fallback' };
+        const timing = { startTime: 100, endTime: 120, sizeBytes: 2048 };
+        const startedAt = new Date(90);
+
+        function select(status: string, changed = false) {
+            const artifact = { id: 'a', sessionId: 's', kind: 'events', s3ObjectKey: source.objectKey, endpointId: 'primary', status };
+            queueJoinedSelectResult({ artifact, session, startedAt, clockClamped: false });
+            const set = vi.fn(() => ({
+                where: vi.fn(() => ({ returning: vi.fn(async () => changed ? [] : [{ id: 'a' }]) })),
+            }));
+            mocks.db.update.mockImplementation(() => ({ set }));
+            return set;
+        }
+
+        beforeEach(() => {
+            mocks.db.select.mockReset();
+            mocks.verifyStoredEvent.mockReset().mockResolvedValue(timing);
+            mocks.enqueueSessionEventRollupJob.mockReset().mockResolvedValue(true);
+        });
+
+        it.each(['pending', 'buffered'])('records ready status and rollup together for a %s PUT', async status => {
+            const set = select(status);
+            const result = await markArtifactUploadStored({ ...options, onlyIfPending: status === 'pending' });
+            expect(result).toMatchObject({ ignored: false, queued: true, alreadyCompleted: false });
+            expect(mocks.verifyStoredEvent).toHaveBeenCalledWith(source.body, source.objectKey, startedAt, false, expect.any(Date));
+            expect(set).toHaveBeenCalledOnce();
+            expect(set).toHaveBeenCalledWith({
+                ...timing, status: 'ready', endpointId: 'fallback',
+                readyAt: expect.any(Date), verifiedAt: expect.any(Date),
+                uploadCompletedAt: expect.any(Date), eventRollupRequestedAt: expect.any(Date),
+            });
+            expect(mocks.eq).toHaveBeenCalledWith(mocks.recordingArtifacts.status, status);
+            expect(mocks.eq).toHaveBeenCalledWith(mocks.recordingArtifacts.sessionId, 's');
+            expect(mocks.enqueueSessionEventRollupJob).toHaveBeenCalledWith('s');
+            expect(mocks.enqueueArtifactJob).not.toHaveBeenCalled();
+        });
+
+        it('keeps a durable request if rollup enqueue fails after the object and timing commit', async () => {
+            const set = select('buffered');
+            mocks.enqueueSessionEventRollupJob.mockRejectedValueOnce(new Error('Redis offline'));
+            expect(await markArtifactUploadStored(options)).toMatchObject({ ignored: false, queued: false });
+            expect(set).toHaveBeenCalledWith(expect.objectContaining({ status: 'ready', eventRollupRequestedAt: expect.any(Date) }));
+            expect(mocks.logger.warn).toHaveBeenCalledWith(expect.anything(), 'artifact.stored_event_rollup_deferred');
+            expect(mocks.enqueueArtifactJob).not.toHaveBeenCalled();
+        });
+
+        it('keeps the existing ingest job when the native path cannot verify a PUT', async () => {
+            const set = select('buffered');
+            mocks.verifyStoredEvent.mockResolvedValueOnce(undefined);
+            expect(await markArtifactUploadStored(options)).toMatchObject({ ignored: false, queued: true });
+            expect(set).toHaveBeenCalledWith({ status: 'uploaded', sizeBytes: 4, uploadCompletedAt: expect.any(Date), endpointId: 'fallback' });
+            expect(mocks.enqueueArtifactJob).toHaveBeenCalledOnce();
+            expect(mocks.enqueueSessionEventRollupJob).not.toHaveBeenCalled();
+        });
+
+        it('does not schedule follow-up work if the artifact changed during verification', async () => {
+            select('buffered', true);
+            expect(await markArtifactUploadStored(options)).toMatchObject({ ignored: true, queued: false });
+            expect(mocks.markSessionIngestActivity).not.toHaveBeenCalled();
+            expect(mocks.enqueueArtifactJob).not.toHaveBeenCalled();
+            expect(mocks.enqueueSessionEventRollupJob).not.toHaveBeenCalled();
+        });
+
+        it.each([{ projectId: 'other' }, { sessionId: 'other' }, { endpointId: 'other' }, { objectKey: 'other' }, { body: Buffer.from('other') }])(
+            'rejects mismatched PUT metadata %j', async mismatch => {
+                const set = select('buffered');
+                expect(await markArtifactUploadStored({ ...options, storedEvent: { ...source, ...mismatch } })).toMatchObject({ ignored: true });
+                expect(set).not.toHaveBeenCalled();
+                expect(mocks.verifyStoredEvent).not.toHaveBeenCalled();
+                expect(mocks.enqueueSessionEventRollupJob).not.toHaveBeenCalled();
+            },
+        );
     });
 
     it('marks pending artifacts buffered and enqueues a flush job', async () => {

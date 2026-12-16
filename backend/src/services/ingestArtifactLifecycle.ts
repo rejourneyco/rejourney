@@ -9,6 +9,7 @@ import {
 import { markSessionIngestActivity, reconcileSessionState } from './sessionReconciliation.js';
 import { assertSessionAcceptsNewIngestWork, isSessionIngestImmutable } from './sessionIngestImmutability.js';
 import { ApiError } from '../middleware/errorHandler.js';
+import { canVerifyStoredEvent, verifyStoredEvent, type StoredEventSource } from './verifyStoredEvent.js';
 import {
     enqueueArtifactJob,
     ensureArtifactFlushJob,
@@ -183,10 +184,14 @@ async function getArtifactWithSessionByUploadId(projectId: string, clientUploadI
     return artifactResult;
 }
 
-async function getArtifactWithSessionById(artifactId: string) {
+async function getArtifactWithSessionById(artifactId: string, withClock = false) {
     const [artifactResult] = await db.select({
         artifact: recordingArtifacts,
         session: artifactLifecycleSessionSelection,
+        ...(withClock ? {
+            startedAt: sessions.startedAt,
+            clockClamped: sql<boolean>`coalesce(${sessions.metadata}->'ingestClock'->>'clamped', 'false') <> 'false'`,
+        } : {}),
     })
         .from(recordingArtifacts)
         .innerJoin(sessions, eq(recordingArtifacts.sessionId, sessions.id))
@@ -439,8 +444,11 @@ export async function markArtifactUploadStored(params: {
     onlyIfPending?: boolean;
     expectedObjectKey?: string;
     expectedEndpointId?: string | null;
+    storedEvent?: StoredEventSource & { body: Buffer };
 }) {
-    const artifactResult = await getArtifactWithSessionById(params.artifactId);
+    const source = params.storedEvent;
+    const checkTiming = canVerifyStoredEvent(source?.body);
+    const artifactResult = await getArtifactWithSessionById(params.artifactId, checkTiming);
     if (!artifactResult) {
         logger.warn({ artifactId: params.artifactId }, 'artifact.upload_missing');
         return {
@@ -458,9 +466,20 @@ export async function markArtifactUploadStored(params: {
     )) {
         return { ignored: true, queued: false, alreadyCompleted: false };
     }
+    const expectedStatus = params.onlyIfPending ? 'pending' : 'buffered';
+    if (source && (
+        artifact.kind !== 'events' || artifact.status !== expectedStatus
+        || source.objectKey !== artifact.s3ObjectKey || source.endpointId !== artifact.endpointId
+        || source.projectId !== session.projectId || source.sessionId !== session.id
+        || source.body.length !== params.sizeBytes || isSessionIngestImmutable(session)
+    )) return { ignored: true, queued: false, alreadyCompleted: artifact.status === 'ready' };
+
     const uploadedAt = new Date();
-    const nextStatus = artifact.status === 'ready' ? 'ready' : 'uploaded';
-    const resolvedSizeBytes = params.sizeBytes ?? artifact.sizeBytes ?? artifact.declaredSizeBytes ?? null;
+    const timing = checkTiming && source && !artifact.eventRollupProcessedAt && !artifact.eventRollupRequestedAt
+        ? await verifyStoredEvent(source.body, artifact.s3ObjectKey, artifactResult.startedAt, artifactResult.clockClamped, uploadedAt)
+        : undefined;
+    const nextStatus = timing || artifact.status === 'ready' ? 'ready' : 'uploaded';
+    const resolvedSizeBytes = timing?.sizeBytes ?? params.sizeBytes ?? artifact.sizeBytes ?? artifact.declaredSizeBytes ?? null;
     const resolvedEndpointId = params.endpointId ?? artifact.endpointId ?? null;
 
     const update = db.update(recordingArtifacts)
@@ -469,18 +488,35 @@ export async function markArtifactUploadStored(params: {
             sizeBytes: resolvedSizeBytes,
             endpointId: resolvedEndpointId,
             uploadCompletedAt: artifact.uploadCompletedAt ?? uploadedAt,
+            // Never expose a verified file as ready without the durable
+            // pending-rollup marker used by the recovery sweep.
+            ...(timing ? {
+                verifiedAt: uploadedAt,
+                readyAt: uploadedAt,
+                eventRollupRequestedAt: uploadedAt,
+                startTime: timing.startTime,
+                endTime: timing.endTime,
+            } : {}),
         })
-        .where(params.onlyIfPending
+        .where(params.onlyIfPending || source
             ? and(
                 eq(recordingArtifacts.id, artifact.id),
-                eq(recordingArtifacts.status, 'pending'),
+                eq(recordingArtifacts.status, expectedStatus),
+                ...(source ? [
+                    eq(recordingArtifacts.sessionId, source.sessionId),
+                    eq(recordingArtifacts.kind, 'events'),
+                ] : []),
+                ...(timing ? [
+                    isNull(recordingArtifacts.eventRollupRequestedAt),
+                    isNull(recordingArtifacts.eventRollupProcessedAt),
+                ] : []),
                 eq(recordingArtifacts.s3ObjectKey, artifact.s3ObjectKey),
                 artifact.endpointId == null
                     ? isNull(recordingArtifacts.endpointId)
                     : eq(recordingArtifacts.endpointId, artifact.endpointId),
             )
             : eq(recordingArtifacts.id, artifact.id));
-    if (params.onlyIfPending) {
+    if (params.onlyIfPending || source) {
         const [stored] = await update.returning({ id: recordingArtifacts.id });
         if (!stored) return { ignored: true, queued: false, alreadyCompleted: false };
     } else {
@@ -491,15 +527,28 @@ export async function markArtifactUploadStored(params: {
         await markSessionIngestActivity(session.id, { at: uploadedAt });
     }
 
-    const jobState = nextStatus === 'ready'
-        ? { queued: false, alreadyCompleted: true }
-        : await ensureArtifactProcessingJob(
-            { ...artifact, status: nextStatus, endpointId: resolvedEndpointId },
-            session.projectId,
-        );
+    let jobState: QueueArtifactJobResult;
+    if (timing) {
+        let queued = false;
+        try {
+            const { enqueueSessionEventRollupJob } = await import('./sessionEventRollupQueue.js');
+            queued = await enqueueSessionEventRollupJob(session.id);
+        } catch (err) {
+            logger.warn({ err, artifactId: artifact.id }, 'artifact.stored_event_rollup_deferred');
+        }
+        jobState = { queued, alreadyCompleted: false };
+    } else {
+        jobState = nextStatus === 'ready'
+            ? { queued: false, alreadyCompleted: true }
+            : await ensureArtifactProcessingJob(
+                { ...artifact, status: nextStatus, endpointId: resolvedEndpointId },
+                session.projectId,
+            );
+    }
 
     logger.info({
         event: 'artifact.upload_stored',
+        verifiedOnPut: Boolean(timing),
         replayArtifact: isReplayArtifactKind(artifact.kind),
         projectId: session.projectId,
         sessionId: session.id,

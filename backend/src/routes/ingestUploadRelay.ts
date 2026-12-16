@@ -282,6 +282,13 @@ router.put(
                                 onlyIfPending: true,
                                 expectedObjectKey: artifact.s3ObjectKey,
                                 expectedEndpointId: artifact.endpointId,
+                                storedEvent: smallEvent ? {
+                                    body,
+                                    objectKey: artifact.s3ObjectKey,
+                                    endpointId: artifact.endpointId,
+                                    sessionId: session.id,
+                                    projectId: session.projectId,
+                                } : undefined,
                             });
                             if (state.ignored) {
                                 throw ApiError.conflict('Artifact stopped accepting uploads');
