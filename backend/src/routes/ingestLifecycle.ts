@@ -213,12 +213,7 @@ router.post(
                 .where(eq(sessions.id, session.id));
         }
 
-        const preserveStoredCloseTiming = hasStoredClosedTiming({
-            endedAt: session.endedAt,
-            durationSeconds: session.durationSeconds,
-        });
-
-        if (preserveStoredCloseTiming) {
+        if (session.endedAt && hasStoredClosedTiming(session)) {
             await closeSdkPauseState(session.id, session.endedAt, serverNow);
             invalidateIngestHotPathCaches(session.projectId, session.id);
             log.info({

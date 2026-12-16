@@ -486,13 +486,20 @@ export async function maybeBackfillSessionStartedAt(
     return updated ?? null;
 }
 
+async function readIngestSession(sessionId: string) {
+    const [session] = await db
+        .select(ingestSessionSelection)
+        .from(sessions)
+        .where(eq(sessions.id, sessionId))
+        .limit(1);
+    return session ?? null;
+}
+
 type LifecycleSessionResolution = {
-    session: any;
-    metrics: any;
+    session: NonNullable<Awaited<ReturnType<typeof readIngestSession>>>;
     resolution: 'existing' | 'materialized';
 } | {
     session: null;
-    metrics: null;
     resolution: 'ignored_stale_missing';
 };
 
@@ -502,51 +509,21 @@ export async function resolveLifecycleSession(
     req?: any,
     metadata?: IngestSessionMetadata
 ): Promise<LifecycleSessionResolution> {
-    let [sessionResult] = await db
-        .select({
-            session: ingestSessionSelection,
-            metrics: sessionMetrics,
-        })
-        .from(sessions)
-        .leftJoin(sessionMetrics, eq(sessions.id, sessionMetrics.sessionId))
-        .where(eq(sessions.id, sessionId))
-        .limit(1);
-
-    if ((!sessionResult || sessionResult.session.projectId !== projectId) && isSessionIdFresh(sessionId)) {
+    // Pause and end decisions only depend on the session. End metrics are
+    // merged in SQL against the current values, never against a prior read.
+    const session = await readIngestSession(sessionId);
+    if (session?.projectId === projectId) {
+        return { session, resolution: 'existing' };
+    }
+    if (isSessionIdFresh(sessionId)) {
         const ensured = await ensureIngestSession(projectId, sessionId, req, metadata);
-
-        [sessionResult] = await db
-            .select({
-                session: ingestSessionSelection,
-                metrics: sessionMetrics,
-            })
-            .from(sessions)
-            .leftJoin(sessionMetrics, eq(sessions.id, sessionMetrics.sessionId))
-            .where(eq(sessions.id, ensured.session.id))
-            .limit(1);
-
-        if (sessionResult && sessionResult.session.projectId === projectId) {
-            return {
-                session: sessionResult.session,
-                metrics: sessionResult.metrics,
-                resolution: 'materialized',
-            };
+        // Recheck after materialization so concurrent closure is still visible.
+        const current = await readIngestSession(ensured.session.id);
+        if (current?.projectId === projectId) {
+            return { session: current, resolution: 'materialized' };
         }
     }
-
-    if (!sessionResult || sessionResult.session.projectId !== projectId) {
-        return {
-            session: null,
-            metrics: null,
-            resolution: 'ignored_stale_missing',
-        };
-    }
-
-    return {
-        session: sessionResult.session,
-        metrics: sessionResult.metrics,
-        resolution: 'existing',
-    };
+    return { session: null, resolution: 'ignored_stale_missing' };
 }
 
 export async function ensureIngestSession(
@@ -567,12 +544,7 @@ export async function ensureIngestSession(
     let loadedSessionFromDb = false;
 
     if (!session) {
-        const [fetched] = await db
-            .select(ingestSessionSelection)
-            .from(sessions)
-            .where(eq(sessions.id, sessionId))
-            .limit(1);
-        session = fetched ?? null;
+        session = await readIngestSession(sessionId);
         loadedSessionFromDb = Boolean(session);
     }
 
@@ -605,14 +577,13 @@ export async function ensureIngestSession(
             observeOnly: req?.headers?.['x-rj-observe-only'] === '1' && options?.replayQuotaBillingExhausted !== true,
             replayQuotaBillingExhausted: options?.replayQuotaBillingExhausted === true,
             replayRetentionState: options?.replayQuotaBillingExhausted === true ? 'analytics_only' : 'not_available',
-        }).onConflictDoNothing().returning({ id: sessions.id });
+        }).onConflictDoNothing().returning(ingestSessionSelection);
 
+        // Only the winning insert returns a row. A concurrent writer can win
+        // after our initial miss, so read its row with a fresh statement and
+        // verify ownership below before applying any metadata or side effects.
         created = inserted.length > 0;
-        [session] = await db
-            .select(ingestSessionSelection)
-            .from(sessions)
-            .where(eq(sessions.id, sessionId))
-            .limit(1);
+        session = created ? inserted[0] : await readIngestSession(sessionId);
         loadedSessionFromDb = Boolean(session);
 
         if (!session) {
