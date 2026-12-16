@@ -5,6 +5,7 @@ mod clock_scan;
 mod event_summary;
 mod feature_grid;
 mod geoip;
+mod hierarchy_alignment;
 mod hierarchy_summary;
 mod network_rollup;
 mod research_archive;
@@ -13,6 +14,7 @@ mod web_attention;
 
 pub use attention::compute_mobile_attention_touch_scores;
 pub use attention_grid::score_mobile_attention_grid;
+pub use hierarchy_alignment::summarize_hierarchy_alignment;
 
 use napi::{
     Env, Error, Result, Task,
