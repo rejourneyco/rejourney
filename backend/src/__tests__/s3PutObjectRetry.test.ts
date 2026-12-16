@@ -51,6 +51,8 @@ vi.mock('../db/client.js', () => ({
 }));
 
 vi.mock('../db/schema.js', () => ({
+    recordingArtifacts: { id: 'artifact.id', sessionId: 'artifact.session_id' },
+    sessions: { id: 'sessions.id', projectId: 'sessions.project_id' },
     storageEndpoints: {
         active: 'storage_endpoints.active',
         priority: 'storage_endpoints.priority',
@@ -111,6 +113,7 @@ import {
     S3_PUT_OPERATION_ABORTED_MAX_ATTEMPTS,
     clearEndpointCaches,
     isRetryableS3PutOperationAborted,
+    uploadBytesToS3ForArtifact,
     uploadStreamToS3ForArtifact,
     uploadToS3ForArtifact,
 } from '../db/s3.js';
@@ -176,6 +179,40 @@ describe('S3 PutObject OperationAborted retry', () => {
         expect(result.success).toBe(false);
         expect(mocks.send).toHaveBeenCalledOnce();
         expect(mocks.send.mock.calls[0][0].input.IfNoneMatch).toBe('*');
+    });
+
+    function bufferedEvent(status = 'buffered') {
+        const artifact = { id: 'a', kind: 'events', status, sessionId: 's', s3ObjectKey: 'e.gz', endpointId: mocks.endpoint.id };
+        mocks.db.select.mockImplementationOnce(() => ({
+            from: () => ({ innerJoin: () => ({ where: () => ({ limit: async () => [{ artifact, projectId: 'p' }] }) }) }),
+        }));
+    }
+
+    it('ties verification to the exact buffered row only after a successful event PUT', async () => {
+        bufferedEvent();
+        const bytes = Buffer.from('small batch');
+        const result = await uploadBytesToS3ForArtifact('a', bytes);
+        expect(mocks.send.mock.calls[0][0].input.Body).toBe(bytes);
+        expect(result).toEqual({
+            success: true, endpointId: mocks.endpoint.id,
+            eventSource: { endpointId: mocks.endpoint.id, projectId: 'p', sessionId: 's', objectKey: 'e.gz' },
+        });
+    });
+
+    it('cannot issue a verification receipt for a failed PUT', async () => {
+        bufferedEvent();
+        mocks.send.mockRejectedValueOnce(new Error('storage offline'));
+        const result = await uploadBytesToS3ForArtifact('a', Buffer.from('small batch'));
+        expect(result.success).toBe(false);
+        expect(result.eventSource).toBeUndefined();
+    });
+
+    it.each(['ready', 'uploaded', 'failed', 'pending'])('prevents a late flush overwriting a %s event', async status => {
+        bufferedEvent(status);
+        const result = await uploadBytesToS3ForArtifact('a', Buffer.from('stale'));
+        expect(mocks.send).not.toHaveBeenCalled();
+        expect(result.stale).toBe(true);
+        expect(result.eventSource).toBeUndefined();
     });
 
     it('retries a replayable PutObject conflict and preserves every command input', async () => {

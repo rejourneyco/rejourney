@@ -935,7 +935,13 @@ export async function uploadBytesToS3ForArtifact(
     artifactId: string,
     body: Buffer,
     contentType: string = 'application/octet-stream',
-): Promise<{ success: boolean; endpointId: string; error?: string }> {
+): Promise<{
+    success: boolean;
+    endpointId: string;
+    error?: string;
+    stale?: boolean;
+    eventSource?: import('../services/verifyStoredEvent.js').StoredEventSource;
+}> {
     try {
         const { db } = await import('./client.js');
         const { recordingArtifacts, sessions } = await import('./schema.js');
@@ -957,7 +963,13 @@ export async function uploadBytesToS3ForArtifact(
             };
         }
 
-        return uploadToS3ForArtifact(
+        // A retried flush may run after the event has already been committed.
+        // Avoid overwriting an object whose contents a rollup may have read.
+        if (row.artifact.kind === 'events' && row.artifact.status !== 'buffered') {
+            return { success: false, stale: true, endpointId: row.artifact.endpointId ?? 'unknown' };
+        }
+
+        const result = await uploadToS3ForArtifact(
             row.projectId,
             row.artifact.s3ObjectKey,
             body,
@@ -969,6 +981,16 @@ export async function uploadBytesToS3ForArtifact(
             },
             row.artifact.endpointId,
         );
+        if (!result.success || row.artifact.kind !== 'events') return result;
+        return {
+            ...result,
+            eventSource: {
+                objectKey: row.artifact.s3ObjectKey,
+                endpointId: row.artifact.endpointId,
+                sessionId: row.artifact.sessionId,
+                projectId: row.projectId,
+            },
+        };
     } catch (err) {
         logger.error({ err, artifactId }, 'Failed to upload buffered artifact bytes to S3');
         return {

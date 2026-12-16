@@ -26,16 +26,20 @@ export async function processArtifactFlushJobFromBullMQ(
     }
 
     const uploadResult = await uploadBytesToS3ForArtifact(artifactId, buf);
+    if (uploadResult.stale) return;
     if (!uploadResult.success) {
         throw new Error(uploadResult.error ?? 'Failed to flush buffered artifact to S3');
     }
 
-    await markArtifactUploadStored({
+    const stored = await markArtifactUploadStored({
         artifactId,
         sizeBytes: buf.byteLength,
         contentType: 'application/octet-stream',
         endpointId: uploadResult.endpointId,
+        storedEvent: uploadResult.eventSource ? { ...uploadResult.eventSource, body: buf } : undefined,
     });
+    // A stale PUT must never discard the bytes of a newer upload.
+    if (stored.ignored) return;
     await deleteArtifactBuffer(artifactId);
 
     logger.info({
