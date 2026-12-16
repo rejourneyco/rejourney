@@ -1,4 +1,5 @@
 import { useRevenueImpactData, type RevenueActionState } from './useRevenueImpactData';
+import { useGeneralReads } from './useGeneralReads';
 import { usePanelProximity } from './usePanelProximity';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -41,34 +42,17 @@ import {
 import { Link, useNavigate } from 'react-router';
 import { useSessionData } from '~/shared/providers/SessionContext';
 import {
-    getDashboardOverviewHeavy,
-    getGeoSummary,
-    getGrowthObservability,
-    getGeneralTrends,
-    getActivityPreview,
-    getObservabilityDeepMetrics,
     getRevenueEventPreview,
     REVENUE_USD_TOTAL,
-    getRetentionCohorts,
-    getSessionsPaginated,
-    getUserEngagementTrends,
     configureCustomEventRevenue,
     CustomRevenueEventConfig,
     connectRevenueCatRevenue,
     connectSuperwallRevenue,
     disconnectRevenueSource,
-    GeoSummary,
-    GrowthObservability,
-    GeneralTrends,
-    ActivityPreview,
-    ObservabilityDeepMetrics,
     RevenueOverview,
     RevenueProvider,
-    RetentionCohortRow,
     setRevenueSource,
     syncRevenueSource,
-    TopUserEntry,
-    UserEngagementTrends,
 } from '~/shared/api/client';
 import { DashboardPageHeader } from '~/shared/ui/core/DashboardPageHeader';
 import { DashboardLensControls } from '~/shared/ui/core/DashboardLensControls';
@@ -580,32 +564,14 @@ const GA4Card: React.FC<{
     );
 };
 
-type LoadStatus = 'idle' | 'loading' | 'ready' | 'error';
-type GeneralSectionKey = 'trends' | 'observability' | 'deepMetrics' | 'engagement' | 'geo' | 'retention';
-
-const GENERAL_SECTION_KEYS: GeneralSectionKey[] = [
-    'trends',
-    'observability',
-    'deepMetrics',
-    'engagement',
-    'geo',
-    'retention',
-];
-
-const GENERAL_SECTION_LABELS: Record<GeneralSectionKey, string> = {
-    trends: 'activity trends',
-    observability: 'observability',
-    deepMetrics: 'deep metrics',
-    engagement: 'engagement segments',
-    geo: 'geographic activity',
-    retention: 'retention cohorts',
-};
-
-function buildGeneralSectionStatuses(status: LoadStatus): Record<GeneralSectionKey, LoadStatus> {
-    return GENERAL_SECTION_KEYS.reduce((acc, key) => {
-        acc[key] = status;
-        return acc;
-    }, {} as Record<GeneralSectionKey, LoadStatus>);
+function UnavailableCard({ title, className, retry }: { title: string; className: string; retry: () => void }) {
+    return (
+        <GA4Card title={title} className={className} expandable={false}>
+            <p className="mb-2 text-sm text-[#5f6368]">Couldn’t load this widget.</p>
+            <button type="button" className="text-sm text-[#1a73e8] underline underline-offset-2"
+                aria-label={`Retry ${title}`} onClick={retry}>Retry</button>
+        </GA4Card>
+    );
 }
 
 const GhostBlock: React.FC<{ className?: string }> = ({ className = '' }) => (
@@ -2653,26 +2619,16 @@ export const GeneralOverview: React.FC = () => {
         [selectedProject?.id],
     );
 
-    const [sectionStatus, setSectionStatus] = useState<Record<GeneralSectionKey, LoadStatus>>(
-        () => buildGeneralSectionStatuses('idle'),
-    );
-    const [failedSections, setFailedSections] = useState<string[]>([]);
-    const [isSessionsLoading, setIsSessionsLoading] = useState(false);
-    const [isTopUsersLoading, setIsTopUsersLoading] = useState(false);
-    const [topUsersFromBackend, setTopUsersFromBackend] = useState<TopUserEntry[]>([]);
-    const [trends, setTrends] = useState<GeneralTrends | null>(null);
-    const [preview, setPreview] = useState<(ActivityPreview & { scope: string }) | null>(null);
-    const trendScope = JSON.stringify([selectedProject?.id, timeRange, platform]);
-    const activityPreview = !trends && preview?.scope === trendScope ? preview : null;
+    const {
+        sections, failedSections, retryFailed, trends, activityPreview, overviewObs,
+        deepMetrics, engagementTrends, geoSummary, retentionCohortRows, topUsersFromBackend,
+        sessions, webReferralSessions, isTopUsersSectionLoading, topUsersFailed,
+        isReferralLoading, referralsFailed,
+    } = useGeneralReads({
+        projectId: lensReady ? selectedProject?.id : undefined,
+        timeRange, platform, isDemoMode, refreshVersion: manualRefreshVersion, loadRetention, topUsersNear,
+    });
     const activityDays = trends?.daily ?? activityPreview?.daily;
-    const [overviewObs, setOverviewObs] = useState<GrowthObservability | null>(null);
-    const [deepMetrics, setDeepMetrics] = useState<ObservabilityDeepMetrics | null>(null);
-    const [engagementTrends, setEngagementTrends] = useState<UserEngagementTrends | null>(null);
-    const [geoSummary, setGeoSummary] = useState<GeoSummary | null>(null);
-    const [sessions, setSessions] = useState<RecordingSession[]>([]);
-    const [webReferralSessions, setWebReferralSessions] = useState<RecordingSession[]>([]);
-    const [isReferralLoading, setIsReferralLoading] = useState(false);
-    const [retentionCohortRows, setRetentionCohortRows] = useState<RetentionCohortRow[]>([]);
     const [revenueOverviewCurrency, setRevenueCurrency] = useState<string | null>(REVENUE_USD_TOTAL);
     const [copiedTopUserKey, setCopiedTopUserKey] = useState<string | null>(null);
     const [copiedDocsPrompt, setCopiedDocsPrompt] = useState(false);
@@ -2682,10 +2638,6 @@ export const GeneralOverview: React.FC = () => {
     const [customEventSelectionTouched, setCustomEventSelectionTouched] = useState(false);
     const [customEventSearchQuery, setCustomEventSearchQuery] = useState('');
     const [hydratedCustomEventSelectionKey, setHydratedCustomEventSelectionKey] = useState<string | null>(null);
-    const overviewDataScopeRef = useRef<string | null>(null);
-    const sessionDataScopeRef = useRef<string | null>(null);
-    const topUsersDataScopeRef = useRef<string | null>(null);
-    const referralDataScopeRef = useRef<string | null>(null);
     const [revenueCurrencyProjectId, setRevenueCurrencyProjectId] = useState<string | null>(selectedProject?.id ?? null);
 
     // Reset the currency in the same render as a project switch so the revenue
@@ -2703,287 +2655,6 @@ export const GeneralOverview: React.FC = () => {
         timeRange, currency: revenueOverviewCurrency,
     }, manualRefreshVersion);
     const isRevenueActionLoading = revenueActionState !== null;
-
-    useEffect(() => {
-        if (!lensReady) return;
-        if (!selectedProject?.id) {
-            overviewDataScopeRef.current = null;
-            setSectionStatus(buildGeneralSectionStatuses('idle'));
-            setFailedSections([]);
-            setTrends(null);
-            setOverviewObs(null);
-            setDeepMetrics(null);
-            setEngagementTrends(null);
-            setGeoSummary(null);
-            setRetentionCohortRows([]);
-            return;
-        }
-
-        let isCancelled = false;
-        const normalizedPlatform = platform && platform !== 'all' ? platform : undefined;
-        const observabilityRange = timeRange === 'all' ? undefined : timeRange;
-        const observabilityMode = normalizedPlatform ? 'full' : 'summary';
-        // Keep the previous cards (with their per-section loading state) while a
-        // new time range or platform loads; only a project switch clears them.
-        const dataScope = selectedProject.id;
-        const shouldClearCurrentData = overviewDataScopeRef.current !== dataScope;
-        overviewDataScopeRef.current = dataScope;
-
-        setSectionStatus(buildGeneralSectionStatuses('loading'));
-        setFailedSections([]);
-        if (shouldClearCurrentData) {
-            setTrends(null);
-            setOverviewObs(null);
-            setDeepMetrics(null);
-            setEngagementTrends(null);
-            setGeoSummary(null);
-            setRetentionCohortRows([]);
-        }
-
-        const markReady = (key: GeneralSectionKey) => {
-            setSectionStatus((current) => ({ ...current, [key]: 'ready' }));
-        };
-        const markFailed = (key: GeneralSectionKey) => {
-            const label = GENERAL_SECTION_LABELS[key];
-            setSectionStatus((current) => ({ ...current, [key]: 'error' }));
-            setFailedSections((current) => current.includes(label) ? current : [...current, label]);
-        };
-
-        // Most visits hit the full series cache. A cold, platform-filtered
-        // history can still take minutes, so paint dated counts while it builds.
-        const projectId = selectedProject.id;
-        setTrends(null);
-        setPreview(null);
-        let loaded = false;
-        const timer = !isDemoMode && normalizedPlatform && timeRange === 'all'
-            ? window.setTimeout(() => {
-                if (isCancelled || loaded) return;
-                void getActivityPreview(projectId, normalizedPlatform).then(data => {
-                    if (!isCancelled && !loaded && data.daily.length) setPreview({ ...data, scope: trendScope });
-                }).catch(() => { /* The full request still owns the error state. */ });
-            }, 400)
-            : undefined;
-        getGeneralTrends(projectId, timeRange, normalizedPlatform)
-            .then((data) => {
-                if (isCancelled) return;
-                loaded = true;
-                setPreview(null);
-                setTrends(data || null);
-                markReady('trends');
-            })
-            .catch(() => {
-                if (isCancelled) return;
-                setTrends(null);
-                markFailed('trends');
-            });
-
-        // General only draws custom events from this response. Both modes
-        // read those from the same daily rollup. Full mode also samples
-        // sessions for first-visit metrics that are shown on a different page.
-        getGrowthObservability(selectedProject.id, observabilityRange, 'summary', normalizedPlatform)
-            .then((data) => {
-                if (isCancelled) return;
-                setOverviewObs(data || null);
-                markReady('observability');
-            })
-            .catch(() => {
-                if (isCancelled) return;
-                setOverviewObs(null);
-                markFailed('observability');
-            });
-
-        getObservabilityDeepMetrics(selectedProject.id, observabilityRange, observabilityMode, normalizedPlatform)
-            .then((data) => {
-                if (isCancelled) return;
-                setDeepMetrics(data || null);
-                markReady('deepMetrics');
-            })
-            .catch(() => {
-                if (isCancelled) return;
-                setDeepMetrics(null);
-                markFailed('deepMetrics');
-            });
-
-        getUserEngagementTrends(selectedProject.id, observabilityRange, normalizedPlatform, observabilityMode)
-            .then((data) => {
-                if (isCancelled) return;
-                setEngagementTrends(data || null);
-                markReady('engagement');
-            })
-            .catch(() => {
-                if (isCancelled) return;
-                setEngagementTrends(null);
-                markFailed('engagement');
-            });
-
-        getGeoSummary(selectedProject.id, observabilityRange)
-            .then((data) => {
-                if (isCancelled) return;
-                setGeoSummary(data || null);
-                markReady('geo');
-            })
-            .catch(() => {
-                if (isCancelled) return;
-                setGeoSummary(null);
-                markFailed('geo');
-            });
-
-        return () => {
-            isCancelled = true;
-            if (timer !== undefined) window.clearTimeout(timer);
-        };
-    }, [isDemoMode, lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform, trendScope]);
-
-    useEffect(() => {
-        if (!lensReady || !selectedProject?.id || !loadRetention) return;
-        let isCancelled = false;
-        const normalizedPlatform = platform && platform !== 'all' ? platform : undefined;
-        getRetentionCohorts(selectedProject.id, timeRange, normalizedPlatform)
-            .then((data) => {
-                if (isCancelled) return;
-                setRetentionCohortRows(data?.rows || []);
-                setSectionStatus(current => ({ ...current, retention: 'ready' }));
-            })
-            .catch(() => {
-                if (isCancelled) return;
-                setRetentionCohortRows([]);
-                setSectionStatus(current => ({ ...current, retention: 'error' }));
-                const label = GENERAL_SECTION_LABELS.retention;
-                setFailedSections(current => current.includes(label) ? current : [...current, label]);
-            });
-
-        return () => {
-            isCancelled = true;
-        };
-    }, [loadRetention, lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
-
-    useEffect(() => {
-        if (!lensReady) return;
-        if (!selectedProject?.id) {
-            sessionDataScopeRef.current = null;
-            setSessions([]);
-            setIsSessionsLoading(false);
-            return;
-        }
-
-        let isCancelled = false;
-        const dataScope = selectedProject.id;
-        const shouldClearCurrentData = sessionDataScopeRef.current !== dataScope;
-        sessionDataScopeRef.current = dataScope;
-        setIsSessionsLoading(true);
-        if (shouldClearCurrentData) {
-            setSessions([]);
-        }
-
-        getDashboardOverviewHeavy(selectedProject.id, timeRange, platform, 'sessions')
-            .then((heavyData) => {
-                if (isCancelled) return;
-                setSessions((heavyData.sessions || []) as RecordingSession[]);
-            })
-            .catch(() => {
-                if (isCancelled) return;
-                setSessions([]);
-            })
-            .finally(() => {
-                if (!isCancelled) {
-                    setIsSessionsLoading(false);
-                }
-            });
-
-        return () => {
-            isCancelled = true;
-        };
-    }, [lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
-
-    useEffect(() => {
-        if (!lensReady) return;
-        if (!selectedProject?.id || isDemoMode || !topUsersNear) {
-            topUsersDataScopeRef.current = null;
-            setTopUsersFromBackend([]);
-            setIsTopUsersLoading(false);
-            return;
-        }
-
-        let isCancelled = false;
-        const dataScope = selectedProject.id;
-        const shouldClearCurrentData = topUsersDataScopeRef.current !== dataScope;
-        topUsersDataScopeRef.current = dataScope;
-        setIsTopUsersLoading(true);
-        if (shouldClearCurrentData) {
-            setTopUsersFromBackend([]);
-        }
-
-        getDashboardOverviewHeavy(selectedProject.id, timeRange, platform, 'topUsers')
-            .then((heavyData) => {
-                if (isCancelled) return;
-                setTopUsersFromBackend(heavyData.topUsers || []);
-            })
-            .catch(() => {
-                if (isCancelled) return;
-                setTopUsersFromBackend([]);
-            })
-            .finally(() => {
-                if (!isCancelled) {
-                    setIsTopUsersLoading(false);
-                }
-            });
-
-        return () => {
-            isCancelled = true;
-        };
-    }, [topUsersNear, isDemoMode, lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
-
-    useEffect(() => {
-        if (!lensReady) return;
-        if (!selectedProject?.id) {
-            referralDataScopeRef.current = null;
-            setIsReferralLoading(false);
-            setWebReferralSessions([]);
-            return;
-        }
-        if (platform === 'mobile') {
-            referralDataScopeRef.current = null;
-            setIsReferralLoading(false);
-            setWebReferralSessions([]);
-            return;
-        }
-
-        let isCancelled = false;
-        const dataScope = `${selectedProject.id}:${timeRange}:${platform ?? 'all'}`;
-        const shouldClearCurrentData = referralDataScopeRef.current !== dataScope;
-        referralDataScopeRef.current = dataScope;
-        setIsReferralLoading(true);
-        if (shouldClearCurrentData) {
-            setWebReferralSessions([]);
-        }
-
-        getSessionsPaginated({
-            projectId: selectedProject.id,
-            timeRange,
-            platform: 'web',
-            limit: 200,
-            includeTotal: false,
-            sort: 'date',
-            sortDir: 'desc',
-        })
-            .then((response) => {
-                if (isCancelled) return;
-                setWebReferralSessions((response.sessions || []) as RecordingSession[]);
-            })
-            .catch(() => {
-                if (isCancelled) return;
-                setWebReferralSessions([]);
-            })
-            .finally(() => {
-                if (!isCancelled) {
-                    setIsReferralLoading(false);
-                }
-            });
-
-        return () => {
-            isCancelled = true;
-        };
-    }, [lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
 
     const trendChartData = useMemo<TrendChartRow[]>(() => {
         if (!activityDays?.length) return [];
@@ -3629,25 +3300,15 @@ export const GeneralOverview: React.FC = () => {
         );
     }, [trendChartData, overviewObs, deepMetrics, engagementTrends, geoSummary, referralSummary.total, isMobileLens]);
 
-    const isSectionLoading = useCallback(
-        (key: GeneralSectionKey) => sectionStatus[key] === 'idle' || sectionStatus[key] === 'loading',
-        [sectionStatus],
-    );
-    const isAnyOverviewSectionPending = useMemo(
-        () => GENERAL_SECTION_KEYS.some(key =>
-            (key !== 'retention' || loadRetention) && isSectionLoading(key)),
-        [isSectionLoading, loadRetention],
-    );
-    const areAllOverviewSectionsPending = useMemo(
-        () => GENERAL_SECTION_KEYS.every((key) => sectionStatus[key] === 'idle' || sectionStatus[key] === 'loading'),
-        [sectionStatus],
-    );
-    const isTopUsersSectionLoading = isDemoMode ? isSessionsLoading : !topUsersNear || isTopUsersLoading;
+    const isSectionLoading = (key: keyof typeof sections) =>
+        sections[key].status === 'idle' || sections[key].status === 'loading';
+    const isAnyOverviewSectionPending = !lensReady || Object.values(sections).some(item => item.status === 'loading');
+    const areAllOverviewSectionsPending = Object.values(sections).every(item =>
+        item.status === 'idle' || item.status === 'loading');
     const isRevenueImpactLoading = Boolean(selectedProject?.id) && !isDemoMode && isRevenueLoading && !revenueOverview;
     const isAnyAnalyticsCardLoading = isAnyOverviewSectionPending
         || isReferralLoading
-        || isSessionsLoading
-        || (topUsersNear && isTopUsersSectionLoading)
+        || ((isDemoMode || topUsersNear) && isTopUsersSectionLoading)
         || isRevenueImpactLoading;
     const isTrendsLoading = isSectionLoading('trends') && !activityPreview;
     const isObservabilityLoading = isSectionLoading('observability');
@@ -3674,6 +3335,7 @@ export const GeneralOverview: React.FC = () => {
     const showFullGeneralGhost = Boolean(selectedProject?.id)
         && !isDemoMode
         && !hasLoadedAnyGeneralSurface
+        && !activityPreview
         && !hasPartialIssues
         && areAllOverviewSectionsPending
         && (isRevenueLoading || isAnyAnalyticsCardLoading);
@@ -3703,8 +3365,12 @@ export const GeneralOverview: React.FC = () => {
                 )}
 
                 {partialError && (
-                    <div className="border border-[#f6aea9] bg-[#fce8e6] px-4 py-3 text-sm text-[#a50e0e]">
-                        {partialError}
+                    <div role="status" className="flex flex-wrap items-center justify-between gap-2 border border-[#f6aea9] bg-[#fce8e6] px-4 py-3 text-sm text-[#a50e0e]">
+                        <span>{partialError}</span>
+                        {failedSections.length > 0 && (
+                            <button type="button" className="font-medium underline underline-offset-2"
+                                onClick={retryFailed}>Retry failed analytics</button>
+                        )}
                     </div>
                 )}
 
@@ -3785,6 +3451,8 @@ export const GeneralOverview: React.FC = () => {
                             <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
                                 {isTrendsLoading ? (
                                     <GA4CardGhost title="User activity over time" className="xl:col-span-5" minHeight="210px" />
+                                ) : sections.trends.status === 'error' && !activityPreview ? (
+                                    <UnavailableCard title="User activity over time" className="xl:col-span-5" retry={sections.trends.retry} />
                                 ) : (
                                 <GA4Card title="User activity over time" className="xl:col-span-5">
                                 {activityPreview && (
@@ -3820,7 +3488,9 @@ export const GeneralOverview: React.FC = () => {
                                                 wrapperStyle={VERSION_TOOLTIP_WRAPPER_STYLE}
                                                 content={<VersionAwareChartTooltip releaseMarkers={trendVersionMarkers} />}
                                             />
-                                            <Line type="monotone" dataKey="sessions" stroke="#12b5cb" strokeWidth={1.75} dot={false} name="Sessions" isAnimationActive={false} />
+                                            {!activityPreview && (
+                                                <Line type="monotone" dataKey="sessions" stroke="#12b5cb" strokeWidth={1.75} dot={false} name="Sessions" isAnimationActive={false} />
+                                            )}
                                             <Line type="monotone" dataKey="dau" stroke="#1a73e8" strokeWidth={2} dot={false} name="DAU" isAnimationActive={false} />
                                             <Line type="monotone" dataKey="mau" stroke="#34a853" strokeWidth={1.5} dot={false} name="MAU" isAnimationActive={false} />
                                             {trendVersionMarkers.map((marker, index) => (
@@ -3842,12 +3512,14 @@ export const GeneralOverview: React.FC = () => {
 
                                 {isTrendsLoading ? (
                                     <GA4CardGhost title="Active users snapshot" className="xl:col-span-3" minHeight="210px" rows={3} />
+                                ) : sections.trends.status === 'error' && !activityPreview ? (
+                                    <UnavailableCard title="Active users snapshot" className="xl:col-span-3" retry={sections.trends.retry} />
                                 ) : (
                                 <GA4Card title="Active users snapshot" className="xl:col-span-3">
                                 <div className="mt-1 text-center">
                                     <div className="text-3xl font-normal leading-none tabular-nums text-[#202124]">{formatCompact(activitySummary.latestDau)}</div>
                                     <div className="dashboard-label mt-2">Latest daily active users</div>
-                                    <div className="mt-1 text-xs text-[#5f6368]">Estimated {activeUsersPerMinuteLabel} {activeUsersPerMinuteUnit}/min</div>
+                                    <div className="mt-1 text-xs text-[#5f6368]">{activityPreview ? `Through ${activityPreview.dataCompleteThrough}` : `Estimated ${activeUsersPerMinuteLabel} ${activeUsersPerMinuteUnit}/min`}</div>
                                 </div>
 
                                 <div className="mt-3 h-[80px]">
@@ -3878,6 +3550,8 @@ export const GeneralOverview: React.FC = () => {
                                                 </div>
                                             ))}
                                         </div>
+                                    ) : sections.geo.status === 'error' ? (
+                                        <p className="text-xs text-[#5f6368]">Couldn’t load geographic activity.</p>
                                     ) : topCountries.length > 0 ? topCountries.map((country) => (
                                         <div key={country.country} className="flex justify-between py-0.5 text-xs text-[#3c4043]">
                                             <span>{country.country}</span>
@@ -3939,6 +3613,8 @@ export const GeneralOverview: React.FC = () => {
                                     <div className="flex flex-1 items-center justify-center py-8 text-center text-xs text-[#5f6368]">
                                         Referral sources are only captured for web sessions. Mobile attribution will appear in the appropriate acquisition view.
                                     </div>
+                                ) : referralsFailed ? (
+                                    <p className="text-sm text-[#5f6368]">Couldn’t load referral sources.</p>
                                 ) : isReferralLoading && referralSummary.rows.length === 0 ? (
                                     <div className="space-y-2.5">
                                         {Array.from({ length: 8 }, (_, index) => (
@@ -3989,6 +3665,8 @@ export const GeneralOverview: React.FC = () => {
 
                                 {isTrendsLoading ? (
                                     <GA4CardGhost title="Active users by version" className="xl:col-span-4" minHeight="210px" rows={3} />
+                                ) : sections.trends.status === 'error' && !activityPreview ? (
+                                    <UnavailableCard title="Active users by version" className="xl:col-span-4" retry={sections.trends.retry} />
                                 ) : (
                                 <GA4Card title="Active users by version" className="xl:col-span-4">
                                 <div className="h-[180px]">
@@ -4036,6 +3714,8 @@ export const GeneralOverview: React.FC = () => {
 
                                 {isEngagementLoading ? (
                                     <GA4CardGhost title="User engagement mix" className="xl:col-span-8" minHeight="250px" />
+                                ) : sections.engagement.status === 'error' ? (
+                                    <UnavailableCard title="User engagement mix" className="xl:col-span-8" retry={sections.engagement.retry} />
                                 ) : (
                                 <GA4Card title="User engagement mix" className="xl:col-span-8">
                                 <div className="mb-3 grid grid-cols-2 gap-3 text-left">
@@ -4139,6 +3819,8 @@ export const GeneralOverview: React.FC = () => {
                             <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
                             {isDeepMetricsLoading ? (
                                 <GA4CardGhost title="Stability overview" className="xl:col-span-4" minHeight="120px" rows={3} />
+                            ) : sections.deepMetrics.status === 'error' ? (
+                                <UnavailableCard title="Stability overview" className="xl:col-span-4" retry={sections.deepMetrics.retry} />
                             ) : (
                             <GA4Card title="Stability overview" className="xl:col-span-4">
                                 <div className="-mx-1 overflow-x-auto px-1">
@@ -4184,6 +3866,8 @@ export const GeneralOverview: React.FC = () => {
 
                             {isSectionLoading('trends') ? (
                                 <GA4CardGhost title="Average engagement time per active user" className="xl:col-span-4" minHeight="160px" rows={2} />
+                            ) : sections.trends.status === 'error' ? (
+                                <UnavailableCard title="Average engagement time per active user" className="xl:col-span-4" retry={sections.trends.retry} />
                             ) : (
                             <GA4Card title="Average engagement time per active user" className="xl:col-span-4">
                                 <div className="mb-4 flex flex-wrap items-baseline gap-x-6 gap-y-3">
@@ -4233,6 +3917,8 @@ export const GeneralOverview: React.FC = () => {
 
                             {isTrendsLoading ? (
                                 <GA4CardGhost title="User retention" className="xl:col-span-4" minHeight="210px" rows={2} />
+                            ) : sections.trends.status === 'error' && !activityPreview ? (
+                                <UnavailableCard title="User retention" className="xl:col-span-4" retry={sections.trends.retry} />
                             ) : (
                             <GA4Card title="User retention" className="xl:col-span-4">
                                 <div className="h-[180px]">
@@ -4274,6 +3960,8 @@ export const GeneralOverview: React.FC = () => {
                             <div ref={retentionRef} className="min-w-0 xl:col-span-12">
                             {isRetentionLoading ? (
                                 <GA4CardGhost title="Retention cohorts" className="xl:col-span-12" minHeight="190px" rows={4} />
+                            ) : sections.retention.status === 'error' ? (
+                                <UnavailableCard title="Retention cohorts" className="xl:col-span-12" retry={sections.retention.retry} />
                             ) : (
                             <GA4Card title="Retention cohorts" className="xl:col-span-12">
                                 <div className="mb-2 text-xs text-[#5f6368]">
@@ -4331,6 +4019,8 @@ export const GeneralOverview: React.FC = () => {
                             <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
                             {isObservabilityLoading ? (
                                 <GA4CardGhost title="Custom events" className="xl:col-span-5" minHeight="210px" rows={5} />
+                            ) : sections.observability.status === 'error' ? (
+                                <UnavailableCard title="Custom events" className="xl:col-span-5" retry={sections.observability.retry} />
                             ) : (
                             <GA4Card title="Custom events" className="xl:col-span-5">
                                 {customEvents.length > 0 ? (
@@ -4363,6 +4053,8 @@ export const GeneralOverview: React.FC = () => {
 
                             {isObservabilityLoading ? (
                                 <GA4CardGhost title="Custom event usage over time" className="xl:col-span-7" minHeight="300px" rows={4} />
+                            ) : sections.observability.status === 'error' ? (
+                                <UnavailableCard title="Custom event usage over time" className="xl:col-span-7" retry={sections.observability.retry} />
                             ) : (
                             <GA4Card
                                 title="Custom event usage over time"
@@ -4532,7 +4224,7 @@ export const GeneralOverview: React.FC = () => {
                                     <h2 className="text-[15px] font-medium text-[#202124]">Top users</h2>
                                 </div>
                                 <NeoBadge variant="neutral" size="sm" className="tabular-nums">
-                                    {isTopUsersSectionLoading ? '...' : `${topUsers.length}/20 users`}
+                                    {isTopUsersSectionLoading ? '...' : topUsersFailed ? 'Unavailable' : `${topUsers.length}/20 users`}
                                 </NeoBadge>
                             </div>
 
@@ -4546,6 +4238,8 @@ export const GeneralOverview: React.FC = () => {
                                     <GhostBlock className="mt-2 h-3 w-1/2" />
                                     <GhostBlock className="mt-4 h-12 w-full" />
                                 </div>
+                            ) : topUsersFailed ? (
+                                <p className="text-sm text-[#5f6368]">Couldn’t load top users.</p>
                             ) : topUsers.length === 0 ? (
                                 <EmptyStateCard
                                     title="No top users yet"

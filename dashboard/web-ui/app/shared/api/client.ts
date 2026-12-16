@@ -336,6 +336,8 @@ async function fetchWithCache<T>(endpoint: string, options: RequestInit = {}, ca
         };
         created.promise = fetchJsonWithTransientRetry<T>(endpoint, { ...options, signal: controller.signal })
             .then((data) => {
+                // A late decode from an abandoned request must never replace a newer response.
+                if (controller.signal.aborted) throw getAbortReason(controller.signal);
                 cache.set(key, { data, timestamp: Date.now() });
                 return data;
             })
@@ -3664,7 +3666,7 @@ export async function getApiLatencyByLocation(projectId?: string, timeRange?: st
 /**
  * Get insights trends (for charts)
  */
-export async function getInsightsTrends(projectId?: string, timeRange?: string, platform?: string): Promise<InsightsTrends> {
+export async function getInsightsTrends(projectId?: string, timeRange?: string, platform?: string, signal?: AbortSignal): Promise<InsightsTrends> {
     // Demo mode: return mock data
     if (isDemoMode()) {
         const demoApiData = await loadDemoApiData();
@@ -3679,21 +3681,21 @@ export async function getInsightsTrends(projectId?: string, timeRange?: string, 
     const endpoint = `/api/insights/trends?${params.toString()}`;
     // 2 min cache - KPI cards depend on this, keep warm for snappy tab switching
     const cacheKey = `insights:trends:${projectId || 'all'}:${timeRange || 'all'}:${normalizedPlatform || 'all'}`;
-    return fetchWithCache<InsightsTrends>(endpoint, {}, cacheKey, 120000);
+    return fetchWithCache<InsightsTrends>(endpoint, { signal }, cacheKey, 120000);
 }
 
-export async function getGeneralTrends(projectId: string, timeRange: string, platform?: string): Promise<GeneralTrends> {
+export async function getGeneralTrends(projectId: string, timeRange: string, platform?: string, signal?: AbortSignal): Promise<GeneralTrends> {
     if (isDemoMode() || timeRange !== 'all' || !platform || platform === 'all') {
-        return getInsightsTrends(projectId, timeRange, platform);
+        return getInsightsTrends(projectId, timeRange, platform, signal);
     }
     const params = new URLSearchParams({ projectId, timeRange, platform, view: 'general' });
-    return fetchWithCache<GeneralTrends>(`/api/insights/trends?${params}`, {},
+    return fetchWithCache<GeneralTrends>(`/api/insights/trends?${params}`, { signal },
         `insights:general-trends:${projectId}:all:${platform}`, 120000);
 }
 
-export function getActivityPreview(projectId: string, platform: string): Promise<ActivityPreview> {
+export function getActivityPreview(projectId: string, platform: string, signal?: AbortSignal): Promise<ActivityPreview> {
     const params = new URLSearchParams({ projectId, platform });
-    return fetchWithCache<ActivityPreview>(`/api/insights/activity-snapshots?${params}`, {},
+    return fetchWithCache<ActivityPreview>(`/api/insights/activity-snapshots?${params}`, { signal },
         `insights:activity-snapshots:${projectId}:${platform}`, 120000);
 }
 
@@ -3736,6 +3738,7 @@ export async function getDashboardOverviewHeavy(
     timeRange?: string,
     platform?: string,
     section?: DashboardHeavySection,
+    signal?: AbortSignal,
 ): Promise<DashboardHeavyResponse> {
     const normalizedPlatform = platform && platform !== 'all' ? platform : undefined;
     if (isDemoMode()) {
@@ -3760,7 +3763,10 @@ export async function getDashboardOverviewHeavy(
     if (section) params.set('section', section);
     const endpoint = `/api/overview/general/heavy?${params.toString()}`;
     const cacheKey = `overview:general:heavy:${section || 'all'}:${projectId || 'all'}:${timeRange || 'all'}:${normalizedPlatform || 'all'}`;
-    return fetchWithCache<DashboardHeavyResponse>(endpoint, {}, cacheKey, 60000);
+    const result = await fetchWithCache<DashboardHeavyResponse>(endpoint, { signal }, cacheKey, 60000);
+    // Partial 200 responses must be retryable without flushing unrelated dashboard data.
+    if (result.failedSections?.length && cache.get(cacheKey)?.data === result) cache.delete(cacheKey);
+    return result;
 }
 
 export async function getApiOverview(projectId: string, timeRange?: string, platform?: string): Promise<ApiOverviewResponse> {
@@ -4183,7 +4189,7 @@ export async function updateProjectAlertSettings(
     return response.settings;
 }
 
-export async function getRetentionCohorts(projectId?: string, timeRange?: string, platform?: string): Promise<RetentionCohortsResponse> {
+export async function getRetentionCohorts(projectId?: string, timeRange?: string, platform?: string, signal?: AbortSignal): Promise<RetentionCohortsResponse> {
     if (isDemoMode()) {
         const demoApiData = await loadDemoApiData();
         return demoApiData.demoRetentionCohorts;
@@ -4195,7 +4201,7 @@ export async function getRetentionCohorts(projectId?: string, timeRange?: string
     if (timeRange) params.set('timeRange', timeRange);
     if (normalizedPlatform) params.set('platform', normalizedPlatform);
     const endpoint = `/api/insights/retention-cohorts?${params.toString()}`;
-    return fetchWithCache<RetentionCohortsResponse>(endpoint, {}, endpoint, 120000);
+    return fetchWithCache<RetentionCohortsResponse>(endpoint, { signal }, endpoint, 120000);
 }
 
 /**
@@ -4667,7 +4673,7 @@ export interface GeoRegionalValue {
 /**
  * Get geographic summary for map
  */
-export async function getGeoSummary(projectId?: string, timeRange?: string): Promise<GeoSummary> {
+export async function getGeoSummary(projectId?: string, timeRange?: string, signal?: AbortSignal): Promise<GeoSummary> {
     // Demo mode: return mock data
     if (isDemoMode()) {
         const demoApiData = await loadDemoApiData();
@@ -4679,7 +4685,7 @@ export async function getGeoSummary(projectId?: string, timeRange?: string): Pro
     if (timeRange) params.set('timeRange', timeRange);
     const qs = params.toString() ? `?${params.toString()}` : '';
     const cacheKey = `analytics:geo-summary:${projectId || 'all'}:${timeRange || 'all'}`;
-    const data = await fetchWithCache<GeoSummary>(`/api/analytics/geo-summary${qs}`, {}, cacheKey);
+    const data = await fetchWithCache<GeoSummary>(`/api/analytics/geo-summary${qs}`, { signal }, cacheKey);
     return data;
 }
 
@@ -5163,6 +5169,7 @@ export async function getGrowthObservability(
     timeRange?: string,
     mode: 'full' | 'summary' = 'full',
     platform?: string,
+    signal?: AbortSignal,
 ): Promise<GrowthObservability> {
     // Demo mode: return mock data
     if (isDemoMode()) {
@@ -5178,7 +5185,7 @@ export async function getGrowthObservability(
     if (normalizedPlatform) params.set('platform', normalizedPlatform);
     const qs = params.toString() ? `?${params.toString()}` : '';
     const cacheKey = `analytics:growth-observability:${projectId || 'all'}:${timeRange || 'all'}:${mode}:${normalizedPlatform || 'all'}`;
-    return fetchWithCache<GrowthObservability>(`/api/analytics/growth-observability${qs}`, {}, cacheKey);
+    return fetchWithCache<GrowthObservability>(`/api/analytics/growth-observability${qs}`, { signal }, cacheKey);
 }
 
 // =============================================================================
@@ -5263,6 +5270,7 @@ export async function getObservabilityDeepMetrics(
     timeRange?: string,
     mode: 'full' | 'summary' = 'full',
     platform?: string,
+    signal?: AbortSignal,
 ): Promise<ObservabilityDeepMetrics> {
     if (isDemoMode()) {
         const demoApiData = await loadDemoApiData();
@@ -5277,7 +5285,7 @@ export async function getObservabilityDeepMetrics(
     if (normalizedPlatform) params.set('platform', normalizedPlatform);
     const qs = params.toString() ? `?${params.toString()}` : '';
     const cacheKey = `analytics:observability-deep-metrics:${projectId || 'all'}:${timeRange || 'all'}:${mode}:${normalizedPlatform || 'all'}`;
-    return fetchWithCache<ObservabilityDeepMetrics>(`/api/analytics/observability-deep-metrics${qs}`, {}, cacheKey);
+    return fetchWithCache<ObservabilityDeepMetrics>(`/api/analytics/observability-deep-metrics${qs}`, { signal }, cacheKey);
 }
 
 // =============================================================================
@@ -5305,6 +5313,7 @@ export async function getUserEngagementTrends(
     timeRange?: string,
     platform?: string,
     mode: 'full' | 'summary' = 'full',
+    signal?: AbortSignal,
 ): Promise<UserEngagementTrends> {
     // Demo mode: return mock data
     if (isDemoMode()) {
@@ -5320,7 +5329,7 @@ export async function getUserEngagementTrends(
     if (mode !== 'full') params.set('mode', mode);
     const qs = params.toString() ? `?${params.toString()}` : '';
     const cacheKey = `analytics:user-engagement-trends:${projectId || 'all'}:${timeRange || 'all'}:${normalizedPlatform || 'all'}:${mode}`;
-    return fetchWithCache<UserEngagementTrends>(`/api/analytics/user-engagement-trends${qs}`, {}, cacheKey);
+    return fetchWithCache<UserEngagementTrends>(`/api/analytics/user-engagement-trends${qs}`, { signal }, cacheKey);
 }
 
 // =============================================================================
