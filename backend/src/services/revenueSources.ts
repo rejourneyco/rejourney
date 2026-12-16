@@ -23,7 +23,7 @@ import { encrypt, isEncryptionKeyConfigured, safeDecrypt, safeEncrypt } from './
 import { getUsdRatesByDate, toUsdCents, type UsdRates } from './fxRates.js';
 import { getRedis } from '../db/redis.js';
 import { acquireRedisLease, releaseRedisLease, startRedisLeaseRenewal, type RedisLease } from './redisLease.js';
-import { reconcileCustomEventWindows } from './customEventRevenueWindows.js';
+import { customEventImportLockKey, reconcileCustomEventWindows } from './customEventRevenueWindows.js';
 import { getRecentRevenueRefreshPending, REVENUE_REFRESH_INTERVAL_SECONDS } from './revenueRefreshQueue.js';
 
 // Providers all write into the same generic revenue tables and ClickHouse
@@ -1490,10 +1490,6 @@ async function forgetCustomEventSyncPreview(projectId: string): Promise<void> {
     } catch (err) {
         logger.debug({ err, projectId }, 'Revenue sync preview cache delete failed');
     }
-}
-
-function customEventImportLockKey(projectId: string): string {
-    return `lock:revenue-custom-events:${projectId}`;
 }
 
 async function acquireCustomEventImportLock(projectId: string, waitMs: number): Promise<RedisLease | null> {

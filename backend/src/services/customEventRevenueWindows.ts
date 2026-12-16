@@ -1,3 +1,7 @@
+export function customEventImportLockKey(projectId: string): string {
+    return `lock:revenue-custom-events:${projectId}`;
+}
+
 /**
  * The indexed pass can bring a recent purchase into the ledger while a large
  * scheduled reconciliation is still catching up. Only run one import at a time
