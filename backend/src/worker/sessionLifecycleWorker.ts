@@ -77,6 +77,7 @@ export async function runSessionLifecycleSweep(): Promise<boolean> {
         const reconciled = await reconcileDueSessions(
             SESSION_LIFECYCLE_WORKER.reconcileBatchSize,
             SESSION_LIFECYCLE_WORKER.reconcileMaxBatches,
+            leaseRenewal.signal,
         );
         if (shouldStopBeforeStage('reconcile_due_smart_capture_sessions')) return false;
         const smartCaptureReconciled = await reconcileDueSmartCaptureSessions();

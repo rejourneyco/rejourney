@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
+import { createPgliteHarness, type PgliteHarness } from './helpers/pgliteHarness.js';
 
 /**
  * reconcileSessionState wiring for two ingest write-path changes:
@@ -8,6 +11,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
     session: null as any,
+    findDue: vi.fn(),
+    lookup: vi.fn(),
     sessionUpdates: [] as Record<string, unknown>[],
     selectedTables: [] as string[],
     getCachedProjectSettings: null as any,
@@ -19,13 +24,19 @@ vi.mock('../db/client.js', async () => {
     const schema = await import('../db/schema.js');
     const { getTableName } = await import('drizzle-orm');
     const db = {
+        execute: state.findDue,
         select: () => ({
             from: (table: any) => {
                 const name = getTableName(table);
                 state.selectedTables.push(name);
                 const rows = name === 'sessions' ? [state.session] : name === 'session_metrics' ? [{ sessionId: state.session.id }] : [];
                 const chain: any = {};
-                chain.where = () => chain;
+                chain.where = (query: SQL) => {
+                    if (name === 'sessions' && state.lookup.getMockImplementation()) {
+                        return { limit: () => state.lookup(query) };
+                    }
+                    return chain;
+                };
                 chain.limit = async () => rows;
                 return chain;
             },
@@ -116,6 +127,7 @@ vi.mock('../services/researchLakeV2Lifecycle.js', () => ({
 
 import {
     SESSION_FINALIZE_IDLE_MS,
+    reconcileDueSessions,
     reconcileSessionState,
 } from '../services/sessionReconciliation.js';
 import { SESSION_LIVE_INGEST_WINDOW_MS } from '../services/sessionEvidence.js';
@@ -156,6 +168,106 @@ function seedSession(lastIngestAgeMs: number, overrides: Record<string, unknown>
         ...overrides,
     };
 }
+
+describe('two-batch session reconciliation', () => {
+    const dialect = new PgDialect();
+    let pg: PgliteHarness;
+    const selected: string[] = [];
+    const scans: string[][] = [];
+    beforeAll(async () => {
+        pg = await createPgliteHarness({ tables: 'all' });
+    });
+    afterAll(async () => { await pg.close(); });
+
+    beforeEach(async () => {
+        await pg.client.exec(`UPDATE sessions SET status='processing',
+            replay_available=false, last_ingest_activity_at=now()-interval '10 minutes'`);
+        scans.length = 0;
+        selected.length = 0;
+        state.findDue.mockReset();
+        state.lookup.mockReset();
+        state.findDue.mockImplementation(async (query: SQL) => {
+            const result = await pg.db.execute(query);
+            scans.push(result.rows.map(row => String(row.id)));
+            return result;
+        });
+        // Exercise the real eligibility SQL. Simulate the downstream work
+        // by marking each chosen session ready at its normal lookup.
+        state.lookup.mockImplementation(async (query: SQL) => {
+            const [id] = dialect.sqlToQuery(query).params;
+            selected.push(String(id));
+            await pg.client.query("UPDATE sessions SET status='ready' WHERE id=$1", [id]);
+            return [];
+        });
+    });
+    afterEach(() => { state.lookup.mockReset(); });
+
+    it('rechecks both batches and the original ordering through the primary key', async () => {
+        expect(await reconcileDueSessions(2, 2)).toBe(4);
+        const [a, b, c] = pg.seed.teamA.sessionIds;
+        const [d] = pg.seed.teamB.sessionIds;
+        expect(scans).toEqual([[a, b, c, d], [c, d]]);
+        expect(selected).toEqual([a, b, c, d]);
+        const second = dialect.sqlToQuery(state.findDue.mock.calls[1][0] as SQL);
+        expect(second.sql).toContain('s.id in (');
+        expect(second.params).toEqual(expect.arrayContaining([a, b, c, d]));
+    });
+
+    it('fills a short recheck after a concurrent upload reactivates a session', async () => {
+        const [a, b, c] = pg.seed.teamA.sessionIds;
+        const [d, e] = pg.seed.teamB.sessionIds;
+        state.lookup.mockImplementationOnce(async () => {
+            selected.push(a);
+            await pg.client.query("UPDATE sessions SET status='ready' WHERE id=$1", [a]);
+            await pg.client.query("UPDATE sessions SET last_ingest_activity_at=now() WHERE id=$1", [c]);
+            return [];
+        });
+        expect(await reconcileDueSessions(2, 2)).toBe(4);
+        expect(scans).toEqual([[a, b, c, d], [d], [d, e]]);
+        expect(selected).toEqual([a, b, d, e]);
+    });
+
+    it('uses the original second search if the first query cannot fill both batches', async () => {
+        expect(await reconcileDueSessions(3, 2)).toBe(5);
+        expect(scans.map(rows => rows.length)).toEqual([5, 2]);
+        expect(new Set(selected).size).toBe(5);
+        const second = dialect.sqlToQuery(state.findDue.mock.calls[1][0] as SQL);
+        expect(second.sql).not.toContain('s.id in (');
+    });
+
+    it('does no work with no eligible sessions', async () => {
+        await pg.client.exec("UPDATE sessions SET status='completed'");
+        expect(await reconcileDueSessions(2, 2)).toBe(0);
+        expect(scans).toEqual([[]]);
+        expect(selected).toEqual([]);
+    });
+
+    it('keeps an unfinished session ahead of later sessions on the second pass', async () => {
+        const [a, b, c] = pg.seed.teamA.sessionIds;
+        state.lookup.mockImplementationOnce(async () => { selected.push(a); return []; });
+        expect(await reconcileDueSessions(2, 2)).toBe(4);
+        expect(selected).toEqual([a, b, a, c]);
+    });
+
+    it('retains the original selection for a single batch and backfills', async () => {
+        expect(await reconcileDueSessions(2, 1)).toBe(2);
+        expect(await reconcileDueSessions(2, 20)).toBe(3);
+        expect(scans.map(rows => rows.length)).toEqual([2, 2, 1]);
+        expect(new Set(selected).size).toBe(5);
+    });
+
+    it('stops before the next session after the lease is lost', async () => {
+        const controller = new AbortController();
+        state.lookup.mockImplementationOnce(async () => {
+            controller.abort();
+            return [];
+        });
+        expect(await reconcileDueSessions(2, 2, controller.signal)).toBe(1);
+        expect(state.lookup).toHaveBeenCalledTimes(1);
+        expect(await reconcileDueSessions(2, 2, controller.signal)).toBe(0);
+        expect(state.findDue).toHaveBeenCalledTimes(1);
+    });
+});
 
 describe('reconcileSessionState', () => {
     beforeEach(() => {

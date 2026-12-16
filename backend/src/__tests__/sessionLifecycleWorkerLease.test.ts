@@ -115,7 +115,7 @@ describe('session lifecycle sweep lease', () => {
         expect(abandonExpiredPendingArtifactsMock).toHaveBeenCalledWith(100);
         expect(queueRecoverableArtifactsMock).toHaveBeenCalledWith(100);
         expect(queuePendingSessionEventRollupsMock).toHaveBeenCalledWith(100);
-        expect(reconcileDueSessionsMock).toHaveBeenCalled();
+        expect(reconcileDueSessionsMock).toHaveBeenCalledWith(500, 2, leaseRenewalControllerRef.current?.signal);
         expect(reconcileDueSmartCaptureSessionsMock).toHaveBeenCalled();
         expect(startRedisLeaseRenewalMock).toHaveBeenCalledWith(
             expect.any(Object),
