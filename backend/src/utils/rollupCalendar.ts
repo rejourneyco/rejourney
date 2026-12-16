@@ -20,3 +20,18 @@ export function calendarDateKeys(first: string, last: string): string[] {
     }
     return keys;
 }
+
+// Bad device clocks can put a single session decades before a project existed.
+// Preserve observed rows but don't fabricate a zero for every day before launch.
+export function trendCalendarStart(first: string, created: string | undefined): string {
+    return created && created > first ? created : first;
+}
+
+/** Only a continuous suffix is safe to omit from fallback identity calculations.
+ * A missing day can need identities from all of the preceding 29 days. */
+export function snapshotSuffix(dates: ReadonlySet<string>, through: string): string | undefined {
+    if (!dates.has(through)) return undefined;
+    let day = Date.parse(through + 'T00:00:00Z');
+    while (dates.has(new Date(day - DAY_MS).toISOString().slice(0, 10))) day -= DAY_MS;
+    return new Date(day).toISOString().slice(0, 10);
+}

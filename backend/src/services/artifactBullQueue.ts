@@ -353,9 +353,9 @@ export function createArtifactBullWorker<T = ArtifactJobData>(
         },
     );
 
-    if (queueName === REPLAY_QUEUE_NAME || queueName === SESSION_EFFECTS_QUEUE_NAME) {
-        recoverQueueWorker(worker);
-    }
+    // Redis memory rejection can stop any fetch loop, including flush,
+    // event rollup and the single revenue refresh consumer.
+    recoverQueueWorker(worker);
 
     worker.on('error', (err: Error) => {
         logger.error({ err, queueName }, 'bullmq.worker_error');

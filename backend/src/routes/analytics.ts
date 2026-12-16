@@ -1,3 +1,4 @@
+import { readSeries } from '../services/dashboardSeries.js';
 /**
  * Analytics Routes
  *
@@ -772,153 +773,145 @@ router.get(
 
         // Build cache key (v3: rollup-backed geo for non-24h windows)
         const cacheKey = `analytics:geo:v3:${productRollupSourceKey()}:${projectIds.sort().join(',')}:${timeRange || 'all'}:through:${await getLastRolledUpDate()}`;
-        const cached = await readRefreshableCache(req, cacheKey);
-        if (cached) {
-            res.json(JSON.parse(cached));
-            return;
-        }
-
-        // Build time filter (rolling window lower bound)
-        let startedAfter: Date | undefined;
-        if (timeRange && timeRange !== 'all' && timeRange !== 'max') {
-            const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
-            if (days) {
-                startedAfter = new Date();
-                startedAfter.setDate(startedAfter.getDate() - days);
-            }
-        }
-
-        const tr = typeof timeRange === 'string' ? timeRange : undefined;
-
-        // Last 24h: single SQL aggregate on sessions (one scan, no row materialization in app).
-        if (tr === '24h') {
-            const conditions = [inArray(sessions.projectId, projectIds)];
-            if (startedAfter) {
-                conditions.push(gte(sessions.startedAt, startedAfter));
+        const allTime = !timeRange || timeRange === 'all' || timeRange === 'max';
+        const payload = await readSeries(req, cacheKey, allTime, async () => {
+            // Build time filter (rolling window lower bound)
+            let startedAfter: Date | undefined;
+            if (timeRange && timeRange !== 'all' && timeRange !== 'max') {
+                const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
+                if (days) {
+                    startedAfter = new Date();
+                    startedAfter.setDate(startedAfter.getDate() - days);
+                }
             }
 
-            const geoAgg = await db
-                .select({
-                    country: sessions.geoCountry,
-                    city: sessions.geoCity,
-                    count: sql<number>`count(*)`,
-                    latitude: sql<number>`min(${sessions.geoLatitude})`,
-                    longitude: sql<number>`min(${sessions.geoLongitude})`,
-                })
-                .from(sessions)
-                .where(and(...conditions))
-                .groupBy(sessions.geoCountry, sessions.geoCity);
+            const tr = typeof timeRange === 'string' ? timeRange : undefined;
+
+            // Last 24h: single SQL aggregate on sessions (one scan, no row materialization in app).
+            if (tr === '24h') {
+                const conditions = [inArray(sessions.projectId, projectIds)];
+                if (startedAfter) {
+                    conditions.push(gte(sessions.startedAt, startedAfter));
+                }
+
+                const geoAgg = await db
+                    .select({
+                        country: sessions.geoCountry,
+                        city: sessions.geoCity,
+                        count: sql<number>`count(*)`,
+                        latitude: sql<number>`min(${sessions.geoLatitude})`,
+                        longitude: sql<number>`min(${sessions.geoLongitude})`,
+                    })
+                    .from(sessions)
+                    .where(and(...conditions))
+                    .groupBy(sessions.geoCountry, sessions.geoCity);
+
+                const countryMap: Record<string, GeoCountryMapEntry> = {};
+
+                for (const row of geoAgg) {
+                    if (!row.country) continue;
+
+                    if (!countryMap[row.country]) {
+                        countryMap[row.country] = {
+                            count: 0,
+                            cities: {},
+                            lat: row.latitude ?? undefined,
+                            lng: row.longitude ?? undefined,
+                        };
+                    }
+                    countryMap[row.country].count += Number(row.count);
+
+                    if (row.city) {
+                        countryMap[row.country].cities[row.city] = {
+                            count: Number(row.count),
+                            lat: row.latitude ?? undefined,
+                            lng: row.longitude ?? undefined,
+                        };
+                    }
+                }
+
+                return buildGeoSummaryFromCountryMap(countryMap);
+            }
+
+            // Broader ranges: merge ClickHouse daily country rollups (O(days)) + tail sessions after last rollup day.
+            const lastRolledUpDate = await getLastRolledUpDate();
+
+            let startDateStr: string | undefined;
+            if (timeRange && timeRange !== 'all' && timeRange !== 'max') {
+                const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
+                if (days) {
+                    const start = new Date();
+                    start.setDate(start.getDate() - days);
+                    startDateStr = start.toISOString().split('T')[0];
+                }
+            }
+
+            const dailyRows = await readProductDailyRollupRows({
+                projectIds,
+                startDate: startDateStr,
+                endDate: lastRolledUpDate,
+            });
+
+            const rollupCountryCounts = mergeGeoCountryCountsFromDailyRows(dailyRows);
 
             const countryMap: Record<string, GeoCountryMapEntry> = {};
+            for (const [country, cnt] of Object.entries(rollupCountryCounts)) {
+                countryMap[country] = {
+                    count: cnt,
+                    cities: {},
+                    lat: undefined,
+                    lng: undefined,
+                };
+            }
 
-            for (const row of geoAgg) {
-                if (!row.country) continue;
+            const tailDateStr = addCalendarDaysUtc(lastRolledUpDate, 1);
+            const tailStart = new Date(`${tailDateStr}T00:00:00.000Z`);
+            if (Date.now() >= tailStart.getTime()) {
+                const lowerBound = startedAfter && startedAfter.getTime() > tailStart.getTime() ? startedAfter : tailStart;
+                const tailConditions = [inArray(sessions.projectId, projectIds), gte(sessions.startedAt, lowerBound)];
 
-                if (!countryMap[row.country]) {
-                    countryMap[row.country] = {
-                        count: 0,
-                        cities: {},
-                        lat: row.latitude ?? undefined,
-                        lng: row.longitude ?? undefined,
-                    };
-                }
-                countryMap[row.country].count += Number(row.count);
+                const tailAgg = await db
+                    .select({
+                        country: sessions.geoCountry,
+                        city: sessions.geoCity,
+                        count: sql<number>`count(*)`,
+                        latitude: sql<number>`min(${sessions.geoLatitude})`,
+                        longitude: sql<number>`min(${sessions.geoLongitude})`,
+                    })
+                    .from(sessions)
+                    .where(and(...tailConditions))
+                    .groupBy(sessions.geoCountry, sessions.geoCity);
 
-                if (row.city) {
-                    countryMap[row.country].cities[row.city] = {
-                        count: Number(row.count),
-                        lat: row.latitude ?? undefined,
-                        lng: row.longitude ?? undefined,
-                    };
+                for (const row of tailAgg) {
+                    if (!row.country) continue;
+                    const c = row.country;
+
+                    if (!countryMap[c]) {
+                        countryMap[c] = {
+                            count: 0,
+                            cities: {},
+                            lat: row.latitude ?? undefined,
+                            lng: row.longitude ?? undefined,
+                        };
+                    }
+                    countryMap[c].count += Number(row.count);
+                    if (row.latitude != null && countryMap[c].lat === undefined) {
+                        countryMap[c].lat = row.latitude ?? undefined;
+                        countryMap[c].lng = row.longitude ?? undefined;
+                    }
+                    if (row.city) {
+                        countryMap[c].cities[row.city] = {
+                            count: Number(row.count),
+                            lat: row.latitude ?? undefined,
+                            lng: row.longitude ?? undefined,
+                        };
+                    }
                 }
             }
 
-            const result = buildGeoSummaryFromCountryMap(countryMap);
-            await redis.set(cacheKey, JSON.stringify(result), 'EX', CACHE_TTL);
-            res.json(result);
-            return;
-        }
-
-        // Broader ranges: merge ClickHouse daily country rollups (O(days)) + tail sessions after last rollup day.
-        const lastRolledUpDate = await getLastRolledUpDate();
-
-        let startDateStr: string | undefined;
-        if (timeRange && timeRange !== 'all' && timeRange !== 'max') {
-            const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
-            if (days) {
-                const start = new Date();
-                start.setDate(start.getDate() - days);
-                startDateStr = start.toISOString().split('T')[0];
-            }
-        }
-
-        const dailyRows = await readProductDailyRollupRows({
-            projectIds,
-            startDate: startDateStr,
-            endDate: lastRolledUpDate,
+            return buildGeoSummaryFromCountryMap(countryMap);
         });
-
-        const rollupCountryCounts = mergeGeoCountryCountsFromDailyRows(dailyRows);
-
-        const countryMap: Record<string, GeoCountryMapEntry> = {};
-        for (const [country, cnt] of Object.entries(rollupCountryCounts)) {
-            countryMap[country] = {
-                count: cnt,
-                cities: {},
-                lat: undefined,
-                lng: undefined,
-            };
-        }
-
-        const tailDateStr = addCalendarDaysUtc(lastRolledUpDate, 1);
-        const tailStart = new Date(`${tailDateStr}T00:00:00.000Z`);
-        if (Date.now() >= tailStart.getTime()) {
-            const lowerBound = startedAfter && startedAfter.getTime() > tailStart.getTime() ? startedAfter : tailStart;
-            const tailConditions = [inArray(sessions.projectId, projectIds), gte(sessions.startedAt, lowerBound)];
-
-            const tailAgg = await db
-                .select({
-                    country: sessions.geoCountry,
-                    city: sessions.geoCity,
-                    count: sql<number>`count(*)`,
-                    latitude: sql<number>`min(${sessions.geoLatitude})`,
-                    longitude: sql<number>`min(${sessions.geoLongitude})`,
-                })
-                .from(sessions)
-                .where(and(...tailConditions))
-                .groupBy(sessions.geoCountry, sessions.geoCity);
-
-            for (const row of tailAgg) {
-                if (!row.country) continue;
-                const c = row.country;
-
-                if (!countryMap[c]) {
-                    countryMap[c] = {
-                        count: 0,
-                        cities: {},
-                        lat: row.latitude ?? undefined,
-                        lng: row.longitude ?? undefined,
-                    };
-                }
-                countryMap[c].count += Number(row.count);
-                if (row.latitude != null && countryMap[c].lat === undefined) {
-                    countryMap[c].lat = row.latitude ?? undefined;
-                    countryMap[c].lng = row.longitude ?? undefined;
-                }
-                if (row.city) {
-                    countryMap[c].cities[row.city] = {
-                        count: Number(row.count),
-                        lat: row.latitude ?? undefined,
-                        lng: row.longitude ?? undefined,
-                    };
-                }
-            }
-        }
-
-        const result = buildGeoSummaryFromCountryMap(countryMap);
-
-        await redis.set(cacheKey, JSON.stringify(result), 'EX', CACHE_TTL);
-        res.json(result);
+        res.json(JSON.parse(payload));
     }),
 );
 
@@ -3981,577 +3974,569 @@ router.get(
         const responseMode = req.query.mode === 'summary' ? 'summary' : 'full';
         const deepMetricsPlatform = typeof req.query.platform === 'string' && req.query.platform !== 'all' ? req.query.platform : undefined;
         const cacheKey = `analytics:observability-deep-metrics:v2:${productRollupSourceKey()}:${projectIds.sort().join(',')}:${timeRange || 'all'}:${responseMode}:${deepMetricsPlatform || 'all'}:through:${await getLastRolledUpDate()}`;
-        const cached = await readRefreshableCache(req, cacheKey);
-        if (cached) {
-            res.json(JSON.parse(cached));
-            return;
-        }
-
-        // Time filter
-        let startedAfter: Date | undefined;
-        if (timeRange && typeof timeRange === 'string') {
-            const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
-            if (days) {
-                startedAfter = new Date();
-                startedAfter.setDate(startedAfter.getDate() - days);
-            }
-        }
-
-        if (responseMode === 'summary') {
-            const lastRolledUpDate = await getLastRolledUpDate();
-
-            const [allTimeRows, dailyRows] = await Promise.all([
-                readProductAllTimeRollupRows({ projectIds }),
-                readProductDailyRollupRows({
-                    projectIds,
-                    startDate: startedAfter?.toISOString().split('T')[0],
-                    endDate: lastRolledUpDate,
-                }),
-            ]);
-
-            const totalSessionsFromAllTime = allTimeRows.reduce((sum, row) => sum + Number(row.totalSessions || 0), 0);
-            const totalSessionsFromDaily = dailyRows.reduce((sum, row) => sum + Number(row.totalSessions || 0), 0);
-            const totalSessions = timeRange && timeRange !== 'all' ? totalSessionsFromDaily : totalSessionsFromAllTime;
-            const totalErrors =
-                timeRange && timeRange !== 'all'
-                    ? dailyRows.reduce((sum, row) => sum + Number(row.totalErrors || 0), 0)
-                    : allTimeRows.reduce((sum, row) => sum + Number(row.totalErrors || 0), 0);
-            const totalCrashes = dailyRows.reduce((sum, row) => sum + Number(row.totalCrashes || 0), 0);
-            const totalAnrs = dailyRows.reduce((sum, row) => sum + Number(row.totalAnrs || 0), 0);
-            const totalRageTaps =
-                timeRange && timeRange !== 'all'
-                    ? dailyRows.reduce((sum, row) => sum + Number(row.totalRageTaps || 0), 0)
-                    : allTimeRows.reduce((sum, row) => sum + Number(row.totalRageTaps || 0), 0);
-            const weightedApiErrorRate =
-                allTimeRows.length > 0 ? allTimeRows.reduce((sum, row) => sum + Number(row.avgApiErrorRate || 0), 0) / allTimeRows.length : 0;
-            const totalUsers =
-                timeRange && timeRange !== 'all'
-                    ? Math.max(0, ...dailyRows.map((row) => Number(row.uniqueUserCount || 0)))
-                    : allTimeRows.reduce((sum, row) => sum + Number(row.totalUsers || 0), 0);
-            const aggregatedPlatformCounts: Record<string, number> = {};
-            for (const row of allTimeRows) {
-                for (const [platform, count] of Object.entries(row.platformBreakdown || {})) {
-                    aggregatedPlatformCounts[platform] = (aggregatedPlatformCounts[platform] || 0) + count;
+        const payload = await readSeries(req, cacheKey, !timeRange || timeRange === 'all', async () => {
+            // Time filter
+            let startedAfter: Date | undefined;
+            if (timeRange && typeof timeRange === 'string') {
+                const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
+                if (days) {
+                    startedAfter = new Date();
+                    startedAfter.setDate(startedAfter.getDate() - days);
                 }
             }
+
+            if (responseMode === 'summary') {
+                const lastRolledUpDate = await getLastRolledUpDate();
+
+                const [allTimeRows, dailyRows] = await Promise.all([
+                    readProductAllTimeRollupRows({ projectIds }),
+                    readProductDailyRollupRows({
+                        projectIds,
+                        startDate: startedAfter?.toISOString().split('T')[0],
+                        endDate: lastRolledUpDate,
+                    }),
+                ]);
+
+                const totalSessionsFromAllTime = allTimeRows.reduce((sum, row) => sum + Number(row.totalSessions || 0), 0);
+                const totalSessionsFromDaily = dailyRows.reduce((sum, row) => sum + Number(row.totalSessions || 0), 0);
+                const totalSessions = timeRange && timeRange !== 'all' ? totalSessionsFromDaily : totalSessionsFromAllTime;
+                const totalErrors =
+                    timeRange && timeRange !== 'all'
+                        ? dailyRows.reduce((sum, row) => sum + Number(row.totalErrors || 0), 0)
+                        : allTimeRows.reduce((sum, row) => sum + Number(row.totalErrors || 0), 0);
+                const totalCrashes = dailyRows.reduce((sum, row) => sum + Number(row.totalCrashes || 0), 0);
+                const totalAnrs = dailyRows.reduce((sum, row) => sum + Number(row.totalAnrs || 0), 0);
+                const totalRageTaps =
+                    timeRange && timeRange !== 'all'
+                        ? dailyRows.reduce((sum, row) => sum + Number(row.totalRageTaps || 0), 0)
+                        : allTimeRows.reduce((sum, row) => sum + Number(row.totalRageTaps || 0), 0);
+                const weightedApiErrorRate =
+                    allTimeRows.length > 0 ? allTimeRows.reduce((sum, row) => sum + Number(row.avgApiErrorRate || 0), 0) / allTimeRows.length : 0;
+                const totalUsers =
+                    timeRange && timeRange !== 'all'
+                        ? Math.max(0, ...dailyRows.map((row) => Number(row.uniqueUserCount || 0)))
+                        : allTimeRows.reduce((sum, row) => sum + Number(row.totalUsers || 0), 0);
+                const aggregatedPlatformCounts: Record<string, number> = {};
+                for (const row of allTimeRows) {
+                    for (const [platform, count] of Object.entries(row.platformBreakdown || {})) {
+                        aggregatedPlatformCounts[platform] = (aggregatedPlatformCounts[platform] || 0) + count;
+                    }
+                }
+
+                const result = {
+                    dataWindow: {
+                        totalSessions,
+                        analyzedSessions: totalSessions,
+                        sampled: false,
+                        visualReplayCoverageRate: 0,
+                        analyticsCoverageRate: totalSessions > 0 ? 100 : 0,
+                    },
+                    reliability: {
+                        crashFreeSessionRate: totalSessions > 0 ? toPercent(Math.max(0, totalSessions - totalCrashes), totalSessions, 2) : 0,
+                        anrFreeSessionRate: totalSessions > 0 ? toPercent(Math.max(0, totalSessions - totalAnrs), totalSessions, 2) : 0,
+                        errorFreeSessionRate: totalSessions > 0 ? toPercent(Math.max(0, totalSessions - totalErrors), totalSessions, 2) : 0,
+                        frustrationFreeSessionRate: totalSessions > 0 ? toPercent(Math.max(0, totalSessions - totalRageTaps), totalSessions, 2) : 0,
+                        degradedSessionRate: totalSessions > 0 ? toPercent(totalCrashes + totalAnrs + totalErrors + totalRageTaps, totalSessions, 2) : 0,
+                        apiFailureRate: Number((weightedApiErrorRate * 100).toFixed(2)),
+                        platformBreakdown: Object.entries(aggregatedPlatformCounts).map(([platform, sessionsForPlatform]) => ({
+                            platform,
+                            crashFreeSessionRate: toPercent(Math.max(0, sessionsForPlatform - totalCrashes), Math.max(1, sessionsForPlatform), 2),
+                            anrFreeSessionRate: toPercent(Math.max(0, sessionsForPlatform - totalAnrs), Math.max(1, sessionsForPlatform), 2),
+                        })),
+                    },
+                    performance: {
+                        apiApdex: null,
+                        p50ApiResponseMs: null,
+                        p95ApiResponseMs: null,
+                        p99ApiResponseMs: null,
+                        slowApiSessionRate: 0,
+                        p50StartupMs: null,
+                        p95StartupMs: null,
+                        slowStartupRate: 0,
+                    },
+                    impact: {
+                        uniqueUsers: totalUsers,
+                        affectedUsers: 0,
+                        affectedUserRate: 0,
+                        issueReoccurrenceRate: 0,
+                    },
+                    ingestHealth: {
+                        sdkUploadSuccessRate: null,
+                        sessionsWithUploadFailures: 0,
+                        sessionsWithOfflinePersist: 0,
+                        sessionsWithMemoryEvictions: 0,
+                        sessionsWithCircuitBreakerOpen: 0,
+                        sessionsWithHeavyRetries: 0,
+                    },
+                    networkBreakdown: [],
+                    releaseRisk: [],
+                    evidenceSessions: [],
+                };
+
+                return result;
+            }
+
+            const baseConditions = [inArray(sessions.projectId, projectIds)];
+            if (startedAfter) baseConditions.push(gte(sessions.startedAt, startedAfter));
+            if (deepMetricsPlatform === 'mobile') {
+                baseConditions.push(inArray(sessions.platform, ['ios', 'android']));
+            } else if (deepMetricsPlatform) {
+                baseConditions.push(eq(sessions.platform, deepMetricsPlatform));
+            }
+
+            const totalCountRows = await db
+                .select({ count: sql<number>`count(*)::int` })
+                .from(sessions)
+                .where(and(...baseConditions));
+            const totalSessions = Number(totalCountRows[0]?.count || 0);
+
+            const ANALYZE_LIMIT = 20000;
+            const sessionsWithMetrics = await db
+                .select({
+                    id: sessions.id,
+                    startedAt: sessions.startedAt,
+                    deviceId: sessions.deviceId,
+                    appVersion: sessions.appVersion,
+                    platform: sessions.platform,
+                    crashCount: sessionMetrics.crashCount,
+                    anrCount: sessionMetrics.anrCount,
+                    errorCount: sessionMetrics.errorCount,
+                    rageTapCount: sessionMetrics.rageTapCount,
+                    deadTapCount: sessionMetrics.deadTapCount,
+                    apiTotalCount: sessionMetrics.apiTotalCount,
+                    apiErrorCount: sessionMetrics.apiErrorCount,
+                    apiAvgResponseMs: sessionMetrics.apiAvgResponseMs,
+                    appStartupTimeMs: sessionMetrics.appStartupTimeMs,
+                    networkType: sessionMetrics.networkType,
+                    screenshotSegmentCount: sessionMetrics.screenshotSegmentCount,
+                    eventsSizeBytes: sessionMetrics.eventsSizeBytes,
+                    sdkUploadSuccessCount: sessionMetrics.sdkUploadSuccessCount,
+                    sdkUploadFailureCount: sessionMetrics.sdkUploadFailureCount,
+                    sdkRetryAttemptCount: sessionMetrics.sdkRetryAttemptCount,
+                    sdkCircuitBreakerOpenCount: sessionMetrics.sdkCircuitBreakerOpenCount,
+                    sdkMemoryEvictionCount: sessionMetrics.sdkMemoryEvictionCount,
+                    sdkOfflinePersistCount: sessionMetrics.sdkOfflinePersistCount,
+                })
+                .from(sessions)
+                .leftJoin(sessionMetrics, eq(sessions.id, sessionMetrics.sessionId))
+                .where(and(...baseConditions))
+                .orderBy(desc(sessions.startedAt))
+                .limit(ANALYZE_LIMIT);
+
+            const analyzedSessions = sessionsWithMetrics.length;
+            if (analyzedSessions === 0) {
+                const emptyResult = {
+                    dataWindow: {
+                        totalSessions: 0,
+                        analyzedSessions: 0,
+                        sampled: false,
+                        visualReplayCoverageRate: 0,
+                        analyticsCoverageRate: 0,
+                    },
+                    reliability: {
+                        crashFreeSessionRate: 0,
+                        anrFreeSessionRate: 0,
+                        errorFreeSessionRate: 0,
+                        frustrationFreeSessionRate: 0,
+                        degradedSessionRate: 0,
+                        apiFailureRate: 0,
+                        platformBreakdown: [],
+                    },
+                    performance: {
+                        apiApdex: null,
+                        p50ApiResponseMs: null,
+                        p95ApiResponseMs: null,
+                        p99ApiResponseMs: null,
+                        slowApiSessionRate: 0,
+                        p50StartupMs: null,
+                        p95StartupMs: null,
+                        slowStartupRate: 0,
+                    },
+                    impact: {
+                        uniqueUsers: 0,
+                        affectedUsers: 0,
+                        affectedUserRate: 0,
+                        issueReoccurrenceRate: 0,
+                    },
+                    ingestHealth: {
+                        sdkUploadSuccessRate: null,
+                        sessionsWithUploadFailures: 0,
+                        sessionsWithOfflinePersist: 0,
+                        sessionsWithMemoryEvictions: 0,
+                        sessionsWithCircuitBreakerOpen: 0,
+                        sessionsWithHeavyRetries: 0,
+                    },
+                    networkBreakdown: [],
+                    releaseRisk: [],
+                    evidenceSessions: [],
+                };
+                return emptyResult;
+            }
+
+            const toNumber = (value: number | null | undefined): number => Number(value || 0);
+            const hasVisualReplay = (row: (typeof sessionsWithMetrics)[number]): boolean => toNumber(row.screenshotSegmentCount) > 0;
+
+            let crashFreeSessions = 0;
+            let anrFreeSessions = 0;
+            let errorFreeSessions = 0;
+            let frustrationFreeSessions = 0;
+            let degradedSessions = 0;
+            let sessionsWithApiLatency = 0;
+            let sessionsWithSlowApi = 0;
+            let visualReplaySessions = 0;
+            let analyticsDataSessions = 0;
+
+            let totalApiCalls = 0;
+            let totalApiErrors = 0;
+            let totalSdkUploadSuccess = 0;
+            let totalSdkUploadFailure = 0;
+
+            let sessionsWithUploadFailures = 0;
+            let sessionsWithOfflinePersist = 0;
+            let sessionsWithMemoryEvictions = 0;
+            let sessionsWithCircuitBreakerOpen = 0;
+            let sessionsWithHeavyRetries = 0;
+
+            let apdexSatisfied = 0;
+            let apdexTolerating = 0;
+            let apdexTotal = 0;
+
+            const apiLatencyValues: number[] = [];
+            const startupValues: number[] = [];
+
+            const allUsers = new Set<string>();
+            const affectedUsers = new Set<string>();
+            const networkMap: Record<string, { sessions: number; apiCalls: number; apiErrors: number; latencySum: number; latencySamples: number }> = {};
+            const versionMap: Record<
+                string,
+                { sessions: number; degradedSessions: number; crashCount: number; anrCount: number; errorCount: number; latestSeen: Date; firstSeen: Date }
+            > = {};
+            const platformMap: Record<string, { sessions: number; crashCount: number; anrCount: number }> = {};
+
+            for (const row of sessionsWithMetrics) {
+                const crashCount = toNumber(row.crashCount);
+                const anrCount = toNumber(row.anrCount);
+                const errorCount = toNumber(row.errorCount);
+                const rageTapCount = toNumber(row.rageTapCount);
+                const deadTapCount = toNumber(row.deadTapCount);
+                const apiTotalCount = toNumber(row.apiTotalCount);
+                const apiErrorCount = toNumber(row.apiErrorCount);
+                const apiAvgResponseMs = toNumber(row.apiAvgResponseMs);
+                const appStartupTimeMs = toNumber(row.appStartupTimeMs);
+                const sdkUploadSuccessCount = toNumber(row.sdkUploadSuccessCount);
+                const sdkUploadFailureCount = toNumber(row.sdkUploadFailureCount);
+                const sdkRetryAttemptCount = toNumber(row.sdkRetryAttemptCount);
+                const sdkCircuitBreakerOpenCount = toNumber(row.sdkCircuitBreakerOpenCount);
+                const sdkMemoryEvictionCount = toNumber(row.sdkMemoryEvictionCount);
+                const sdkOfflinePersistCount = toNumber(row.sdkOfflinePersistCount);
+
+                if (crashCount === 0) crashFreeSessions++;
+                if (anrCount === 0) anrFreeSessions++;
+                if (errorCount === 0) errorFreeSessions++;
+                if (rageTapCount === 0 && deadTapCount === 0) frustrationFreeSessions++;
+
+                const apiErrorRate = apiTotalCount > 0 ? (apiErrorCount / apiTotalCount) * 100 : 0;
+                const hasDegradedSignal =
+                    crashCount > 0 || anrCount > 0 || errorCount > 0 || rageTapCount >= 2 || apiErrorRate > 5 || apiAvgResponseMs > 1000 || appStartupTimeMs > 3000;
+                if (hasDegradedSignal) degradedSessions++;
+
+                if (apiTotalCount > 0) {
+                    totalApiCalls += apiTotalCount;
+                    totalApiErrors += apiErrorCount;
+                    if (apiAvgResponseMs > 0) {
+                        sessionsWithApiLatency++;
+                        apiLatencyValues.push(apiAvgResponseMs);
+                        if (apiAvgResponseMs > 1000) sessionsWithSlowApi++;
+
+                        // Apdex-style breakdown using T=300ms, 4T=1200ms.
+                        apdexTotal++;
+                        if (apiAvgResponseMs <= 300) apdexSatisfied++;
+                        else if (apiAvgResponseMs <= 1200) apdexTolerating++;
+                    }
+                }
+
+                if (appStartupTimeMs > 0) {
+                    startupValues.push(appStartupTimeMs);
+                }
+
+                if (hasVisualReplay(row)) {
+                    visualReplaySessions++;
+                }
+                if (hasVisualReplay(row) || toNumber(row.eventsSizeBytes) > 0) {
+                    analyticsDataSessions++;
+                }
+
+                totalSdkUploadSuccess += sdkUploadSuccessCount;
+                totalSdkUploadFailure += sdkUploadFailureCount;
+                if (sdkUploadFailureCount > 0) sessionsWithUploadFailures++;
+                if (sdkOfflinePersistCount > 0) sessionsWithOfflinePersist++;
+                if (sdkMemoryEvictionCount > 0) sessionsWithMemoryEvictions++;
+                if (sdkCircuitBreakerOpenCount > 0) sessionsWithCircuitBreakerOpen++;
+                if (sdkRetryAttemptCount >= 3) sessionsWithHeavyRetries++;
+
+                if (row.deviceId) {
+                    allUsers.add(row.deviceId);
+                    if (crashCount > 0 || anrCount > 0 || errorCount > 0) {
+                        affectedUsers.add(row.deviceId);
+                    }
+                }
+
+                const networkType = (row.networkType || 'unknown').toLowerCase();
+                if (!networkMap[networkType]) {
+                    networkMap[networkType] = { sessions: 0, apiCalls: 0, apiErrors: 0, latencySum: 0, latencySamples: 0 };
+                }
+                networkMap[networkType].sessions++;
+                networkMap[networkType].apiCalls += apiTotalCount;
+                networkMap[networkType].apiErrors += apiErrorCount;
+                if (apiAvgResponseMs > 0) {
+                    networkMap[networkType].latencySum += apiAvgResponseMs;
+                    networkMap[networkType].latencySamples++;
+                }
+
+                const sysPlatform = row.platform || 'unknown';
+                if (!platformMap[sysPlatform]) {
+                    platformMap[sysPlatform] = { sessions: 0, crashCount: 0, anrCount: 0 };
+                }
+                platformMap[sysPlatform].sessions++;
+                platformMap[sysPlatform].crashCount += crashCount;
+                platformMap[sysPlatform].anrCount += anrCount;
+
+                const appVersion = row.appVersion || 'unknown';
+                if (!versionMap[appVersion]) {
+                    versionMap[appVersion] = {
+                        sessions: 0,
+                        degradedSessions: 0,
+                        crashCount: 0,
+                        anrCount: 0,
+                        errorCount: 0,
+                        latestSeen: row.startedAt,
+                        firstSeen: row.startedAt,
+                    };
+                }
+                versionMap[appVersion].sessions++;
+                if (hasDegradedSignal) versionMap[appVersion].degradedSessions++;
+                versionMap[appVersion].crashCount += crashCount;
+                versionMap[appVersion].anrCount += anrCount;
+                versionMap[appVersion].errorCount += errorCount;
+                if (row.startedAt > versionMap[appVersion].latestSeen) {
+                    versionMap[appVersion].latestSeen = row.startedAt;
+                }
+                if (row.startedAt < versionMap[appVersion].firstSeen) {
+                    versionMap[appVersion].firstSeen = row.startedAt;
+                }
+            }
+
+            const issueConditionsErrors = [inArray(errors.projectId, projectIds), isNotNull(errors.fingerprint)];
+            if (startedAfter) issueConditionsErrors.push(gte(errors.timestamp, startedAfter));
+            const groupedErrors = await db
+                .select({
+                    fingerprint: errors.fingerprint,
+                    count: sql<number>`count(*)::int`,
+                })
+                .from(errors)
+                .where(and(...issueConditionsErrors))
+                .groupBy(errors.fingerprint);
+
+            const issueConditionsCrashes = [inArray(crashes.projectId, projectIds), isNotNull(crashes.fingerprint)];
+            if (startedAfter) issueConditionsCrashes.push(gte(crashes.timestamp, startedAfter));
+            const groupedCrashes = await db
+                .select({
+                    fingerprint: crashes.fingerprint,
+                    count: sql<number>`count(*)::int`,
+                })
+                .from(crashes)
+                .where(and(...issueConditionsCrashes))
+                .groupBy(crashes.fingerprint);
+
+            let fingerprintEvents = 0;
+            let repeatedFingerprintEvents = 0;
+            for (const row of groupedErrors) {
+                const count = Number(row.count || 0);
+                fingerprintEvents += count;
+                if (count > 1) repeatedFingerprintEvents += count;
+            }
+            for (const row of groupedCrashes) {
+                const count = Number(row.count || 0);
+                fingerprintEvents += count;
+                if (count > 1) repeatedFingerprintEvents += count;
+            }
+
+            const networkBreakdown = Object.entries(networkMap)
+                .map(([networkType, stats]) => ({
+                    networkType,
+                    sessions: stats.sessions,
+                    apiCalls: stats.apiCalls,
+                    apiErrorRate: toPercent(stats.apiErrors, Math.max(1, stats.apiCalls), 2),
+                    avgLatencyMs: stats.latencySamples > 0 ? Math.round(stats.latencySum / stats.latencySamples) : 0,
+                }))
+                .sort((a, b) => b.sessions - a.sessions)
+                .slice(0, 8);
+
+            const overallDegradedRate = toPercent(degradedSessions, analyzedSessions, 2);
+
+            const platformBreakdown = Object.entries(platformMap)
+                .map(([platform, stats]) => ({
+                    platform,
+                    crashFreeSessionRate: toPercent(stats.sessions - stats.crashCount, stats.sessions, 2),
+                    anrFreeSessionRate: toPercent(stats.sessions - stats.anrCount, stats.sessions, 2),
+                }))
+                .sort((a, b) => a.platform.localeCompare(b.platform));
+
+            const releaseRisk = Object.entries(versionMap)
+                .map(([version, stats]) => {
+                    const failureRate = toPercent(stats.degradedSessions, Math.max(1, stats.sessions), 2);
+                    return {
+                        version,
+                        sessions: stats.sessions,
+                        degradedSessions: stats.degradedSessions,
+                        failureRate,
+                        deltaVsOverall: Number((failureRate - overallDegradedRate).toFixed(2)),
+                        crashCount: stats.crashCount,
+                        anrCount: stats.anrCount,
+                        errorCount: stats.errorCount,
+                        firstSeen: stats.firstSeen.toISOString(),
+                        latestSeen: stats.latestSeen.toISOString(),
+                    };
+                })
+                .filter((row) => row.sessions >= 20)
+                .sort((a, b) => b.deltaVsOverall - a.deltaVsOverall || b.sessions - a.sessions)
+                .slice(0, 5);
+
+            const rankedRows = [...sessionsWithMetrics];
+            const getEvidenceIds = (
+                predicate: (row: (typeof sessionsWithMetrics)[number]) => boolean,
+                ranker: (row: (typeof sessionsWithMetrics)[number]) => number,
+            ): string[] => {
+                const candidates = rankedRows.filter(predicate).sort((a, b) => ranker(b) - ranker(a));
+                const replayCandidates = candidates.filter(hasVisualReplay);
+                const source = replayCandidates.length > 0 ? replayCandidates : candidates;
+                return Array.from(new Set(source.slice(0, 3).map((row) => row.id)));
+            };
+
+            const crashEvidence = getEvidenceIds(
+                (row) => toNumber(row.crashCount) + toNumber(row.anrCount) > 0,
+                (row) => toNumber(row.crashCount) * 5 + toNumber(row.anrCount) * 4 + toNumber(row.errorCount),
+            );
+            const apiEvidence = getEvidenceIds(
+                (row) => {
+                    const apiTotal = toNumber(row.apiTotalCount);
+                    if (apiTotal <= 0) return false;
+                    const apiErrorRate = (toNumber(row.apiErrorCount) / Math.max(1, apiTotal)) * 100;
+                    return apiErrorRate > 5 || toNumber(row.apiAvgResponseMs) > 1000;
+                },
+                (row) => {
+                    const apiTotal = toNumber(row.apiTotalCount);
+                    const apiErrorRate = (toNumber(row.apiErrorCount) / Math.max(1, apiTotal)) * 100;
+                    return apiErrorRate * 200 + toNumber(row.apiAvgResponseMs);
+                },
+            );
+            const frustrationEvidence = getEvidenceIds(
+                (row) => toNumber(row.rageTapCount) + toNumber(row.deadTapCount) > 0,
+                (row) => toNumber(row.rageTapCount) * 3 + toNumber(row.deadTapCount) * 2 + toNumber(row.errorCount),
+            );
+            const startupEvidence = getEvidenceIds(
+                (row) => toNumber(row.appStartupTimeMs) > 3000,
+                (row) => toNumber(row.appStartupTimeMs),
+            );
+            const ingestEvidence = getEvidenceIds(
+                (row) => toNumber(row.sdkUploadFailureCount) > 0 || toNumber(row.sdkOfflinePersistCount) > 0 || toNumber(row.sdkMemoryEvictionCount) > 0,
+                (row) =>
+                    toNumber(row.sdkUploadFailureCount) * 5 +
+                    toNumber(row.sdkOfflinePersistCount) * 2 +
+                    toNumber(row.sdkMemoryEvictionCount) * 2 +
+                    toNumber(row.sdkRetryAttemptCount),
+            );
+
+            const evidenceSessions = [
+                {
+                    title: 'Crash/ANR outliers',
+                    description: 'Highest fatal stability impact sessions.',
+                    metric: 'stability',
+                    value: `${degradedSessions.toLocaleString()} degraded sessions`,
+                    sessionIds: crashEvidence,
+                },
+                {
+                    title: 'API degradation outliers',
+                    description: 'High latency or high API failure sessions.',
+                    metric: 'api',
+                    value: `${toPercent(totalApiErrors, Math.max(1, totalApiCalls), 2)}% API failure rate`,
+                    sessionIds: apiEvidence,
+                },
+                {
+                    title: 'Frustration hotspots',
+                    description: 'Sessions with strong rage/dead tap signals.',
+                    metric: 'ux-friction',
+                    value: `${toPercent(analyzedSessions - frustrationFreeSessions, analyzedSessions, 2)}% friction sessions`,
+                    sessionIds: frustrationEvidence,
+                },
+                {
+                    title: 'Slow startup evidence',
+                    description: 'Cold starts above 3 seconds.',
+                    metric: 'startup',
+                    value: `${toPercent(startupValues.filter((v) => v > 3000).length, Math.max(1, startupValues.length), 2)}% slow startup`,
+                    sessionIds: startupEvidence,
+                },
+                {
+                    title: 'SDK upload pipeline failures',
+                    description: 'Sessions where ingestion reliability degraded.',
+                    metric: 'ingest',
+                    value: `${sessionsWithUploadFailures.toLocaleString()} sessions with upload failures`,
+                    sessionIds: ingestEvidence,
+                },
+            ].filter((item) => item.sessionIds.length > 0);
 
             const result = {
                 dataWindow: {
                     totalSessions,
-                    analyzedSessions: totalSessions,
-                    sampled: false,
-                    visualReplayCoverageRate: 0,
-                    analyticsCoverageRate: totalSessions > 0 ? 100 : 0,
+                    analyzedSessions,
+                    sampled: totalSessions > analyzedSessions,
+                    visualReplayCoverageRate: toPercent(visualReplaySessions, analyzedSessions, 2),
+                    analyticsCoverageRate: toPercent(analyticsDataSessions, analyzedSessions, 2),
                 },
                 reliability: {
-                    crashFreeSessionRate: totalSessions > 0 ? toPercent(Math.max(0, totalSessions - totalCrashes), totalSessions, 2) : 0,
-                    anrFreeSessionRate: totalSessions > 0 ? toPercent(Math.max(0, totalSessions - totalAnrs), totalSessions, 2) : 0,
-                    errorFreeSessionRate: totalSessions > 0 ? toPercent(Math.max(0, totalSessions - totalErrors), totalSessions, 2) : 0,
-                    frustrationFreeSessionRate: totalSessions > 0 ? toPercent(Math.max(0, totalSessions - totalRageTaps), totalSessions, 2) : 0,
-                    degradedSessionRate: totalSessions > 0 ? toPercent(totalCrashes + totalAnrs + totalErrors + totalRageTaps, totalSessions, 2) : 0,
-                    apiFailureRate: Number((weightedApiErrorRate * 100).toFixed(2)),
-                    platformBreakdown: Object.entries(aggregatedPlatformCounts).map(([platform, sessionsForPlatform]) => ({
-                        platform,
-                        crashFreeSessionRate: toPercent(Math.max(0, sessionsForPlatform - totalCrashes), Math.max(1, sessionsForPlatform), 2),
-                        anrFreeSessionRate: toPercent(Math.max(0, sessionsForPlatform - totalAnrs), Math.max(1, sessionsForPlatform), 2),
-                    })),
+                    crashFreeSessionRate: toPercent(crashFreeSessions, analyzedSessions, 2),
+                    anrFreeSessionRate: toPercent(anrFreeSessions, analyzedSessions, 2),
+                    errorFreeSessionRate: toPercent(errorFreeSessions, analyzedSessions, 2),
+                    frustrationFreeSessionRate: toPercent(frustrationFreeSessions, analyzedSessions, 2),
+                    degradedSessionRate: overallDegradedRate,
+                    apiFailureRate: toPercent(totalApiErrors, Math.max(1, totalApiCalls), 2),
+                    platformBreakdown,
                 },
                 performance: {
-                    apiApdex: null,
-                    p50ApiResponseMs: null,
-                    p95ApiResponseMs: null,
-                    p99ApiResponseMs: null,
-                    slowApiSessionRate: 0,
-                    p50StartupMs: null,
-                    p95StartupMs: null,
-                    slowStartupRate: 0,
+                    apiApdex: apdexTotal > 0 ? Number(((apdexSatisfied + apdexTolerating * 0.5) / apdexTotal).toFixed(3)) : null,
+                    p50ApiResponseMs: percentile(apiLatencyValues, 50),
+                    p95ApiResponseMs: percentile(apiLatencyValues, 95),
+                    p99ApiResponseMs: percentile(apiLatencyValues, 99),
+                    slowApiSessionRate: toPercent(sessionsWithSlowApi, Math.max(1, sessionsWithApiLatency), 2),
+                    p50StartupMs: percentile(startupValues, 50),
+                    p95StartupMs: percentile(startupValues, 95),
+                    slowStartupRate: toPercent(startupValues.filter((v) => v > 3000).length, Math.max(1, startupValues.length), 2),
                 },
                 impact: {
-                    uniqueUsers: totalUsers,
-                    affectedUsers: 0,
-                    affectedUserRate: 0,
-                    issueReoccurrenceRate: 0,
+                    uniqueUsers: allUsers.size,
+                    affectedUsers: affectedUsers.size,
+                    affectedUserRate: toPercent(affectedUsers.size, Math.max(1, allUsers.size), 2),
+                    issueReoccurrenceRate: toPercent(repeatedFingerprintEvents, Math.max(1, fingerprintEvents), 2),
                 },
                 ingestHealth: {
-                    sdkUploadSuccessRate: null,
-                    sessionsWithUploadFailures: 0,
-                    sessionsWithOfflinePersist: 0,
-                    sessionsWithMemoryEvictions: 0,
-                    sessionsWithCircuitBreakerOpen: 0,
-                    sessionsWithHeavyRetries: 0,
+                    sdkUploadSuccessRate:
+                        totalSdkUploadSuccess + totalSdkUploadFailure > 0
+                            ? Number(((totalSdkUploadSuccess / (totalSdkUploadSuccess + totalSdkUploadFailure)) * 100).toFixed(2))
+                            : null,
+                    sessionsWithUploadFailures,
+                    sessionsWithOfflinePersist,
+                    sessionsWithMemoryEvictions,
+                    sessionsWithCircuitBreakerOpen,
+                    sessionsWithHeavyRetries,
                 },
-                networkBreakdown: [],
-                releaseRisk: [],
-                evidenceSessions: [],
+                networkBreakdown,
+                releaseRisk,
+                evidenceSessions,
             };
 
-            await redis.set(cacheKey, JSON.stringify(result), 'EX', CACHE_TTL);
-            res.json(result);
-            return;
-        }
-
-        const baseConditions = [inArray(sessions.projectId, projectIds)];
-        if (startedAfter) baseConditions.push(gte(sessions.startedAt, startedAfter));
-        if (deepMetricsPlatform === 'mobile') {
-            baseConditions.push(inArray(sessions.platform, ['ios', 'android']));
-        } else if (deepMetricsPlatform) {
-            baseConditions.push(eq(sessions.platform, deepMetricsPlatform));
-        }
-
-        const totalCountRows = await db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(sessions)
-            .where(and(...baseConditions));
-        const totalSessions = Number(totalCountRows[0]?.count || 0);
-
-        const ANALYZE_LIMIT = 20000;
-        const sessionsWithMetrics = await db
-            .select({
-                id: sessions.id,
-                startedAt: sessions.startedAt,
-                deviceId: sessions.deviceId,
-                appVersion: sessions.appVersion,
-                platform: sessions.platform,
-                crashCount: sessionMetrics.crashCount,
-                anrCount: sessionMetrics.anrCount,
-                errorCount: sessionMetrics.errorCount,
-                rageTapCount: sessionMetrics.rageTapCount,
-                deadTapCount: sessionMetrics.deadTapCount,
-                apiTotalCount: sessionMetrics.apiTotalCount,
-                apiErrorCount: sessionMetrics.apiErrorCount,
-                apiAvgResponseMs: sessionMetrics.apiAvgResponseMs,
-                appStartupTimeMs: sessionMetrics.appStartupTimeMs,
-                networkType: sessionMetrics.networkType,
-                screenshotSegmentCount: sessionMetrics.screenshotSegmentCount,
-                eventsSizeBytes: sessionMetrics.eventsSizeBytes,
-                sdkUploadSuccessCount: sessionMetrics.sdkUploadSuccessCount,
-                sdkUploadFailureCount: sessionMetrics.sdkUploadFailureCount,
-                sdkRetryAttemptCount: sessionMetrics.sdkRetryAttemptCount,
-                sdkCircuitBreakerOpenCount: sessionMetrics.sdkCircuitBreakerOpenCount,
-                sdkMemoryEvictionCount: sessionMetrics.sdkMemoryEvictionCount,
-                sdkOfflinePersistCount: sessionMetrics.sdkOfflinePersistCount,
-            })
-            .from(sessions)
-            .leftJoin(sessionMetrics, eq(sessions.id, sessionMetrics.sessionId))
-            .where(and(...baseConditions))
-            .orderBy(desc(sessions.startedAt))
-            .limit(ANALYZE_LIMIT);
-
-        const analyzedSessions = sessionsWithMetrics.length;
-        if (analyzedSessions === 0) {
-            const emptyResult = {
-                dataWindow: {
-                    totalSessions: 0,
-                    analyzedSessions: 0,
-                    sampled: false,
-                    visualReplayCoverageRate: 0,
-                    analyticsCoverageRate: 0,
-                },
-                reliability: {
-                    crashFreeSessionRate: 0,
-                    anrFreeSessionRate: 0,
-                    errorFreeSessionRate: 0,
-                    frustrationFreeSessionRate: 0,
-                    degradedSessionRate: 0,
-                    apiFailureRate: 0,
-                    platformBreakdown: [],
-                },
-                performance: {
-                    apiApdex: null,
-                    p50ApiResponseMs: null,
-                    p95ApiResponseMs: null,
-                    p99ApiResponseMs: null,
-                    slowApiSessionRate: 0,
-                    p50StartupMs: null,
-                    p95StartupMs: null,
-                    slowStartupRate: 0,
-                },
-                impact: {
-                    uniqueUsers: 0,
-                    affectedUsers: 0,
-                    affectedUserRate: 0,
-                    issueReoccurrenceRate: 0,
-                },
-                ingestHealth: {
-                    sdkUploadSuccessRate: null,
-                    sessionsWithUploadFailures: 0,
-                    sessionsWithOfflinePersist: 0,
-                    sessionsWithMemoryEvictions: 0,
-                    sessionsWithCircuitBreakerOpen: 0,
-                    sessionsWithHeavyRetries: 0,
-                },
-                networkBreakdown: [],
-                releaseRisk: [],
-                evidenceSessions: [],
-            };
-            await redis.set(cacheKey, JSON.stringify(emptyResult), 'EX', CACHE_TTL);
-            res.json(emptyResult);
-            return;
-        }
-
-        const toNumber = (value: number | null | undefined): number => Number(value || 0);
-        const hasVisualReplay = (row: (typeof sessionsWithMetrics)[number]): boolean => toNumber(row.screenshotSegmentCount) > 0;
-
-        let crashFreeSessions = 0;
-        let anrFreeSessions = 0;
-        let errorFreeSessions = 0;
-        let frustrationFreeSessions = 0;
-        let degradedSessions = 0;
-        let sessionsWithApiLatency = 0;
-        let sessionsWithSlowApi = 0;
-        let visualReplaySessions = 0;
-        let analyticsDataSessions = 0;
-
-        let totalApiCalls = 0;
-        let totalApiErrors = 0;
-        let totalSdkUploadSuccess = 0;
-        let totalSdkUploadFailure = 0;
-
-        let sessionsWithUploadFailures = 0;
-        let sessionsWithOfflinePersist = 0;
-        let sessionsWithMemoryEvictions = 0;
-        let sessionsWithCircuitBreakerOpen = 0;
-        let sessionsWithHeavyRetries = 0;
-
-        let apdexSatisfied = 0;
-        let apdexTolerating = 0;
-        let apdexTotal = 0;
-
-        const apiLatencyValues: number[] = [];
-        const startupValues: number[] = [];
-
-        const allUsers = new Set<string>();
-        const affectedUsers = new Set<string>();
-        const networkMap: Record<string, { sessions: number; apiCalls: number; apiErrors: number; latencySum: number; latencySamples: number }> = {};
-        const versionMap: Record<
-            string,
-            { sessions: number; degradedSessions: number; crashCount: number; anrCount: number; errorCount: number; latestSeen: Date; firstSeen: Date }
-        > = {};
-        const platformMap: Record<string, { sessions: number; crashCount: number; anrCount: number }> = {};
-
-        for (const row of sessionsWithMetrics) {
-            const crashCount = toNumber(row.crashCount);
-            const anrCount = toNumber(row.anrCount);
-            const errorCount = toNumber(row.errorCount);
-            const rageTapCount = toNumber(row.rageTapCount);
-            const deadTapCount = toNumber(row.deadTapCount);
-            const apiTotalCount = toNumber(row.apiTotalCount);
-            const apiErrorCount = toNumber(row.apiErrorCount);
-            const apiAvgResponseMs = toNumber(row.apiAvgResponseMs);
-            const appStartupTimeMs = toNumber(row.appStartupTimeMs);
-            const sdkUploadSuccessCount = toNumber(row.sdkUploadSuccessCount);
-            const sdkUploadFailureCount = toNumber(row.sdkUploadFailureCount);
-            const sdkRetryAttemptCount = toNumber(row.sdkRetryAttemptCount);
-            const sdkCircuitBreakerOpenCount = toNumber(row.sdkCircuitBreakerOpenCount);
-            const sdkMemoryEvictionCount = toNumber(row.sdkMemoryEvictionCount);
-            const sdkOfflinePersistCount = toNumber(row.sdkOfflinePersistCount);
-
-            if (crashCount === 0) crashFreeSessions++;
-            if (anrCount === 0) anrFreeSessions++;
-            if (errorCount === 0) errorFreeSessions++;
-            if (rageTapCount === 0 && deadTapCount === 0) frustrationFreeSessions++;
-
-            const apiErrorRate = apiTotalCount > 0 ? (apiErrorCount / apiTotalCount) * 100 : 0;
-            const hasDegradedSignal =
-                crashCount > 0 || anrCount > 0 || errorCount > 0 || rageTapCount >= 2 || apiErrorRate > 5 || apiAvgResponseMs > 1000 || appStartupTimeMs > 3000;
-            if (hasDegradedSignal) degradedSessions++;
-
-            if (apiTotalCount > 0) {
-                totalApiCalls += apiTotalCount;
-                totalApiErrors += apiErrorCount;
-                if (apiAvgResponseMs > 0) {
-                    sessionsWithApiLatency++;
-                    apiLatencyValues.push(apiAvgResponseMs);
-                    if (apiAvgResponseMs > 1000) sessionsWithSlowApi++;
-
-                    // Apdex-style breakdown using T=300ms, 4T=1200ms.
-                    apdexTotal++;
-                    if (apiAvgResponseMs <= 300) apdexSatisfied++;
-                    else if (apiAvgResponseMs <= 1200) apdexTolerating++;
-                }
-            }
-
-            if (appStartupTimeMs > 0) {
-                startupValues.push(appStartupTimeMs);
-            }
-
-            if (hasVisualReplay(row)) {
-                visualReplaySessions++;
-            }
-            if (hasVisualReplay(row) || toNumber(row.eventsSizeBytes) > 0) {
-                analyticsDataSessions++;
-            }
-
-            totalSdkUploadSuccess += sdkUploadSuccessCount;
-            totalSdkUploadFailure += sdkUploadFailureCount;
-            if (sdkUploadFailureCount > 0) sessionsWithUploadFailures++;
-            if (sdkOfflinePersistCount > 0) sessionsWithOfflinePersist++;
-            if (sdkMemoryEvictionCount > 0) sessionsWithMemoryEvictions++;
-            if (sdkCircuitBreakerOpenCount > 0) sessionsWithCircuitBreakerOpen++;
-            if (sdkRetryAttemptCount >= 3) sessionsWithHeavyRetries++;
-
-            if (row.deviceId) {
-                allUsers.add(row.deviceId);
-                if (crashCount > 0 || anrCount > 0 || errorCount > 0) {
-                    affectedUsers.add(row.deviceId);
-                }
-            }
-
-            const networkType = (row.networkType || 'unknown').toLowerCase();
-            if (!networkMap[networkType]) {
-                networkMap[networkType] = { sessions: 0, apiCalls: 0, apiErrors: 0, latencySum: 0, latencySamples: 0 };
-            }
-            networkMap[networkType].sessions++;
-            networkMap[networkType].apiCalls += apiTotalCount;
-            networkMap[networkType].apiErrors += apiErrorCount;
-            if (apiAvgResponseMs > 0) {
-                networkMap[networkType].latencySum += apiAvgResponseMs;
-                networkMap[networkType].latencySamples++;
-            }
-
-            const sysPlatform = row.platform || 'unknown';
-            if (!platformMap[sysPlatform]) {
-                platformMap[sysPlatform] = { sessions: 0, crashCount: 0, anrCount: 0 };
-            }
-            platformMap[sysPlatform].sessions++;
-            platformMap[sysPlatform].crashCount += crashCount;
-            platformMap[sysPlatform].anrCount += anrCount;
-
-            const appVersion = row.appVersion || 'unknown';
-            if (!versionMap[appVersion]) {
-                versionMap[appVersion] = {
-                    sessions: 0,
-                    degradedSessions: 0,
-                    crashCount: 0,
-                    anrCount: 0,
-                    errorCount: 0,
-                    latestSeen: row.startedAt,
-                    firstSeen: row.startedAt,
-                };
-            }
-            versionMap[appVersion].sessions++;
-            if (hasDegradedSignal) versionMap[appVersion].degradedSessions++;
-            versionMap[appVersion].crashCount += crashCount;
-            versionMap[appVersion].anrCount += anrCount;
-            versionMap[appVersion].errorCount += errorCount;
-            if (row.startedAt > versionMap[appVersion].latestSeen) {
-                versionMap[appVersion].latestSeen = row.startedAt;
-            }
-            if (row.startedAt < versionMap[appVersion].firstSeen) {
-                versionMap[appVersion].firstSeen = row.startedAt;
-            }
-        }
-
-        const issueConditionsErrors = [inArray(errors.projectId, projectIds), isNotNull(errors.fingerprint)];
-        if (startedAfter) issueConditionsErrors.push(gte(errors.timestamp, startedAfter));
-        const groupedErrors = await db
-            .select({
-                fingerprint: errors.fingerprint,
-                count: sql<number>`count(*)::int`,
-            })
-            .from(errors)
-            .where(and(...issueConditionsErrors))
-            .groupBy(errors.fingerprint);
-
-        const issueConditionsCrashes = [inArray(crashes.projectId, projectIds), isNotNull(crashes.fingerprint)];
-        if (startedAfter) issueConditionsCrashes.push(gte(crashes.timestamp, startedAfter));
-        const groupedCrashes = await db
-            .select({
-                fingerprint: crashes.fingerprint,
-                count: sql<number>`count(*)::int`,
-            })
-            .from(crashes)
-            .where(and(...issueConditionsCrashes))
-            .groupBy(crashes.fingerprint);
-
-        let fingerprintEvents = 0;
-        let repeatedFingerprintEvents = 0;
-        for (const row of groupedErrors) {
-            const count = Number(row.count || 0);
-            fingerprintEvents += count;
-            if (count > 1) repeatedFingerprintEvents += count;
-        }
-        for (const row of groupedCrashes) {
-            const count = Number(row.count || 0);
-            fingerprintEvents += count;
-            if (count > 1) repeatedFingerprintEvents += count;
-        }
-
-        const networkBreakdown = Object.entries(networkMap)
-            .map(([networkType, stats]) => ({
-                networkType,
-                sessions: stats.sessions,
-                apiCalls: stats.apiCalls,
-                apiErrorRate: toPercent(stats.apiErrors, Math.max(1, stats.apiCalls), 2),
-                avgLatencyMs: stats.latencySamples > 0 ? Math.round(stats.latencySum / stats.latencySamples) : 0,
-            }))
-            .sort((a, b) => b.sessions - a.sessions)
-            .slice(0, 8);
-
-        const overallDegradedRate = toPercent(degradedSessions, analyzedSessions, 2);
-
-        const platformBreakdown = Object.entries(platformMap)
-            .map(([platform, stats]) => ({
-                platform,
-                crashFreeSessionRate: toPercent(stats.sessions - stats.crashCount, stats.sessions, 2),
-                anrFreeSessionRate: toPercent(stats.sessions - stats.anrCount, stats.sessions, 2),
-            }))
-            .sort((a, b) => a.platform.localeCompare(b.platform));
-
-        const releaseRisk = Object.entries(versionMap)
-            .map(([version, stats]) => {
-                const failureRate = toPercent(stats.degradedSessions, Math.max(1, stats.sessions), 2);
-                return {
-                    version,
-                    sessions: stats.sessions,
-                    degradedSessions: stats.degradedSessions,
-                    failureRate,
-                    deltaVsOverall: Number((failureRate - overallDegradedRate).toFixed(2)),
-                    crashCount: stats.crashCount,
-                    anrCount: stats.anrCount,
-                    errorCount: stats.errorCount,
-                    firstSeen: stats.firstSeen.toISOString(),
-                    latestSeen: stats.latestSeen.toISOString(),
-                };
-            })
-            .filter((row) => row.sessions >= 20)
-            .sort((a, b) => b.deltaVsOverall - a.deltaVsOverall || b.sessions - a.sessions)
-            .slice(0, 5);
-
-        const rankedRows = [...sessionsWithMetrics];
-        const getEvidenceIds = (
-            predicate: (row: (typeof sessionsWithMetrics)[number]) => boolean,
-            ranker: (row: (typeof sessionsWithMetrics)[number]) => number,
-        ): string[] => {
-            const candidates = rankedRows.filter(predicate).sort((a, b) => ranker(b) - ranker(a));
-            const replayCandidates = candidates.filter(hasVisualReplay);
-            const source = replayCandidates.length > 0 ? replayCandidates : candidates;
-            return Array.from(new Set(source.slice(0, 3).map((row) => row.id)));
-        };
-
-        const crashEvidence = getEvidenceIds(
-            (row) => toNumber(row.crashCount) + toNumber(row.anrCount) > 0,
-            (row) => toNumber(row.crashCount) * 5 + toNumber(row.anrCount) * 4 + toNumber(row.errorCount),
-        );
-        const apiEvidence = getEvidenceIds(
-            (row) => {
-                const apiTotal = toNumber(row.apiTotalCount);
-                if (apiTotal <= 0) return false;
-                const apiErrorRate = (toNumber(row.apiErrorCount) / Math.max(1, apiTotal)) * 100;
-                return apiErrorRate > 5 || toNumber(row.apiAvgResponseMs) > 1000;
-            },
-            (row) => {
-                const apiTotal = toNumber(row.apiTotalCount);
-                const apiErrorRate = (toNumber(row.apiErrorCount) / Math.max(1, apiTotal)) * 100;
-                return apiErrorRate * 200 + toNumber(row.apiAvgResponseMs);
-            },
-        );
-        const frustrationEvidence = getEvidenceIds(
-            (row) => toNumber(row.rageTapCount) + toNumber(row.deadTapCount) > 0,
-            (row) => toNumber(row.rageTapCount) * 3 + toNumber(row.deadTapCount) * 2 + toNumber(row.errorCount),
-        );
-        const startupEvidence = getEvidenceIds(
-            (row) => toNumber(row.appStartupTimeMs) > 3000,
-            (row) => toNumber(row.appStartupTimeMs),
-        );
-        const ingestEvidence = getEvidenceIds(
-            (row) => toNumber(row.sdkUploadFailureCount) > 0 || toNumber(row.sdkOfflinePersistCount) > 0 || toNumber(row.sdkMemoryEvictionCount) > 0,
-            (row) =>
-                toNumber(row.sdkUploadFailureCount) * 5 +
-                toNumber(row.sdkOfflinePersistCount) * 2 +
-                toNumber(row.sdkMemoryEvictionCount) * 2 +
-                toNumber(row.sdkRetryAttemptCount),
-        );
-
-        const evidenceSessions = [
-            {
-                title: 'Crash/ANR outliers',
-                description: 'Highest fatal stability impact sessions.',
-                metric: 'stability',
-                value: `${degradedSessions.toLocaleString()} degraded sessions`,
-                sessionIds: crashEvidence,
-            },
-            {
-                title: 'API degradation outliers',
-                description: 'High latency or high API failure sessions.',
-                metric: 'api',
-                value: `${toPercent(totalApiErrors, Math.max(1, totalApiCalls), 2)}% API failure rate`,
-                sessionIds: apiEvidence,
-            },
-            {
-                title: 'Frustration hotspots',
-                description: 'Sessions with strong rage/dead tap signals.',
-                metric: 'ux-friction',
-                value: `${toPercent(analyzedSessions - frustrationFreeSessions, analyzedSessions, 2)}% friction sessions`,
-                sessionIds: frustrationEvidence,
-            },
-            {
-                title: 'Slow startup evidence',
-                description: 'Cold starts above 3 seconds.',
-                metric: 'startup',
-                value: `${toPercent(startupValues.filter((v) => v > 3000).length, Math.max(1, startupValues.length), 2)}% slow startup`,
-                sessionIds: startupEvidence,
-            },
-            {
-                title: 'SDK upload pipeline failures',
-                description: 'Sessions where ingestion reliability degraded.',
-                metric: 'ingest',
-                value: `${sessionsWithUploadFailures.toLocaleString()} sessions with upload failures`,
-                sessionIds: ingestEvidence,
-            },
-        ].filter((item) => item.sessionIds.length > 0);
-
-        const result = {
-            dataWindow: {
-                totalSessions,
-                analyzedSessions,
-                sampled: totalSessions > analyzedSessions,
-                visualReplayCoverageRate: toPercent(visualReplaySessions, analyzedSessions, 2),
-                analyticsCoverageRate: toPercent(analyticsDataSessions, analyzedSessions, 2),
-            },
-            reliability: {
-                crashFreeSessionRate: toPercent(crashFreeSessions, analyzedSessions, 2),
-                anrFreeSessionRate: toPercent(anrFreeSessions, analyzedSessions, 2),
-                errorFreeSessionRate: toPercent(errorFreeSessions, analyzedSessions, 2),
-                frustrationFreeSessionRate: toPercent(frustrationFreeSessions, analyzedSessions, 2),
-                degradedSessionRate: overallDegradedRate,
-                apiFailureRate: toPercent(totalApiErrors, Math.max(1, totalApiCalls), 2),
-                platformBreakdown,
-            },
-            performance: {
-                apiApdex: apdexTotal > 0 ? Number(((apdexSatisfied + apdexTolerating * 0.5) / apdexTotal).toFixed(3)) : null,
-                p50ApiResponseMs: percentile(apiLatencyValues, 50),
-                p95ApiResponseMs: percentile(apiLatencyValues, 95),
-                p99ApiResponseMs: percentile(apiLatencyValues, 99),
-                slowApiSessionRate: toPercent(sessionsWithSlowApi, Math.max(1, sessionsWithApiLatency), 2),
-                p50StartupMs: percentile(startupValues, 50),
-                p95StartupMs: percentile(startupValues, 95),
-                slowStartupRate: toPercent(startupValues.filter((v) => v > 3000).length, Math.max(1, startupValues.length), 2),
-            },
-            impact: {
-                uniqueUsers: allUsers.size,
-                affectedUsers: affectedUsers.size,
-                affectedUserRate: toPercent(affectedUsers.size, Math.max(1, allUsers.size), 2),
-                issueReoccurrenceRate: toPercent(repeatedFingerprintEvents, Math.max(1, fingerprintEvents), 2),
-            },
-            ingestHealth: {
-                sdkUploadSuccessRate:
-                    totalSdkUploadSuccess + totalSdkUploadFailure > 0
-                        ? Number(((totalSdkUploadSuccess / (totalSdkUploadSuccess + totalSdkUploadFailure)) * 100).toFixed(2))
-                        : null,
-                sessionsWithUploadFailures,
-                sessionsWithOfflinePersist,
-                sessionsWithMemoryEvictions,
-                sessionsWithCircuitBreakerOpen,
-                sessionsWithHeavyRetries,
-            },
-            networkBreakdown,
-            releaseRisk,
-            evidenceSessions,
-        };
-
-        await redis.set(cacheKey, JSON.stringify(result), 'EX', CACHE_TTL);
-        res.json(result);
+            return result;
+        });
+        res.type('json').send(payload);
     }),
 );
 
@@ -4603,85 +4588,79 @@ router.get(
         // filter forces the exact (raw-scan) path.
         const responseMode = req.query.mode === 'summary' && !engagementPlatform ? 'summary' : 'full';
         const cacheKey = `analytics:user-engagement-trends:v4:${productRollupSourceKey()}:${projectIds.sort().join(',')}:${timeRange || 'all'}:${responseMode}:${engagementPlatform || 'all'}:through:${await getLastRolledUpDate()}`;
-        const cached = await readRefreshableCache(req, cacheKey);
-        if (cached) {
-            res.json(JSON.parse(cached));
-            return;
-        }
+        const payload = await readSeries(req, cacheKey, !timeRange || timeRange === 'all', async () => {
+            const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
+            const startedAfter = days ? new Date(Date.now() - days * 24 * 60 * 60 * 1000) : undefined;
 
-        const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
-        const startedAfter = days ? new Date(Date.now() - days * 24 * 60 * 60 * 1000) : undefined;
+            if (responseMode === 'summary') {
+                const lastRolledUpDate = await getLastRolledUpDate();
+                const dailyRows = (await readProductDailyRollupRows({
+                    projectIds,
+                    startDate: startedAfter?.toISOString().split('T')[0],
+                    endDate: lastRolledUpDate,
+                })).map((row) => ({
+                    date: row.date,
+                    bouncers: row.totalBouncers,
+                    casuals: row.totalCasuals,
+                    explorers: row.totalExplorers,
+                    loyalists: row.totalLoyalists,
+                }));
 
-        if (responseMode === 'summary') {
-            const lastRolledUpDate = await getLastRolledUpDate();
-            const dailyRows = (await readProductDailyRollupRows({
-                projectIds,
-                startDate: startedAfter?.toISOString().split('T')[0],
-                endDate: lastRolledUpDate,
-            })).map((row) => ({
-                date: row.date,
-                bouncers: row.totalBouncers,
-                casuals: row.totalCasuals,
-                explorers: row.totalExplorers,
-                loyalists: row.totalLoyalists,
-            }));
+                // Multiple projects can share a date; collapse them into one row per day.
+                const byDate = new Map<string, { bouncers: number; casuals: number; explorers: number; loyalists: number }>();
+                const totals = { bouncers: 0, casuals: 0, explorers: 0, loyalists: 0 };
+                for (const row of dailyRows) {
+                    const bucket = byDate.get(row.date) ?? { bouncers: 0, casuals: 0, explorers: 0, loyalists: 0 };
+                    bucket.bouncers += Number(row.bouncers || 0);
+                    bucket.casuals += Number(row.casuals || 0);
+                    bucket.explorers += Number(row.explorers || 0);
+                    bucket.loyalists += Number(row.loyalists || 0);
+                    byDate.set(row.date, bucket);
+                }
 
-            // Multiple projects can share a date; collapse them into one row per day.
-            const byDate = new Map<string, { bouncers: number; casuals: number; explorers: number; loyalists: number }>();
-            const totals = { bouncers: 0, casuals: 0, explorers: 0, loyalists: 0 };
-            for (const row of dailyRows) {
-                const bucket = byDate.get(row.date) ?? { bouncers: 0, casuals: 0, explorers: 0, loyalists: 0 };
-                bucket.bouncers += Number(row.bouncers || 0);
-                bucket.casuals += Number(row.casuals || 0);
-                bucket.explorers += Number(row.explorers || 0);
-                bucket.loyalists += Number(row.loyalists || 0);
-                byDate.set(row.date, bucket);
+                const daily = Array.from(byDate.entries())
+                    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+                    .map(([date, seg]) => {
+                        totals.bouncers += seg.bouncers;
+                        totals.casuals += seg.casuals;
+                        totals.explorers += seg.explorers;
+                        totals.loyalists += seg.loyalists;
+                        return { date, ...seg };
+                    });
+
+                const summaryResult = { daily, totals };
+                return summaryResult;
             }
 
-            const daily = Array.from(byDate.entries())
-                .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-                .map(([date, seg]) => {
-                    totals.bouncers += seg.bouncers;
-                    totals.casuals += seg.casuals;
-                    totals.explorers += seg.explorers;
-                    totals.loyalists += seg.loyalists;
-                    return { date, ...seg };
-                });
+            const engagementPlatformFilter =
+                engagementPlatform === 'mobile'
+                    ? sql`${sessions.platform} IN ('ios', 'android')`
+                    : engagementPlatform
+                      ? sql`${sessions.platform} = ${engagementPlatform}`
+                      : undefined;
 
-            const summaryResult = { daily, totals };
-            await redis.set(cacheKey, JSON.stringify(summaryResult), 'EX', CACHE_TTL);
-            res.json(summaryResult);
-            return;
-        }
+            // Each user active on a day is graded once for that day from their trailing
+            // 28-day retention (see services/engagementSegments), so the chart shows unique
+            // users per segment, matching the summary rollup.
+            const gradedDays = await gradeEngagementByDay({
+                projectIds,
+                fromDate: (startedAfter ?? new Date(Date.now() - ANALYTICS_LONG_WINDOW_DAYS * 24 * 60 * 60 * 1000)).toISOString().split('T')[0],
+                sessionFilter: engagementPlatformFilter,
+            });
 
-        const engagementPlatformFilter =
-            engagementPlatform === 'mobile'
-                ? sql`${sessions.platform} IN ('ios', 'android')`
-                : engagementPlatform
-                  ? sql`${sessions.platform} = ${engagementPlatform}`
-                  : undefined;
+            const totals = { bouncers: 0, casuals: 0, explorers: 0, loyalists: 0 };
+            const daily = gradedDays.map((row) => {
+                totals.bouncers += row.bouncers;
+                totals.casuals += row.casuals;
+                totals.explorers += row.explorers;
+                totals.loyalists += row.loyalists;
+                return row;
+            });
 
-        // Each user active on a day is graded once for that day from their trailing
-        // 28-day retention (see services/engagementSegments), so the chart shows unique
-        // users per segment, matching the summary rollup.
-        const gradedDays = await gradeEngagementByDay({
-            projectIds,
-            fromDate: (startedAfter ?? new Date(Date.now() - ANALYTICS_LONG_WINDOW_DAYS * 24 * 60 * 60 * 1000)).toISOString().split('T')[0],
-            sessionFilter: engagementPlatformFilter,
+            const result = { daily, totals };
+            return result;
         });
-
-        const totals = { bouncers: 0, casuals: 0, explorers: 0, loyalists: 0 };
-        const daily = gradedDays.map((row) => {
-            totals.bouncers += row.bouncers;
-            totals.casuals += row.casuals;
-            totals.explorers += row.explorers;
-            totals.loyalists += row.loyalists;
-            return row;
-        });
-
-        const result = { daily, totals };
-        await redis.set(cacheKey, JSON.stringify(result), 'EX', CACHE_TTL);
-        res.json(result);
+        res.type('json').send(payload);
     }),
 );
 

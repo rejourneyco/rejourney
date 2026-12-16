@@ -486,7 +486,7 @@ export async function processEventsArtifact(
     projectId: string,
     data: Buffer,
     log: any,
-    options: { recomputeMobileFrustrationCounts?: boolean } = {},
+    options: { recomputeMobileFrustrationCounts?: boolean; deferRollupCommit?: boolean } = {},
 ) {
     const decodedData = options.recomputeMobileFrustrationCounts === false
         ? await decodeArtifactBytes(data)
@@ -1330,39 +1330,6 @@ export async function processEventsArtifact(
         }
     }
 
-    if (customEventsForStorage.length > 0 || gameplayMarkersForStorage.length > 0 || Object.keys(metadataUpdates).length > 0) {
-        try {
-            const updates: any = {};
-
-            if (customEventsForStorage.length > 0 || gameplayMarkersForStorage.length > 0) {
-                updates.events = sessionEventAppend(sessions.events, customEventsForStorage, gameplayMarkersForStorage);
-            }
-
-            if (Object.keys(metadataUpdates).length > 0) {
-                updates.metadata = sql`${sessions.metadata} || ${JSON.stringify(metadataUpdates)}::jsonb`;
-                const webReferralForColumn = normalizeMetadataString(metadataUpdates.webReferral, 255);
-                if (webReferralForColumn) {
-                    updates.webReferral = webReferralForColumn;
-                }
-            }
-
-            if (Object.keys(updates).length > 0) {
-                updates.updatedAt = new Date();
-            }
-
-            await db.update(sessions)
-                .set(updates)
-                .where(eq(sessions.id, job.sessionId));
-
-            log.debug({
-                customEventsCount: customEventsForStorage.length,
-                metadataKeysCount: Object.keys(metadataUpdates).length
-            }, 'Updated session custom events and metadata');
-        } catch (err) {
-            log.error({ err }, 'Failed to update session custom events and metadata');
-        }
-    }
-
     if (observedBackgroundTimeSeconds !== null) {
         const mergedBackgroundSeconds = sql<number>`
             GREATEST(COALESCE(${sessions.backgroundTimeSeconds}, 0), ${observedBackgroundTimeSeconds})
@@ -1386,13 +1353,30 @@ export async function processEventsArtifact(
             .where(eq(sessions.id, job.sessionId));
     }
 
+    // Keep this append last: no later work can fail and leave the file
+    // pending after its purchases have already been appended.
+    const sessionChanges: Record<string, unknown> = {};
+    if (customEventsForStorage.length || gameplayMarkersForStorage.length) {
+        sessionChanges.events = sessionEventAppend(sessions.events, customEventsForStorage, gameplayMarkersForStorage);
+    }
+    if (Object.keys(metadataUpdates).length) {
+        sessionChanges.metadata = sql`${sessions.metadata} || ${JSON.stringify(metadataUpdates)}::jsonb`;
+        const webReferral = normalizeMetadataString(metadataUpdates.webReferral, 255);
+        if (webReferral) sessionChanges.webReferral = webReferral;
+    }
+    if (Object.keys(sessionChanges).length) sessionChanges.updatedAt = new Date();
+
+    const timing = earliestClientEventAt || latestClientEventAt ? {
+        startTime: earliestClientEventAt?.getTime() ?? null,
+        endTime: latestClientEventAt?.getTime() ?? null,
+    } : {};
+    if (options.deferRollupCommit) return { sessionChanges, timing };
+
     if (earliestClientEventAt || latestClientEventAt) {
-        await db.update(recordingArtifacts)
-            .set({
-                startTime: earliestClientEventAt?.getTime() ?? null,
-                endTime: latestClientEventAt?.getTime() ?? null,
-            })
-            .where(eq(recordingArtifacts.id, job.artifactId));
+        await db.update(recordingArtifacts).set(timing).where(eq(recordingArtifacts.id, job.artifactId));
+    }
+    if (Object.keys(sessionChanges).length) {
+        await db.update(sessions).set(sessionChanges).where(eq(sessions.id, job.sessionId));
     }
 
     log.debug({
@@ -1401,4 +1385,5 @@ export async function processEventsArtifact(
         touchCount,
         rageTapCount,
     }, 'Events artifact processed');
+    return undefined;
 }

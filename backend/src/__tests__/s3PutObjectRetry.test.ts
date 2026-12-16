@@ -169,6 +169,15 @@ describe('S3 PutObject OperationAborted retry', () => {
         expect(isRetryableS3PutOperationAborted(err)).toBe(false);
     });
 
+    it('never overwrites an existing object during Redis lease failure', async () => {
+        mocks.send.mockRejectedValueOnce(Object.assign(new Error('exists'), { $metadata: { httpStatusCode: 412 } }));
+        const result = await uploadToS3ForArtifact('project_1', 'event.gz', Buffer.from('original'),
+            'application/gzip', { kind: 'events' }, mocks.endpoint.id, { createOnly: true });
+        expect(result.success).toBe(false);
+        expect(mocks.send).toHaveBeenCalledOnce();
+        expect(mocks.send.mock.calls[0][0].input.IfNoneMatch).toBe('*');
+    });
+
     it('retries a replayable PutObject conflict and preserves every command input', async () => {
         vi.useFakeTimers();
         vi.spyOn(Math, 'random').mockReturnValue(0.5);

@@ -15,6 +15,7 @@ import { generateS3Key, getEndpointForSession } from '../db/s3.js';
 import { apiKeyAuth, requireScope, asyncHandler, ApiError } from '../middleware/index.js';
 import {
     ingestBatchDeviceRateLimiter,
+    ingestBatchCompleteProjectRateLimiter,
     ingestBatchProjectRateLimiter,
     ingestSegmentProjectRateLimiter,
     ingestSegmentDeviceRateLimiter,
@@ -410,7 +411,7 @@ router.post(
     '/batch/complete',
     apiKeyAuth,
     requireScope('ingest'),
-    ingestBatchProjectRateLimiter,
+    ingestBatchCompleteProjectRateLimiter,
     asyncHandler(async (req, res) => {
         const { batchId, actualSizeBytes, eventCount, frameCount, sdkTelemetry } = req.body;
         const projectId = req.project!.id;

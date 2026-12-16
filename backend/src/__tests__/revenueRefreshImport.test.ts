@@ -84,7 +84,10 @@ describe('refreshRecentCustomEventRevenue', () => {
         expect(mocks.deletes).toBe(0);
         const { sql, params } = dialect.sqlToQuery(mocks.executed[0] as SQL);
         expect(sql).toContain('s.started_at >=');
-        expect(sql).not.toContain('s.updated_at >=');
+        // No change filter on the six-hour window. Earlier sessions must
+        // have both a recent update and a matching indexed event.
+        expect(sql).toMatch(/AND \(s\.started_at >= \$\d+\s+OR \(s\.started_at >= \$\d+\s+AND s\.updated_at >=/);
+        expect(sql).toContain('s.events @>');
         // Re-importing unchanged purchases writes nothing.
         expect(sql).toContain('IS DISTINCT FROM');
         const since = params.find((param): param is Date => param instanceof Date);
@@ -178,8 +181,10 @@ describe('scheduled revenue freshness', () => {
         expect(sql).toContain('s.started_at >=');
         expect(sql).toContain('s.updated_at >=');
         const dates = params.filter((p): p is Date => p instanceof Date);
-        expect(dates).toHaveLength(2);
-        expect(Math.round((Date.now() - dates[1].getTime()) / 60000)).toBe(15);
+        expect(sql).toContain('s.events @>');
+        expect(params).toContain('[{"name":"purchase_completed"}]');
+        expect(params).toContain('[{"type":"purchase_completed"}]');
+        expect(dates.map(d => Math.round((Date.now() - d.getTime()) / 60000))).toEqual([15, 360, 10080]);
         expect(mocks.deletes).toBe(0);
     });
 

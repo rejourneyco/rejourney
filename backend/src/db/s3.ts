@@ -724,7 +724,8 @@ async function putObjectToEndpoint(
     key: string,
     body: Buffer | string,
     contentType: string,
-    metadata?: Record<string, string>
+    metadata?: Record<string, string>,
+    createOnly = false,
 ): Promise<void> {
     const { client, bucket } = getS3ClientForEndpoint(endpoint);
     const input = {
@@ -733,6 +734,7 @@ async function putObjectToEndpoint(
         Body: body,
         ContentType: contentType,
         Metadata: metadata,
+        ...(createOnly ? { IfNoneMatch: '*' } : {}),
         ...(endpoint.storageClass ? { StorageClass: endpoint.storageClass as any } : {}),
     };
 
@@ -1281,14 +1283,15 @@ export async function uploadToS3ForArtifact(
     body: Buffer | string,
     contentType: string = 'application/octet-stream',
     metadata?: Record<string, string>,
-    endpointId?: string | null
+    endpointId?: string | null,
+    options?: { createOnly?: boolean },
 ): Promise<{ success: boolean; endpointId: string; error?: string }> {
     try {
         const endpoint = endpointId
             ? (await getEndpointById(endpointId)) || await getEndpointForProject(projectId)
             : await getEndpointForProject(projectId);
 
-        await putObjectToEndpoint(endpoint, key, body, contentType, metadata);
+        await putObjectToEndpoint(endpoint, key, body, contentType, metadata, options?.createOnly);
         logger.debug({ key, endpointId: endpoint.id }, 'Uploaded artifact to S3');
 
         uploadToShadows(projectId, key, body, contentType, metadata).catch(err => {

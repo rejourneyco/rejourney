@@ -1539,7 +1539,7 @@ export async function refreshRecentCustomEventRevenue(projectId: string, backgro
         if (!config) return false;
         await rebuildCustomEventRevenueTransactions(
             connection, config, new Date(Date.now() - REFRESH_IMPORT_WINDOW_MS),
-            background ? new Date(Date.now() - RECENT_CHANGE_OVERLAP_MS) : undefined,
+            { changedSince: background ? new Date(Date.now() - RECENT_CHANGE_OVERLAP_MS) : undefined },
         );
         return true;
     } catch (err) {
@@ -3113,13 +3113,13 @@ async function rebuildCustomEventRevenueTransactions(
     connection: NonNullable<Awaited<ReturnType<typeof getProviderConnection>>>,
     config: CustomRevenueEventConfig,
     since: Date | null,
-    changedSince?: Date,
+    recent?: { changedSince?: Date },
 ): Promise<number> {
     const normalizedConfig = normalizeCustomEventConfig(config);
     if (!normalizedConfig) throw new Error('A revenue custom event name is required');
 
     const amountMultiplier = normalizedConfig.amountUnit === 'minor' ? 1 : 100;
-    const eventNames = [
+    const configuredNames = [
         normalizedConfig.revenueEventName,
         normalizedConfig.refundEventName,
         normalizedConfig.subscriberEventName,
@@ -3127,12 +3127,28 @@ async function rebuildCustomEventRevenueTransactions(
         normalizedConfig.subscriptionStartedEventName,
         normalizedConfig.cancellationEventName,
         normalizedConfig.conversionEventName,
-    ]
-        .filter((value): value is string => Boolean(value))
-        .map((value) => value.toLowerCase());
+    ].filter((value): value is string => Boolean(value));
+    const eventNames = configuredNames.map((value) => value.toLowerCase());
 
     if (eventNames.length === 0) return 0;
     const eventNameArraySql = sql`ARRAY[${sql.join(eventNames.map((eventName) => sql`${eventName}`), sql`, `)}]::text[]`;
+
+    // An upload can arrive after its session has left the six-hour window.
+    // Include late files from the queue recovery period without walking seven
+    // days of sessions. Both containment checks use sessions_events_path_idx.
+    // Keep the original case-insensitive scan for the entire recent window.
+    const lateNames = [...new Set([...configuredNames, ...eventNames])];
+    const lateMatches = sql.join(lateNames.flatMap(name => [
+        sql`s.events @> ${JSON.stringify([{ name }])}::jsonb`,
+        sql`s.events @> ${JSON.stringify([{ type: name }])}::jsonb`,
+    ]), sql` OR `);
+    const lateCutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const timeFilter = !since ? sql`` : !recent ? sql`AND s.started_at >= ${since}` : sql`
+        ${recent.changedSince ? sql`AND s.updated_at >= ${recent.changedSince}` : sql``}
+        AND (s.started_at >= ${since}
+             OR (s.started_at >= ${lateCutoff}
+                 ${recent.changedSince ? sql`` : sql`AND s.updated_at >= ${since}`}
+                 AND (${lateMatches})))`;
 
     if (!since) {
         await db
@@ -3174,8 +3190,7 @@ async function rebuildCustomEventRevenueTransactions(
           FROM ${sessions} s
           CROSS JOIN LATERAL jsonb_array_elements(s.events) WITH ORDINALITY AS events(event, ordinality)
           WHERE s.project_id = ${connection.projectId}
-            ${since ? sql`AND s.started_at >= ${since}` : sql``}
-            ${changedSince ? sql`AND s.updated_at >= ${changedSince}` : sql``}
+            ${timeFilter}
         ),
         normalized AS (
           SELECT

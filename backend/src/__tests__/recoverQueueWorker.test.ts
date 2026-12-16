@@ -12,7 +12,7 @@ function setup() {
         hexists: vi.fn(async () => 0), set: vi.fn(async (): Promise<string | null> => 'OK'),
     };
     const worker = Object.assign(new EventEmitter(), {
-        client: Promise.resolve(redis), isPaused: () => false,
+        client: Promise.resolve(redis), isPaused: () => false, isRunning: vi.fn(() => true),
         keys: { wait: 'wait', delayed: 'delayed', meta: 'meta' },
         toKey: (name: string) => 'test:' + name,
     });
@@ -21,6 +21,18 @@ function setup() {
     const oom = () => worker.emit('error', new Error('OOM command not allowed'));
     return { redis, worker, restart, oom };
 }
+
+it('detects a stopped loop even if the last active event cancelled the error timer', async () => {
+    const { worker, restart, oom } = setup();
+    oom();
+    worker.emit('active');
+    worker.isRunning.mockReturnValue(false);
+    await vi.advanceTimersByTimeAsync(240000);
+    expect(restart).toHaveBeenCalledOnce();
+    worker.emit('closing');
+    await vi.advanceTimersByTimeAsync(240000);
+    expect(restart).toHaveBeenCalledOnce();
+});
 
 it('waits for writable Redis and a recovery permit, then restarts once', async () => {
     const { redis, restart, oom } = setup();

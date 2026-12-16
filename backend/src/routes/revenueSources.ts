@@ -1,3 +1,4 @@
+import { asyncHandler } from '../middleware/errorHandler.js';
 import { Router, Request, Response, NextFunction } from 'express';
 import { and, eq } from 'drizzle-orm';
 
@@ -92,7 +93,7 @@ revenueProjectRouter.get(
     sessionAuth,
     dashboardRateLimiter,
     requireProjectAccess,
-    async (req, res) => {
+    asyncHandler(async (req, res) => {
         if (!req.project || !req.user) {
             res.status(401).json({ error: 'Unauthorized' });
             return;
@@ -111,7 +112,7 @@ revenueProjectRouter.get(
         });
 
         res.json(overview);
-    },
+    }),
 );
 
 revenueProjectRouter.get(

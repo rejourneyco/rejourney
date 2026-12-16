@@ -19,8 +19,11 @@ import { assertSessionAcceptsNewIngestWork } from '../services/sessionIngestImmu
 
 const router = Router();
 // Keep slow object storage from retaining unbounded relay bodies in the API.
-const MAX_DIRECT_UPLOADS_PER_PROCESS = 4;
-let directUploadsInProgress = 0;
+const directUploads = { active: 0, limit: 4 };
+// Separate capacity for small event payloads. At most 2 MiB of event bodies
+// per process can be in this lane. Large replays keep their original cap.
+const smallEventUploads = { active: 0, limit: 32 };
+const SMALL_EVENT_MAX_BYTES = 64 * 1024;
 
 function parseContentLength(value: string | undefined): number | null {
     if (!value) return null;
@@ -233,14 +236,20 @@ router.put(
         }
 
         const directThreshold = config.INGEST_RELAY_DIRECT_STORAGE_MIN_BYTES;
-        const eligibleForDirectUpload = directThreshold > 0 && body.byteLength >= directThreshold;
+        const pendingEvent = artifact.kind === 'events' && artifact.status === 'pending' && body.length > 0;
+        const smallEvent = pendingEvent && body.byteLength <= SMALL_EVENT_MAX_BYTES;
+        const slots = smallEvent ? smallEventUploads : directUploads;
+        const eligibleForDirectUpload = directThreshold > 0 && (pendingEvent || body.byteLength >= directThreshold);
         const lease = eligibleForDirectUpload ? await acquireLock(`ingest:relay-upload:${artifact.id}`, 30_000) : null;
         if (lease?.outcome === 'held_by_other') {
             throw ApiError.serviceUnavailable('Another upload for this artifact is in progress');
         }
 
         try {
-            if (lease?.outcome === 'acquired' && directUploadsInProgress < MAX_DIRECT_UPLOADS_PER_PROCESS) {
+            // An unavailable Redis lease must never allow an unconditional
+            // overwrite. A conditional PUT can still durably store the event.
+            const createOnly = lease?.outcome === 'unavailable' && pendingEvent;
+            if ((lease?.outcome === 'acquired' || createOnly) && slots.active < slots.limit) {
                 const [currentArtifact] = await db.select({ status: recordingArtifacts.status })
                     .from(recordingArtifacts)
                     .where(eq(recordingArtifacts.id, artifact.id))
@@ -254,14 +263,15 @@ router.put(
                     throw ApiError.conflict(`Artifact is not accepting uploads in status ${currentArtifact.status}`);
                 }
 
-                if (currentArtifact.status === 'pending' && directUploadsInProgress < MAX_DIRECT_UPLOADS_PER_PROCESS) {
-                    directUploadsInProgress++;
+                if (currentArtifact.status === 'pending' && slots.active < slots.limit) {
+                    slots.active++;
                     try {
                         const upload = await uploadToS3ForArtifact(
                             session.projectId, artifact.s3ObjectKey, body,
                             'application/octet-stream',
                             { artifact_id: artifact.id, session_id: session.id, kind: artifact.kind },
                             artifact.endpointId,
+                            createOnly ? { createOnly: true } : undefined,
                         );
                         if (upload.success) {
                             const state = await markArtifactUploadStored({
@@ -270,6 +280,8 @@ router.put(
                                 contentType,
                                 endpointId: upload.endpointId,
                                 onlyIfPending: true,
+                                expectedObjectKey: artifact.s3ObjectKey,
+                                expectedEndpointId: artifact.endpointId,
                             });
                             if (state.ignored) {
                                 throw ApiError.conflict('Artifact stopped accepting uploads');
@@ -281,13 +293,21 @@ router.put(
                             res.status(204).end();
                             return;
                         }
+                        if (createOnly) {
+                            // A conflicting PUT may already own the object. Never
+                            // schedule a flush that could overwrite that object.
+                            throw ApiError.serviceUnavailable('Event storage unavailable, retry upload');
+                        }
                         log.warn({ error: upload.error }, 'ingest.relay_direct_storage_falling_back');
                     } finally {
-                        directUploadsInProgress--;
+                        slots.active--;
                     }
                 }
             }
 
+            if (createOnly) {
+                throw ApiError.serviceUnavailable('Event storage busy, retry upload');
+            }
             try {
                 await setArtifactBuffer(artifact.id, body);
                 const bufferState = await markArtifactBuffered(artifact.id);

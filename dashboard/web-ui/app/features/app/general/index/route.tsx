@@ -43,7 +43,8 @@ import {
     getDashboardOverviewHeavy,
     getGeoSummary,
     getGrowthObservability,
-    getInsightsTrends,
+    getGeneralTrends,
+    getActivityPreview,
     getObservabilityDeepMetrics,
     getRevenueEventPreview,
     getRevenueOverview,
@@ -59,7 +60,8 @@ import {
     disconnectRevenueSource,
     GeoSummary,
     GrowthObservability,
-    InsightsTrends,
+    GeneralTrends,
+    ActivityPreview,
     ObservabilityDeepMetrics,
     RevenueOverview,
     RevenueProvider,
@@ -646,10 +648,6 @@ const GA4CardGhost: React.FC<{
 type TrendChartRow = {
     dateKey: string;
     sessions: number;
-    crashes: number;
-    errorCount: number;
-    apiErrorRate: number;
-    totalApiCalls: number;
     dau: number;
     mau: number | null;
     avgDurationSeconds: number;
@@ -1695,7 +1693,7 @@ const RevenueImpactSectionView: React.FC<{
                 ? 'Disconnected'
                 : status === 'connected'
                     ? 'Connected'
-                    : 'Not connected';
+                    : error && !revenue ? 'Status unavailable' : 'Not connected';
 
     const activeProviderMeta = activeProvider ? REVENUE_PROVIDER_META[activeProvider] : null;
     const accountLabel = connection?.accountName || connection?.accountId || activeProviderMeta?.shortLabel || 'Revenue source';
@@ -2656,7 +2654,11 @@ export const GeneralOverview: React.FC = () => {
     const [isSessionsLoading, setIsSessionsLoading] = useState(false);
     const [isTopUsersLoading, setIsTopUsersLoading] = useState(false);
     const [topUsersFromBackend, setTopUsersFromBackend] = useState<TopUserEntry[]>([]);
-    const [trends, setTrends] = useState<InsightsTrends | null>(null);
+    const [trends, setTrends] = useState<GeneralTrends | null>(null);
+    const [preview, setPreview] = useState<(ActivityPreview & { scope: string }) | null>(null);
+    const trendScope = JSON.stringify([selectedProject?.id, timeRange, platform]);
+    const activityPreview = !trends && preview?.scope === trendScope ? preview : null;
+    const activityDays = trends?.daily ?? activityPreview?.daily;
     const [overviewObs, setOverviewObs] = useState<GrowthObservability | null>(null);
     const [deepMetrics, setDeepMetrics] = useState<ObservabilityDeepMetrics | null>(null);
     const [engagementTrends, setEngagementTrends] = useState<UserEngagementTrends | null>(null);
@@ -2837,9 +2839,25 @@ export const GeneralOverview: React.FC = () => {
             setFailedSections((current) => current.includes(label) ? current : [...current, label]);
         };
 
-        getInsightsTrends(selectedProject.id, timeRange, normalizedPlatform)
+        // Most visits hit the full series cache. A cold, platform-filtered
+        // history can still take minutes, so paint dated counts while it builds.
+        const projectId = selectedProject.id;
+        setTrends(null);
+        setPreview(null);
+        let loaded = false;
+        const timer = !isDemoMode && normalizedPlatform && timeRange === 'all'
+            ? window.setTimeout(() => {
+                if (isCancelled || loaded) return;
+                void getActivityPreview(projectId, normalizedPlatform).then(data => {
+                    if (!isCancelled && !loaded && data.daily.length) setPreview({ ...data, scope: trendScope });
+                }).catch(() => { /* The full request still owns the error state. */ });
+            }, 400)
+            : undefined;
+        getGeneralTrends(projectId, timeRange, normalizedPlatform)
             .then((data) => {
                 if (isCancelled) return;
+                loaded = true;
+                setPreview(null);
                 setTrends(data || null);
                 markReady('trends');
             })
@@ -2849,7 +2867,10 @@ export const GeneralOverview: React.FC = () => {
                 markFailed('trends');
             });
 
-        getGrowthObservability(selectedProject.id, observabilityRange, observabilityMode, normalizedPlatform)
+        // General only draws custom events from this response. Both modes
+        // read those from the same daily rollup. Full mode also samples
+        // sessions for first-visit metrics that are shown on a different page.
+        getGrowthObservability(selectedProject.id, observabilityRange, 'summary', normalizedPlatform)
             .then((data) => {
                 if (isCancelled) return;
                 setOverviewObs(data || null);
@@ -2899,8 +2920,9 @@ export const GeneralOverview: React.FC = () => {
 
         return () => {
             isCancelled = true;
+            if (timer !== undefined) window.clearTimeout(timer);
         };
-    }, [lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
+    }, [isDemoMode, lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform, trendScope]);
 
     useEffect(() => {
         if (!lensReady || !selectedProject?.id || !loadRetention) return;
@@ -3054,27 +3076,23 @@ export const GeneralOverview: React.FC = () => {
     }, [lensReady, manualRefreshVersion, selectedProject?.id, timeRange, platform]);
 
     const trendChartData = useMemo<TrendChartRow[]>(() => {
-        if (!trends?.daily?.length) return [];
+        if (!activityDays?.length) return [];
 
-        return trends.daily
+        return activityDays
             .map((entry) => {
                 const dateKey = toUtcDateKey(entry.date);
                 if (!dateKey) return null;
                 return {
                     dateKey,
-                    sessions: Number(entry.sessions || 0),
-                    crashes: Number(entry.crashes || 0),
-                    errorCount: Number(entry.errorCount || 0),
-                    apiErrorRate: Number(entry.apiErrorRate || 0),
-                    totalApiCalls: Number(entry.totalApiCalls || 0),
+                    sessions: 'sessions' in entry ? Number(entry.sessions || 0) : 0,
                     dau: Number(entry.dau || 0),
                     mau: typeof entry.mau === 'number' ? entry.mau : null,
-                    avgDurationSeconds: Number(entry.avgDurationSeconds || 0),
+                    avgDurationSeconds: 'avgDurationSeconds' in entry ? Number(entry.avgDurationSeconds || 0) : 0,
                 };
             })
             .filter((row): row is TrendChartRow => Boolean(row))
             .sort((a, b) => a.dateKey.localeCompare(b.dateKey));
-    }, [trends]);
+    }, [activityDays]);
 
     const activitySummary = useMemo(() => {
         if (!trendChartData.length) {
@@ -3115,10 +3133,10 @@ export const GeneralOverview: React.FC = () => {
     }, [trendChartData]);
 
     const versionChartData = useMemo<VersionChartRow[]>(() => {
-        if (!trends?.daily?.length) return [];
+        if (!activityDays?.length) return [];
 
         const versionSet = new Set<string>();
-        for (const day of trends.daily) {
+        for (const day of activityDays) {
             const breakdown = day.appVersionDauBreakdown || day.appVersionBreakdown || {};
             for (const version of Object.keys(breakdown)) {
                 if (isKnownVersion(version)) versionSet.add(version);
@@ -3127,7 +3145,7 @@ export const GeneralOverview: React.FC = () => {
 
         const versions = Array.from(versionSet).sort();
 
-        return trends.daily
+        return activityDays
             .map((entry) => {
                 const dateKey = toUtcDateKey(entry.date);
                 if (!dateKey) return null;
@@ -3140,7 +3158,7 @@ export const GeneralOverview: React.FC = () => {
                 return row;
             })
             .filter((row): row is VersionChartRow => Boolean(row));
-    }, [trends]);
+    }, [activityDays]);
 
     const versionKeys = useMemo(() => {
         if (!versionChartData.length) return [];
@@ -3721,7 +3739,7 @@ export const GeneralOverview: React.FC = () => {
         || isSessionsLoading
         || (topUsersNear && isTopUsersSectionLoading)
         || isRevenueImpactLoading;
-    const isTrendsLoading = isSectionLoading('trends');
+    const isTrendsLoading = isSectionLoading('trends') && !activityPreview;
     const isObservabilityLoading = isSectionLoading('observability');
     const isDeepMetricsLoading = isSectionLoading('deepMetrics');
     const isEngagementLoading = isSectionLoading('engagement');
@@ -3856,6 +3874,12 @@ export const GeneralOverview: React.FC = () => {
                                     <GA4CardGhost title="User activity over time" className="xl:col-span-5" minHeight="210px" />
                                 ) : (
                                 <GA4Card title="User activity over time" className="xl:col-span-5">
+                                {activityPreview && (
+                                    <p className="mb-2 text-xs text-[#5f6368]" role="status">
+                                        Daily snapshots from {activityPreview.daily[0].date} through {activityPreview.dataCompleteThrough}.
+                                        {isSectionLoading('trends') ? ' Loading full history…' : ' Full history unavailable.'}
+                                    </p>
+                                )}
                                 <div className="mb-3 grid grid-cols-2 gap-3 text-left">
                                     <div>
                                         <span className="dashboard-label">Latest DAU</span>
@@ -3871,7 +3895,7 @@ export const GeneralOverview: React.FC = () => {
                                     </div>
                                     <div>
                                         <span className="dashboard-label">Latest sessions</span>
-                                        <div className="dashboard-value-md">{formatCompact(activitySummary.latestSessions)}</div>
+                                        <div className="dashboard-value-md">{activityPreview ? '—' : formatCompact(activitySummary.latestSessions)}</div>
                                     </div>
                                 </div>
                                 <div className="h-[130px]">
@@ -4245,13 +4269,13 @@ export const GeneralOverview: React.FC = () => {
                             </GA4Card>
                             )}
 
-                            {isTrendsLoading ? (
+                            {isSectionLoading('trends') ? (
                                 <GA4CardGhost title="Average engagement time per active user" className="xl:col-span-4" minHeight="160px" rows={2} />
                             ) : (
                             <GA4Card title="Average engagement time per active user" className="xl:col-span-4">
                                 <div className="mb-4 flex flex-wrap items-baseline gap-x-6 gap-y-3">
                                     <div>
-                                        <div className="dashboard-value-lg">{avgEngagementTime}</div>
+                                        <div className="dashboard-value-lg">{activityPreview ? 'Unavailable' : avgEngagementTime}</div>
                                     </div>
                                     <div>
                                         <span className="dashboard-label">Engaged user share</span>
@@ -4264,7 +4288,7 @@ export const GeneralOverview: React.FC = () => {
                                 </div>
                                 <div className="h-[130px]">
                                     <ResponsiveContainer width="100%" height="100%">
-                                        <LineChart data={engagementChartData} margin={{ top: 28, right: 8, left: -20, bottom: 0 }}>
+                                        <LineChart data={activityPreview ? [] : engagementChartData} margin={{ top: 28, right: 8, left: -20, bottom: 0 }}>
                                             <XAxis dataKey="dateKey" tick={{ fontSize: 10 }} tickFormatter={formatDateLabel} minTickGap={40} />
                                             <YAxis tick={{ fontSize: 10 }} />
                                             <Tooltip

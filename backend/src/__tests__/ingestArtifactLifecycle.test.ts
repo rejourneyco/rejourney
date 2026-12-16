@@ -184,6 +184,35 @@ describe('ingestArtifactLifecycle', () => {
         expect(mocks.reconcileSessionState).toHaveBeenCalledWith('session_1');
     });
 
+    it('recovers an event PUT whose database acknowledgement was interrupted', async () => {
+        const artifact = {
+            id: 'stored', sessionId: 'session', status: 'pending', kind: 'events',
+            s3ObjectKey: 'event-key', endpointId: 'primary',
+        };
+        queueJoinedSelectRows([artifact, { ...artifact, id: 'unknown' }]);
+        mocks.inspectArtifactObject
+            .mockResolvedValueOnce({ status: 'present', sizeBytes: 123 })
+            .mockResolvedValueOnce({ status: 'unknown' });
+        queueJoinedSelectResult({ artifact, session: { id: 'session', projectId: 'project', status: 'processing' } });
+        mockAbandonedIds(['stored']);
+        expect(await abandonExpiredPendingArtifacts()).toBe(0);
+        expect(mocks.enqueueArtifactJob).toHaveBeenCalledWith(expect.objectContaining({
+            artifactId: 'stored', projectId: 'project', kind: 'events',
+        }));
+        expect(mocks.removeArtifactJobIfQueued).not.toHaveBeenCalled();
+    });
+
+    it('does not resurrect a pending object if its registration changed during inspection', async () => {
+        const artifact = { id: 'conflict', sessionId: 'session', status: 'pending', kind: 'events', s3ObjectKey: 'new' };
+        queueJoinedSelectResult({ artifact, session: { id: 'session', projectId: 'project', status: 'processing' } });
+        const result = await markArtifactUploadStored({
+            artifactId: 'conflict', onlyIfPending: true, expectedObjectKey: 'previous', sizeBytes: 100,
+        });
+        expect(result.ignored).toBe(true);
+        expect(mocks.db.update).not.toHaveBeenCalled();
+        expect(mocks.enqueueArtifactJob).not.toHaveBeenCalled();
+    });
+
     it('preserves existing objects and unavailable storage results during abandonment', async () => {
         queueJoinedSelectRows(['present', 'unknown', 'missing'].map((id) => ({
             id, sessionId: 'session_1', kind: 'screenshots', projectId: 'project_1',
@@ -592,6 +621,21 @@ describe('ingestArtifactLifecycle', () => {
             'session_1',
             expect.objectContaining({ at: expect.any(Date) }),
         );
+    });
+
+    it('defers processing a stored event when Redis is full and recovers it on a later sweep', async () => {
+        const artifact = { id: 'event', sessionId: 's', status: 'pending', kind: 'events', s3ObjectKey: 'ev' };
+        queueJoinedSelectResult({ artifact, session: { id: 's', projectId: 'project', status: 'processing' } });
+        mocks.enqueueArtifactJob.mockRejectedValueOnce(new Error('OOM command not allowed'));
+        expect(await markArtifactUploadStored({ artifactId: 'event', sizeBytes: 100 }))
+            .toMatchObject({ ignored: false, queued: false, alreadyCompleted: false });
+        expect(mocks.logger.warn).toHaveBeenCalledWith(expect.anything(), 'artifact.stored_event_enqueue_deferred');
+        queueJoinedSelectRows([{ artifact: { ...artifact, status: 'uploaded' }, projectId: 'project' }]);
+        queueJoinedSelectRows([]);
+        queueJoinedSelectRows([]);
+        expect(await queueRecoverableArtifacts(10)).toBe(1);
+        expect(mocks.enqueueArtifactJob).toHaveBeenCalledTimes(2);
+        expect(mocks.enqueueArtifactJob.mock.calls[1]).toEqual(mocks.enqueueArtifactJob.mock.calls[0]);
     });
 
     it('recovers buffered artifacts by re-enqueueing flush jobs', async () => {
