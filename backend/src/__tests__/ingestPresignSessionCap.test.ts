@@ -197,6 +197,62 @@ describe('presign per-session cap', () => {
         mocks.prepareReplayArtifactForUpload.mockResolvedValue({ artifact: { id: 'artifact-1' }, action: 'created', alreadyCompleted: false });
     });
 
+    const upload = { ...requests[0][2], eventUploadKey: Buffer.alloc(32, 17).toString('base64') };
+
+    it('gives a native retry the original batch ID and storage location', async () => {
+        const first = await post('/presign', upload);
+        mocks.registerPendingArtifact.mockResolvedValueOnce({
+            id: 'artifact-1', s3ObjectKey: 'original/key', endpointId: 'original-store', status: 'pending',
+        });
+        const second = await post('/presign', upload);
+        expect(second.body).toMatchObject({
+            batchId: first.body.batchId, s3Key: 'original/key', endpointId: 'original-store',
+            sessionId: SESSION_ID, presignedUrl: expect.any(String),
+        });
+        expect(first.body.batchId).not.toContain(upload.eventUploadKey);
+        expect(first.body.batchId).toMatch(new RegExp('^batch_' + SESSION_ID + '_events_3_e[0-9a-f]{32}$'));
+        for (const [params] of mocks.registerPendingArtifact.mock.calls) {
+            expect(params).toMatchObject({
+                clientUploadId: first.body.batchId, reuseEventUpload: true, projectId: 'project-1',
+                sessionId: SESSION_ID, declaredSizeBytes: 512, kind: 'events',
+            });
+        }
+    });
+
+    it('returns the successor batch ID for completion after an empty presign expired', async () => {
+        const first = await post('/presign', upload);
+        const successor = first.body.batchId + 'r';
+        mocks.registerPendingArtifact.mockResolvedValueOnce({
+            id: 'next', s3ObjectKey: 'next/key', endpointId: 'next-store', clientUploadId: successor,
+        });
+        const result = await post('/presign', upload);
+        expect(result.body).toMatchObject({ batchId: successor, s3Key: 'next/key', endpointId: 'next-store' });
+    });
+
+    it('keeps distinct uploads separate even with the same batch number and size', async () => {
+        const a = await post('/presign', upload);
+        const b = await post('/presign', { ...upload, eventUploadKey: Buffer.alloc(32, 18).toString('base64') });
+        expect(a.body.batchId).not.toEqual(b.body.batchId);
+        expect(mocks.registerPendingArtifact.mock.calls[0][0].reuseEventUpload).toBe(true);
+    });
+
+    it.each([
+        { eventUploadKey: undefined }, { eventUploadKey: null }, { eventUploadKey: 'short' },
+        { eventUploadKey: 'A'.repeat(43) + '!' }, { eventUploadKey: ['upload'] },
+        { eventUploadKey: 'B'.repeat(43) + '=' }, { contentType: 'crashes' }, { contentType: 'anrs' },
+    ])('leaves legacy or non-event requests unlinked (%j)', async (change) => {
+        const first = await post('/presign', { ...upload, ...change });
+        const second = await post('/presign', { ...upload, ...change });
+        expect(first.body.batchId).not.toBe(second.body.batchId);
+        expect(mocks.registerPendingArtifact.mock.calls[0][0].reuseEventUpload).toBeFalsy();
+    });
+
+    it('still checks the session cap on keyed retries', async () => {
+        mocks.incrementSessionArtifactCount.mockResolvedValue(MAX_ARTIFACTS_PER_SESSION + 1);
+        expect((await post('/presign', upload)).body.skipUpload).toBe(true);
+        expect(mocks.registerPendingArtifact).not.toHaveBeenCalled();
+    });
+
     it.each(requests)('issues an upload URL for %s while the session is under the cap, counting it once', async (_kind, path, body) => {
         const res = await post(path, body);
 

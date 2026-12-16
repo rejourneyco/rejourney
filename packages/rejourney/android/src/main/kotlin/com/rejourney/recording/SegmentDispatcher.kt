@@ -27,6 +27,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -888,6 +889,7 @@ class SegmentDispatcher private constructor() {
             if (upload.contentType == "events") {
                 put("contentType", "events")
                 put("batchNumber", upload.batchNumber)
+                put("eventUploadKey", upload.eventUploadKey())
             } else {
                 put("kind", upload.contentType)
                 put("startTime", upload.rangeStart)
@@ -1160,6 +1162,14 @@ class SegmentDispatcher private constructor() {
             "totalBytesEvicted" to payload.optLong("totalBytesEvicted", 0),
         )
     }
+}
+
+// Retries keep the random persistence key. Include the bytes so independent
+// batches and even a changed payload never share an upload identity.
+private fun PendingUpload.eventUploadKey(): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    digest.update(persistenceKey.toByteArray(Charsets.UTF_8))
+    return Base64.encodeToString(digest.digest(payload), Base64.NO_WRAP)
 }
 
 private data class PendingUpload(

@@ -45,6 +45,20 @@ export function parseRequestedSizeBytes(value: unknown): number {
     return Math.floor(parsed);
 }
 
+// Match retries of a single native upload, never just a session, counter or
+// payload size. The SDK hashes a per-upload UUID and its compressed bytes.
+// Keep the existing batch ID structure for completion and old clients.
+export function eventUploadSuffix(
+    projectId: string, sessionId: string, batchNumber: unknown, sizeBytes: number, key: unknown,
+): string | null {
+    if (!Number.isSafeInteger(batchNumber) || typeof key !== 'string' || key.length !== 44) return null;
+    const digest = Buffer.from(key, 'base64');
+    if (digest.length !== 32 || digest.toString('base64') !== key) return null;
+    return 'e' + createHash('sha256')
+        .update(JSON.stringify([projectId, sessionId, batchNumber, sizeBytes]))
+        .update(digest).digest('hex').slice(0, 32);
+}
+
 export function parseBatchId(batchId: string): {
     sessionId: string;
     contentType: string;

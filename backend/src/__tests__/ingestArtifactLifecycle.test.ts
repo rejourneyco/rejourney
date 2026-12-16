@@ -171,6 +171,60 @@ describe('ingestArtifactLifecycle', () => {
         mocks.inspectArtifactObject.mockReset();
     });
 
+    describe('native event upload retry', () => {
+        const session = { id: 'session_1', projectId: 'project_1', status: 'processing' };
+        const params = {
+            projectId: 'project_1', sessionId: 'session_1', kind: 'events', clientUploadId: 'batch_session_1_events_2_e1',
+            s3ObjectKey: 'another-key', endpointId: 'new-endpoint', declaredSizeBytes: 234,
+            reuseEventUpload: true, prefetchedSession: session,
+        };
+        const existing = {
+            id: 'winner', kind: 'events', clientUploadId: params.clientUploadId, sessionId: session.id,
+            s3ObjectKey: 'winner-key', endpointId: 'winner-store', declaredSizeBytes: 234, status: 'pending',
+        };
+        function insertResult(rows: unknown[]) {
+            const onConflictDoNothing = vi.fn(() => ({ returning: async () => rows }));
+            mocks.db.insert.mockReturnValueOnce({ values: () => ({ onConflictDoNothing }) });
+            return onConflictDoNothing;
+        }
+
+        it('uses one insert on the first attempt with the client upload ID as conflict target', async () => {
+            const conflict = insertResult([existing]);
+            await expect(registerPendingArtifact(params)).resolves.toEqual(existing);
+            expect(conflict).toHaveBeenCalledWith({ target: 'recording_artifacts.client_upload_id' });
+            expect(mocks.db.select).not.toHaveBeenCalled();
+        });
+
+        it.each(['pending', 'buffered', 'uploaded', 'ready'])('keeps the %s winner intact', async (status) => {
+            insertResult([]);
+            const artifact = { ...existing, status };
+            queueJoinedSelectRows([{ artifact, session }]);
+            await expect(registerPendingArtifact(params)).resolves.toEqual(artifact);
+            expect(mocks.db.update).not.toHaveBeenCalled();
+            expect(mocks.db.insert).toHaveBeenCalledTimes(1);
+            expect(mocks.removeArtifactJobIfQueued).not.toHaveBeenCalled();
+        });
+
+        it.each([
+            { sessionId: 'another' }, { kind: 'screenshots' }, { declaredSizeBytes: 99 },
+            { clientUploadId: 'another' }, { status: 'abandoned' }, { status: 'failed' },
+        ])('never signs an unsafe winner (%j)', async (change) => {
+            insertResult([]);
+            queueJoinedSelectRows([{ artifact: { ...existing, ...change }, session }]);
+            await expect(registerPendingArtifact(params)).rejects.toThrow(/conflict/i);
+            expect(mocks.db.update).not.toHaveBeenCalled();
+        });
+
+        it.each([null, { ...session, id: 'another' }, { ...session, projectId: 'another' },
+            { ...session, recordingDeleted: true }, { ...session, isReplayExpired: true },
+        ])('rechecks session ownership and eligibility after a conflict (%j)', async (owner) => {
+            insertResult([]);
+            queueJoinedSelectRows(owner ? [{ artifact: existing, session: owner }] : []);
+            await expect(registerPendingArtifact(params)).rejects.toThrow(/closed|conflict/i);
+            expect(mocks.db.update).not.toHaveBeenCalled();
+        });
+    });
+
     it('reconciles sessions when expired pending replay artifacts are abandoned', async () => {
         queueJoinedSelectRows([
             {
