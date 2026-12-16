@@ -384,8 +384,8 @@ async function getProjectForRevenue(projectId: string): Promise<{ id: string; te
     return project ?? null;
 }
 
-async function getActiveProvider(projectId: string): Promise<RevenueProvider | null> {
-    const [settings] = await dbRead
+async function getActiveProvider(projectId: string, source = dbRead): Promise<RevenueProvider | null> {
+    const [settings] = await source
         .select({ activeProvider: projectRevenueSourceSettings.activeProvider })
         .from(projectRevenueSourceSettings)
         .where(eq(projectRevenueSourceSettings.projectId, projectId))
@@ -1508,54 +1508,87 @@ async function releaseCustomEventImportLock(lease: RedisLease | null): Promise<v
     });
 }
 
-/**
- * Imports custom revenue events from sessions started in the last few hours, at most
- * once a minute per project. Skipped while another import holds the project, and when
- * Redis is unavailable to throttle it. Never throws.
- */
-export async function refreshRecentCustomEventRevenue(projectId: string, background = false): Promise<boolean> {
+type PendingRevenueScan = {
+    kind: 'reconcile';
+    projectId: string;
+    connectionId: string;
+    configFingerprint: string;
+    since: Date;
+    changedSince: Date;
+};
+
+type RecentRevenueImport =
+    | { kind: 'viewer'; projectId: string }
+    | { kind: 'scheduled'; projectId: string; pending?: PendingRevenueScan[] }
+    | PendingRevenueScan;
+
+/** Refresh on demand or for a single background project under one lease. */
+export function refreshRecentCustomEventRevenue(projectId: string, background = false): Promise<boolean> {
+    return runRecentRevenueImport({ projectId, kind: background ? 'scheduled' : 'viewer' });
+}
+
+async function runRecentRevenueImport(request: RecentRevenueImport): Promise<boolean> {
+    const { projectId } = request;
+    const background = request.kind !== 'viewer';
     let lease: RedisLease | null = null;
     try {
         if (runningProviderSyncs.has(providerSyncKey(projectId, 'custom_events'))) return false;
-        const claimed = await getRedis().set(
-            // A short background scan must never suppress the viewer's full refresh.
-            background ? `revenue:scheduled-recent:${projectId}` : `revenue:refresh-import:${projectId}`,
-            '1',
-            'EX',
-            REVENUE_REFRESH_INTERVAL_SECONDS,
-            'NX',
-        );
-        if (claimed !== 'OK') return false;
+        // The second pass is part of the original tick. It needs a fresh lease,
+        // but taking the throttle a second time would suppress reconciliation.
+        if (request.kind !== 'reconcile') {
+            const claimed = await getRedis().set(
+                background ? `revenue:scheduled-recent:${projectId}` : `revenue:refresh-import:${projectId}`,
+                '1',
+                'EX',
+                REVENUE_REFRESH_INTERVAL_SECONDS,
+                'NX',
+            );
+            if (claimed !== 'OK') return false;
+        }
         lease = await acquireCustomEventImportLock(projectId, 0);
         if (!lease) return false;
-        // Read under the lock, so a config saved meanwhile is the one imported.
-        const connection = await getProviderConnection(projectId, 'custom_events');
-        // 'syncing' means a full or scheduled import is running; it covers these sessions.
-        if (!connection || (connection.status !== 'connected' && (background || connection.status !== 'error'))) return false;
-        const config = normalizeCustomEventConfig(connection.customEventConfig);
-        if (!config) return false;
         const renewal = startRedisLeaseRenewal(getRedis(), lease);
         try {
-            const since = new Date(Date.now() - REFRESH_IMPORT_WINDOW_MS);
-            // Publish exact matches first. A busy project can take minutes to
-            // inspect every spelling, even with the normal change filter.
-            const changedSince = background ? new Date(Date.now() - RECENT_CHANGE_OVERLAP_MS) : undefined;
-            await rebuildCustomEventRevenueTransactions(connection, config, since, { indexed: true, changedSince });
-            renewal.signal.throwIfAborted();
+            const connection = await getProviderConnection(projectId, 'custom_events');
+            if (!connection || (connection.status !== 'connected' && (background || connection.status !== 'error'))) return false;
+            const config = normalizeCustomEventConfig(connection.customEventConfig);
+            if (!config) return false;
+            const fingerprint = JSON.stringify(config);
+            const since = request.kind === 'reconcile' ? request.since : new Date(Date.now() - REFRESH_IMPORT_WINDOW_MS);
+            const changedSince = request.kind === 'reconcile' ? request.changedSince
+                : background ? new Date(Date.now() - RECENT_CHANGE_OVERLAP_MS) : undefined;
 
-            // Keep case-insensitive reconciliation, and coalesce expensive
-            // repeat scans only after one succeeded. The indexed pass above
-            // always runs. A viewer still gets the full six-hour window.
+            if (request.kind === 'reconcile') {
+                // The lease was released while other projects ran. Check the
+                // primary so a provider switch or edit cannot reuse stale rules.
+                if (connection.id !== request.connectionId || fingerprint !== request.configFingerprint
+                    || await getActiveProvider(projectId, db) !== 'custom_events') return false;
+            } else {
+                renewal.signal.throwIfAborted();
+                await rebuildCustomEventRevenueTransactions(connection, config, since, { indexed: true, changedSince });
+                renewal.signal.throwIfAborted();
+            }
+
             const scope = background ? 'changes' : 'viewer';
             const key = `revenue:wide-refresh:${scope}:${projectId}`;
-            const fingerprint = JSON.stringify(config);
             const previous = await getRedis().get(key).catch(() => null);
-            if (previous !== fingerprint) {
-                const start = Date.now();
-                await rebuildCustomEventRevenueTransactions(connection, config, since, { changedSince });
-                if (Date.now() - start >= 30_000 && !renewal.signal.aborted) {
-                    await getRedis().set(key, fingerprint, 'EX', 240).catch(() => null);
-                }
+            renewal.signal.throwIfAborted();
+            if (previous === fingerprint) return true;
+            if (request.kind === 'scheduled' && request.pending && changedSince) {
+                // Freeze both lower bounds before releasing this lease. A slow
+                // intervening project must not age a mixed-case purchase out.
+                request.pending.push({
+                    kind: 'reconcile', projectId, connectionId: connection.id,
+                    configFingerprint: fingerprint, since, changedSince,
+                });
+                return true;
+            }
+
+            const start = Date.now();
+            await rebuildCustomEventRevenueTransactions(connection, config, since, { changedSince });
+            renewal.signal.throwIfAborted();
+            if (Date.now() - start >= 30_000) {
+                await getRedis().set(key, fingerprint, 'EX', 240).catch(() => null);
             }
             return true;
         } finally {
@@ -3704,11 +3737,20 @@ export async function sweepRecentRevenue(): Promise<void> {
                 eq(projectRevenueConnections.provider, 'custom_events'),
                 eq(projectRevenueConnections.status, 'connected'),
             ));
-        let refreshed = 0;
+        // Keep database concurrency at one. Check every project's indexed
+        // matches before any project starts a potentially long fallback scan.
+        const pending: PendingRevenueScan[] = [];
+        let indexed = 0;
         for (const { projectId } of active) {
-            if (await refreshRecentCustomEventRevenue(projectId, true)) refreshed++;
+            if (await runRecentRevenueImport({
+                kind: 'scheduled', projectId, pending: active.length > 1 ? pending : undefined,
+            })) indexed++;
         }
-        logger.info({ projects: active.length, refreshed, durationMs: Date.now() - started }, 'Recent revenue sweep complete');
+        let refreshed = indexed - pending.length;
+        for (const scan of pending) {
+            if (await runRecentRevenueImport(scan)) refreshed++;
+        }
+        logger.info({ projects: active.length, indexed, refreshed, durationMs: Date.now() - started }, 'Recent revenue sweep complete');
     } finally {
         recentSweepRunning = false;
     }

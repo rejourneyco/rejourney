@@ -183,6 +183,65 @@ describe('the Rejourney Events revenue overview', () => {
 });
 
 describe('scheduled revenue freshness', () => {
+    it('checks every active project before scanning alternative spellings', async () => {
+        const a = connection();
+        const b = { ...connection(), id: 'connection-2', projectId: 'project-2' };
+        const active = { activeProvider: 'custom_events' };
+        mocks.selectResults.push([a, b], [a], [b], [a], [active], [b], [active]);
+        const now = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+        // An intervening project is slow enough to move a boundary.
+        mocks.get.mockImplementationOnce(async () => {
+            clock.mockReturnValue(now + 4 * 60_000);
+            return null;
+        });
+        try {
+            await Promise.all([sweepRecentRevenue(), sweepRecentRevenue()]);
+        } finally {
+            clock.mockRestore();
+        }
+        const queries = mocks.executed.map(q => dialect.sqlToQuery(q as SQL));
+        expect(queries.map(q => [q.sql.includes('s.events @>'), q.params.includes(a.projectId)])).toEqual([
+            [true, true], [true, false], [false, true], [false, false],
+        ]);
+        expect(queries[2].params.filter((p): p is Date => p instanceof Date)
+            .map(p => (now - p.getTime()) / 60_000)).toEqual([360, 15]);
+        expect(mocks.set.mock.calls.filter(([key]) => String(key).startsWith('revenue:scheduled-recent:'))).toHaveLength(2);
+        expect(mocks.set.mock.calls.filter(([key]) => String(key).startsWith('lock:revenue-custom-events:'))).toHaveLength(4);
+        expect(mocks.evalScript).toHaveBeenCalledTimes(4);
+        expect(mocks.deletes).toBe(0);
+    });
+
+    it('releases each lease and skips changed rules or providers before the second pass', async () => {
+        const a = connection();
+        const b = { ...connection(), id: 'connection-2', projectId: 'project-2' };
+        const changed = { ...a, customEventConfig: { ...a.customEventConfig, revenueEventName: 'pay' } };
+        mocks.selectResults.push([a, b], [a], [b], [changed], [b], [{ activeProvider: 'revenuecat' }]);
+        await sweepRecentRevenue();
+        expect(mocks.executed).toHaveLength(2);
+        expect(mocks.executed.every(q => dialect.sqlToQuery(q as SQL).sql.includes('s.events @>'))).toBe(true);
+        expect(mocks.evalScript).toHaveBeenCalledTimes(4);
+        expect(mocks.deletes).toBe(0);
+    });
+
+    it('leaves the competing importer alone and still reconciles the other project', async () => {
+        const a = connection();
+        const b = { ...connection(), id: 'connection-2', projectId: 'project-2' };
+        mocks.selectResults.push([a, b], [a], [b], [b], [{ activeProvider: 'custom_events' }]);
+        let claims = 0;
+        mocks.set.mockImplementation(async key => {
+            if (key === 'lock:revenue-custom-events:project-1' && ++claims === 2) return null;
+            return 'OK';
+        });
+        await sweepRecentRevenue();
+        expect(mocks.executed).toHaveLength(3);
+        const scan = dialect.sqlToQuery(mocks.executed[2] as SQL);
+        expect(scan.sql).not.toContain('s.events @>');
+        expect(scan.params).toContain(b.projectId);
+        expect(mocks.evalScript).toHaveBeenCalledTimes(3);
+        expect(mocks.deletes).toBe(0);
+    });
+
     it('coalesces simultaneous ticks and scans only recently changed sessions', async () => {
         mocks.selectResults.push([{ projectId: 'project-1' }], [connection()], []);
         await Promise.all([sweepRecentRevenue(), sweepRecentRevenue()]);
