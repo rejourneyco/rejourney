@@ -9,6 +9,7 @@ import {
 import { markSessionIngestActivity, reconcileSessionState } from './sessionReconciliation.js';
 import { assertSessionAcceptsNewIngestWork, isSessionIngestImmutable } from './sessionIngestImmutability.js';
 import { ApiError } from '../middleware/errorHandler.js';
+import { claimRevenueRollupSlot, revenueNamesForUpload } from './ingestRevenueHint.js';
 import { canVerifyStoredEvent, verifyStoredEvent, type StoredEventSource } from './verifyStoredEvent.js';
 import {
     enqueueArtifactJob,
@@ -476,7 +477,10 @@ export async function markArtifactUploadStored(params: {
 
     const uploadedAt = new Date();
     const timing = checkTiming && source && !artifact.eventRollupProcessedAt && !artifact.eventRollupRequestedAt
-        ? await verifyStoredEvent(source.body, artifact.s3ObjectKey, artifactResult.startedAt, artifactResult.clockClamped, uploadedAt)
+        ? await verifyStoredEvent(
+            source.body, artifact.s3ObjectKey, artifactResult.startedAt, artifactResult.clockClamped, uploadedAt,
+            revenueNamesForUpload(session.projectId),
+        )
         : undefined;
     const nextStatus = timing || artifact.status === 'ready' ? 'ready' : 'uploaded';
     const resolvedSizeBytes = timing?.sizeBytes ?? params.sizeBytes ?? artifact.sizeBytes ?? artifact.declaredSizeBytes ?? null;
@@ -528,11 +532,16 @@ export async function markArtifactUploadStored(params: {
     }
 
     let jobState: QueueArtifactJobResult;
+    let revenueSlotGranted = false;
     if (timing) {
         let queued = false;
         try {
             const { enqueueSessionEventRollupJob } = await import('./sessionEventRollupQueue.js');
-            queued = await enqueueSessionEventRollupJob(session.id);
+            // Only use the hint after the guarded ready + pending marker write.
+            revenueSlotGranted = Boolean(timing.revenueHint) && await claimRevenueRollupSlot(session.projectId);
+            queued = revenueSlotGranted
+                ? await enqueueSessionEventRollupJob(session.id, { expedite: true })
+                : await enqueueSessionEventRollupJob(session.id);
         } catch (err) {
             logger.warn({ err, artifactId: artifact.id }, 'artifact.stored_event_rollup_deferred');
         }
@@ -549,6 +558,7 @@ export async function markArtifactUploadStored(params: {
     logger.info({
         event: 'artifact.upload_stored',
         verifiedOnPut: Boolean(timing),
+        ...(timing?.revenueHint ? { revenueSlotGranted } : {}),
         replayArtifact: isReplayArtifactKind(artifact.kind),
         projectId: session.projectId,
         sessionId: session.id,
