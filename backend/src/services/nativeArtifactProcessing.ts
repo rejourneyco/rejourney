@@ -52,6 +52,7 @@ type NativeNetworkRollup = {
     durationCount: number;
     totalDuration: number;
     deviceInfo?: string;
+    remainingEvents?: string;
     rows: {
         index: number;
         timestamp: number;
