@@ -8,6 +8,7 @@ import { Request, Response, NextFunction } from 'express';
 import { createHash, createHmac } from 'crypto';
 import { eq, and, isNull } from 'drizzle-orm';
 import { db, userSessions, users, apiKeys, projects, teams, teamMembers } from '../db/client.js';
+import { config } from '../config.js';
 import { logger } from '../logger.js';
 import { setBoundedMapEntry } from '../utils/boundedMap.js';
 import { constantTimeEqualSha256Hex, constantTimeEqualStrings } from '../utils/secureCompare.js';
@@ -140,6 +141,24 @@ function uploadTokenOriginAllowed(payload: UploadTokenPayload, req: Request): bo
     }
 
     return !isWebIngestRequest(req);
+}
+
+async function matchesStoredUploadToken(projectId: string, deviceId: string, token: string): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        const { getRedis } = await import('../db/redis.js');
+        const stored = await Promise.race([
+            getRedis().get(`upload:token:${projectId}:${deviceId}`),
+            new Promise<null>((resolve) => {
+                timer = setTimeout(() => resolve(null), 200);
+            }),
+        ]);
+        return constantTimeEqualStrings(stored, token);
+    } catch {
+        return false;
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
 }
 
 function buildUploadTokenCacheKey(projectId: string): string {
@@ -362,29 +381,14 @@ export async function apiKeyAuth(
                             // Fall through to API key auth
                         } else {
                             // SECURITY: Verify HMAC signature (offline validation)
-                            const { config } = await import('../config.js');
                             const expectedSig = createHmac('sha256', config.INGEST_HMAC_SECRET)
                                 .update(payloadB64)
                                 .digest('hex');
                             const hmacValid = constantTimeEqualSha256Hex(signature, expectedSig);
 
-                            // Also check Redis for revocation (non-blocking; HMAC is authoritative)
-                            let redisValid = false;
-                            try {
-                                const { getRedis } = await import('../db/redis.js');
-                                const redisClient = getRedis();
-                                const storedToken = await Promise.race([
-                                    redisClient.get(`upload:token:${payload.projectId}:${payload.deviceId}`),
-                                    new Promise<string | null>((_, reject) =>
-                                        setTimeout(() => reject(new Error('Redis timeout')), 200)
-                                    ),
-                                ]) as string | null;
-                                redisValid = constantTimeEqualStrings(storedToken, uploadToken);
-                            } catch {
-                                // Redis unavailable — HMAC alone is sufficient
-                            }
-
-                            if (hmacValid || redisValid) {
+                            // A current signature already satisfies the existing effective policy.
+                            // Older signatures can still match the exact token stored for this device.
+                            if (hmacValid || await matchesStoredUploadToken(payload.projectId, payload.deviceId, uploadToken)) {
                                 if (!uploadTokenOriginAllowed(payload, req)) {
                                     res.status(403).json({ error: 'Forbidden', message: 'Domain is not allowed for this upload token' });
                                     return;
