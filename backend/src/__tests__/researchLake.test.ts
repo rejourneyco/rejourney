@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as nativeArtifacts from '../services/nativeArtifactProcessing.js';
 import { __researchLakeTestInternals } from '../services/researchLake.js';
 import { unavailableSdkEventTimeline } from '../services/researchLakeSdkEvents.js';
 import {
@@ -140,6 +141,21 @@ describe('research lake anonymized payload shape', () => {
         expect(__researchLakeTestInternals.containsIdentifierRisk({ email: 'person@example.com' })).toBe(true);
         expect(__researchLakeTestInternals.containsIdentifierRisk({ network: '127.0.0.1' })).toBe(true);
         expect(__researchLakeTestInternals.containsIdentifierRisk({ device_id: 'device-123' })).toBe(true);
+    });
+
+    it('uses the same identifier rules after filtering by required punctuation', () => {
+        const risk = __researchLakeTestInternals.containsIdentifierRisk;
+        for (const value of [
+            'SESSION_1234567890abcdefgh',
+            'example: 88619655-66aa-4132-93ee-527b447760d2',
+            'HTTPS://example.test/path',
+            'person+fixture@sub.example.test',
+            'example 127.0.0.1',
+        ]) {
+            expect(risk({ details: [value] })).toBe(true);
+        }
+        expect(risk({ frame: { EMAIL: undefined } })).toBe(true);
+        expect(risk({ details: ['01_widgets', 'ui-button', 'dir/frame.jsonl.gz', '@v2', '1.2.3'] })).toBe(false);
     });
 
     it('extracts portrait-phone screenshot feature grids without storing raw pixels', async () => {
@@ -537,7 +553,56 @@ describe('research lake anonymized payload shape', () => {
         } as any)).toBeNull();
     });
 
-    it('builds V2 latency buckets, screen versions, and action-conditioned flows', () => {
+    it('preserves screen-version signatures, order and legacy buckets across native processing', async () => {
+        const build = __researchLakeTestInternals.buildV2ScreenVersions;
+        const frame = (frame_key: string, screen_key: string, elapsed_ms: number, source_index: number) => ({
+            frame_key, screen_key, elapsed_ms, source_index, source_kind: 'hierarchy' as const, elapsed_ms_bucket: 0,
+        });
+        const frames = [
+            frame('second', 'shop', 250, 1),
+            frame('first', 'shop', 100, 0),
+            frame('second', 'shop', 280, 2),
+            frame('first', 'shop', 400, 3),
+            frame('other', 'separate', 410, 4),
+        ];
+        const node = (frame_key: string, role = 'control') => ({
+            element_key: 'fixture-element', frame_key, screen_key: 'shop', source_kind: 'hierarchy', role, type_family: 'interactive',
+            hierarchy_depth_bucket: 0, child_count_bucket: 0, width_bucket: 80,
+        });
+        const skeleton: Parameters<typeof build>[1] = [
+            ...Array.from({ length: 1025 }, () => node('first')),
+            ...Array.from({ length: 1030 }, () => node('second')),
+            node('second', 'input'),
+        ];
+        const binding = nativeArtifacts.getNativeResearchScreenVersionBuilder();
+        const getter = vi.spyOn(nativeArtifacts, 'getNativeResearchScreenVersionBuilder').mockReturnValue(undefined);
+        try {
+            const expected = await build(frames, skeleton, 'fixture-key');
+            expect(expected.map((row) => row.elapsed_ms)).toEqual([100, 250, 400, 410]);
+            expect(expected[1]).toMatchObject({
+                previous_structural_signature_key: expected[0].structural_signature_key,
+                structural_tokens_added_bucket: 2,
+                structural_tokens_removed_bucket: 0,
+            });
+            const legacy = [...skeleton, { ...node('second'), width_bucket: '080' }] as unknown as typeof skeleton;
+            const expectedLegacy = await build(frames, legacy, 'fixture-key');
+
+            if (binding) {
+                const native = vi.fn(binding);
+                getter.mockReturnValue(native);
+                expect(await build(frames, skeleton, 'fixture-key')).toEqual(expected);
+                expect(await native.mock.results[0].value).toHaveLength(4);
+                expect(await build(frames, legacy, 'fixture-key')).toEqual(expectedLegacy);
+                expect(await native.mock.results[1].value).toBeNull();
+            }
+            getter.mockReturnValue(() => Promise.reject(new Error('native structure task unavailable')));
+            expect(await build(frames, skeleton, 'fixture-key')).toEqual(expected);
+        } finally {
+            getter.mockRestore();
+        }
+    });
+
+    it('builds V2 latency buckets, screen versions, and action-conditioned flows', async () => {
         expect([0, 49, 50, 99, 100, 1599, 1600].map(__researchLakeTestInternals.latencyBucket)).toEqual([
             '0_50', '0_50', '50_100', '50_100', '100_200', '800_1600', '1600_plus',
         ]);
@@ -550,7 +615,7 @@ describe('research lake anonymized payload shape', () => {
             { element_key: 'e2', frame_key: 'f2', screen_key: 'home', role: 'control', type_family: 'button', hierarchy_depth_bucket: 0, child_count_bucket: 0 },
             { element_key: 'e3', frame_key: 'f2', screen_key: 'home', role: 'text', type_family: 'text', hierarchy_depth_bucket: 0, child_count_bucket: 0 },
         ] as any;
-        const versions = __researchLakeTestInternals.buildV2ScreenVersions(frames, skeleton, 'project-key');
+        const versions = await __researchLakeTestInternals.buildV2ScreenVersions(frames, skeleton, 'project-key');
         expect(versions).toHaveLength(2);
         expect(versions[0]).toHaveProperty('structural_signature_key');
         expect(versions[1].structural_tokens_added_bucket).toBe(2);

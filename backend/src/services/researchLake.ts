@@ -1,4 +1,10 @@
-import { buildNativeResearchZip, compressNativeResearchGzip, decodeNativeResearchJpegFeatureGrid, sampleNativeResearchFeatureGrid } from './nativeArtifactProcessing.js';
+import {
+    buildNativeResearchZip,
+    compressNativeResearchGzip,
+    decodeNativeResearchJpegFeatureGrid,
+    sampleNativeResearchFeatureGrid,
+    getNativeResearchScreenVersionBuilder,
+} from './nativeArtifactProcessing.js';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { gzip } from 'node:zlib';
@@ -3324,46 +3330,52 @@ function interactionRejectReason(
     return null;
 }
 
-function containsIdentifierRisk(value: unknown): boolean {
-    const riskyKeyNames = new Set([
-        'anonymous_display_id',
-        'anonymous_hash',
-        'class_name',
-        'device_id',
-        'distinct_id',
-        'email',
-        'fingerprint',
-        'full_selector',
-        'href',
-        'ip',
-        'ip_address',
-        'path_name',
-        'raw_text',
-        'raw_url',
-        'selector',
-        'session_id',
-        'src',
-        'text',
-        'url',
-        'user_display_id',
-        'user_id',
-    ]);
-    const riskyValuePatterns = [
-        /\bsession_[a-z0-9_]{16,}\b/i,
-        /[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i,
-        /https?:\/\//i,
-        /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i,
-        /\b(?:\d{1,3}\.){3}\d{1,3}\b/,
-    ];
+const RISKY_KEY_NAMES = new Set([
+    'anonymous_display_id',
+    'anonymous_hash',
+    'class_name',
+    'device_id',
+    'distinct_id',
+    'email',
+    'fingerprint',
+    'full_selector',
+    'href',
+    'ip',
+    'ip_address',
+    'path_name',
+    'raw_text',
+    'raw_url',
+    'selector',
+    'session_id',
+    'src',
+    'text',
+    'url',
+    'user_display_id',
+    'user_id',
+]);
 
+const RISKY_VALUE_PATTERNS = {
+    session: /\bsession_[a-z0-9_]{16,}\b/i,
+    uuid: /[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i,
+    url: /https?:\/\//i,
+    email: /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i,
+    ipv4: /\b(?:\d{1,3}\.){3}\d{1,3}\b/,
+};
+
+function containsIdentifierRisk(value: unknown): boolean {
     const visit = (entry: unknown): boolean => {
         if (typeof entry === 'string') {
-            return riskyValuePatterns.some((pattern) => pattern.test(entry));
+            // Every candidate still goes through the same identifier regex.
+            return (entry.includes('_') && RISKY_VALUE_PATTERNS.session.test(entry))
+                || (entry.includes('-') && RISKY_VALUE_PATTERNS.uuid.test(entry))
+                || (entry.includes('/') && RISKY_VALUE_PATTERNS.url.test(entry))
+                || (entry.includes('@') && RISKY_VALUE_PATTERNS.email.test(entry))
+                || (entry.includes('.') && RISKY_VALUE_PATTERNS.ipv4.test(entry));
         }
         if (!entry || typeof entry !== 'object' || entry instanceof ScreenshotGrid) return false;
         if (Array.isArray(entry)) return entry.some((item) => visit(item));
         return Object.entries(entry as Record<string, unknown>).some(([key, nested]) => (
-            riskyKeyNames.has(key.toLowerCase()) || visit(nested)
+            RISKY_KEY_NAMES.has(key.toLowerCase()) || visit(nested)
         ));
     };
 
@@ -5433,8 +5445,127 @@ function structuralElementToken(element: ResearchUiElementRow): string {
     ].join(':');
 }
 
-function buildV2ScreenVersions(
-    frames: ResearchUiFrameRow[],
+const SCREEN_VERSION_MIN_ELEMENTS = 2048;
+const SCREEN_VERSION_MAX_ELEMENTS = 250_000;
+const SCREEN_VERSION_MAX_FRAMES = 16_384;
+const SCREEN_VERSION_ELEMENT_FIELDS = 10;
+const SCREEN_VERSION_NULL_BUCKET = 0xffff_ffff;
+const SCREEN_VERSION_UNREPRESENTABLE_BUCKET = 0xffff_fffe;
+
+function packStructureBucket(value: unknown): number {
+    if (value === null || value === undefined) return SCREEN_VERSION_NULL_BUCKET;
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < SCREEN_VERSION_UNREPRESENTABLE_BUCKET) {
+        return value;
+    }
+    return SCREEN_VERSION_UNREPRESENTABLE_BUCKET;
+}
+
+function screenVersionRow(
+    frame: ResearchUiFrameRow, signature: string, previous: string | undefined, added: number, removed: number,
+): Record<string, unknown> {
+    return {
+        screen_key: frame.screen_key,
+        frame_key: frame.frame_key,
+        elapsed_ms: frame.elapsed_ms ?? null,
+        elapsed_ms_bucket: frame.elapsed_ms_bucket ?? null,
+        structural_signature_key: signature,
+        previous_structural_signature_key: previous ?? null,
+        structural_tokens_added_bucket: bucketNumber(added, 2, 0, 20_000),
+        structural_tokens_removed_bucket: bucketNumber(removed, 2, 0, 20_000),
+        derivation: 'privacy_safe_structure',
+    };
+}
+
+function indexStructureString(value: string, indices: Map<string, number>, values: string[]): number {
+    const index = indices.get(value);
+    if (index !== undefined) return index;
+    const next = values.length;
+    values.push(value);
+    indices.set(value, next);
+    return next;
+}
+
+async function tryNativeScreenVersions(
+    orderedFrames: ResearchUiFrameRow[], skeleton: ResearchUiElementRow[], projectKey: string,
+): Promise<Record<string, unknown>[] | undefined> {
+    if (skeleton.length < SCREEN_VERSION_MIN_ELEMENTS || skeleton.length > SCREEN_VERSION_MAX_ELEMENTS
+        || orderedFrames.length > SCREEN_VERSION_MAX_FRAMES || orderedFrames.length < 2) return;
+
+    const build = getNativeResearchScreenVersionBuilder();
+    if (!build) return;
+
+    const frames: ResearchUiFrameRow[] = [];
+    const screens: string[] = [];
+    const screenIds = new Map<string, number>();
+    const groups = new Map<string, number>();
+    const framePairs = new Uint32Array(orderedFrames.length * 2);
+    for (const frame of orderedFrames) {
+        const frameKey = stringValue(frame.frame_key);
+        const screen = stringValue(frame.screen_key);
+        if (!frameKey || !screen) continue;
+        const group = groups.get(frameKey) ?? groups.size;
+        groups.set(frameKey, group);
+        const offset = frames.length * 2;
+        framePairs[offset] = group;
+        framePairs[offset + 1] = indexStructureString(screen, screenIds, screens);
+        frames.push(frame);
+    }
+
+    const names: string[] = [];
+    const nameIds = new Map<string, number>();
+    const elements = new Uint32Array(skeleton.length * SCREEN_VERSION_ELEMENT_FIELDS);
+    let cursor = 0;
+    for (const element of skeleton) {
+        const group = groups.get(stringValue(element.frame_key));
+        if (group === undefined) continue;
+        elements[cursor++] = group;
+        elements[cursor++] = indexStructureString(stringValue(element.source_kind), nameIds, names);
+        elements[cursor++] = indexStructureString(stringValue(element.role), nameIds, names);
+        elements[cursor++] = indexStructureString(stringValue(element.type_family ?? element.tag_class), nameIds, names);
+        elements[cursor++] = packStructureBucket(element.hierarchy_depth_bucket ?? element.depth_bucket);
+        elements[cursor++] = packStructureBucket(element.child_count_bucket);
+        elements[cursor++] = packStructureBucket(element.x_norm_bucket);
+        elements[cursor++] = packStructureBucket(element.y_norm_bucket);
+        elements[cursor++] = packStructureBucket(element.width_bucket);
+        elements[cursor++] = packStructureBucket(element.height_bucket);
+    }
+
+    try {
+        const structural = await build(
+            Buffer.from(getHashSecret()),
+            `${projectKey}:screen-structure:`,
+            screens,
+            names,
+            framePairs.subarray(0, frames.length * 2),
+            elements.subarray(0, cursor),
+            groups.size,
+        );
+        const previousByScreen = new Map<string, string>();
+        return structural?.map(({ frameIndex, signature, added, removed }) => {
+            const frame = frames[frameIndex];
+            const screen = stringValue(frame.screen_key);
+            const previous = previousByScreen.get(screen);
+            previousByScreen.set(screen, signature);
+            return screenVersionRow(frame, signature, previous, added, removed);
+        });
+    } catch {
+        return undefined;
+    }
+}
+
+async function buildV2ScreenVersions(
+    frames: ResearchUiFrameRow[], skeleton: ResearchUiElementRow[], projectKey: string,
+): Promise<Record<string, unknown>[]> {
+    const orderedFrames = [...frames].sort((a, b) => (
+        (numberValue(a.elapsed_ms) ?? numberValue(a.elapsed_ms_bucket) ?? 0)
+        - (numberValue(b.elapsed_ms) ?? numberValue(b.elapsed_ms_bucket) ?? 0)
+    ));
+    return await tryNativeScreenVersions(orderedFrames, skeleton, projectKey)
+        ?? buildJavaScriptScreenVersions(orderedFrames, skeleton, projectKey);
+}
+
+function buildJavaScriptScreenVersions(
+    orderedFrames: ResearchUiFrameRow[],
     skeleton: ResearchUiElementRow[],
     projectKey: string,
 ): Record<string, unknown>[] {
@@ -5449,10 +5580,6 @@ function buildV2ScreenVersions(
 
     const versions: Record<string, unknown>[] = [];
     const previousByScreen = new Map<string, { signature: string; tokens: Set<string> }>();
-    const orderedFrames = [...frames].sort((a, b) => (
-        (numberValue(a.elapsed_ms) ?? numberValue(a.elapsed_ms_bucket) ?? 0)
-        - (numberValue(b.elapsed_ms) ?? numberValue(b.elapsed_ms_bucket) ?? 0)
-    ));
     for (const frame of orderedFrames) {
         const frameKey = stringValue(frame.frame_key);
         const screen = stringValue(frame.screen_key);
@@ -5463,17 +5590,7 @@ function buildV2ScreenVersions(
         if (previous?.signature === signature) continue;
         const added = previous ? [...tokens].filter((token) => !previous.tokens.has(token)).length : tokens.size;
         const removed = previous ? [...previous.tokens].filter((token) => !tokens.has(token)).length : 0;
-        versions.push({
-            screen_key: screen,
-            frame_key: frameKey,
-            elapsed_ms: frame.elapsed_ms ?? null,
-            elapsed_ms_bucket: frame.elapsed_ms_bucket ?? null,
-            structural_signature_key: signature,
-            previous_structural_signature_key: previous?.signature ?? null,
-            structural_tokens_added_bucket: bucketNumber(added, 2, 0, 20_000),
-            structural_tokens_removed_bucket: bucketNumber(removed, 2, 0, 20_000),
-            derivation: 'privacy_safe_structure',
-        });
+        versions.push(screenVersionRow(frame, signature, previous?.signature, added, removed));
         previousByScreen.set(screen, { signature, tokens });
     }
     return versions;
@@ -5694,7 +5811,7 @@ async function processV2InteractionJob(
         throw new Error('V2 screenshot frame is missing its verified media archive reference');
     }
     const skeleton = [...visualRows.skeleton, ...buildInteractionSkeleton(interactions)];
-    const screenVersions = buildV2ScreenVersions(visualRows.frames, skeleton, projectKey);
+    const screenVersions = await buildV2ScreenVersions(visualRows.frames, skeleton, projectKey);
     const sdkTimeline = await buildSessionSdkEventTimeline(session, artifacts, projectKey);
     const gameplay = sessionGameplay(session, sdkTimeline, projectKey);
     const exportedInteractions = withGameplayTags(interactions, interactionGameplayTags(session, interactions, gameplay.intervals));

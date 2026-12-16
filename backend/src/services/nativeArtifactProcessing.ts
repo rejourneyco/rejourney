@@ -89,6 +89,15 @@ type NativeAttentionGridInput = {
 };
 
 type ReplayNativeBinding = {
+    buildResearchScreenVersions?: (
+        secret: Buffer,
+        prefix: string,
+        screens: string[],
+        names: string[],
+        frames: Uint32Array,
+        elements: Uint32Array,
+        groupCount: number,
+    ) => Promise<{ frameIndex: number; signature: string; added: number; removed: number }[] | null>;
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
     summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
@@ -204,6 +213,11 @@ export function computeNativeMobileAttentionTouchScores(
     radius: number,
 ): Promise<Float64Array> | undefined {
     return loadBinding()?.computeMobileAttentionTouchScores?.(tiles, touches, width, height, radius);
+}
+
+export function getNativeResearchScreenVersionBuilder(): ReplayNativeBinding['buildResearchScreenVersions'] {
+    if (process.env.RJ_NATIVE_RESEARCH_SCREEN_VERSIONS === 'false') return undefined;
+    return loadBinding()?.buildResearchScreenVersions;
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
