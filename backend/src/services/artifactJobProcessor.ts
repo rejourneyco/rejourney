@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { gunzipSync } from 'zlib';
 import { db, recordingArtifacts, sessions } from '../db/client.js';
 import { decodeDownloadedArtifact, downloadFromS3ForArtifact, downloadRawFromS3ForArtifact } from '../db/s3.js';
@@ -418,6 +418,7 @@ export async function processArtifactJobFromBullMQ(
 
     const [sessionResult] = await db
         .select({
+            artifact: recordingArtifacts,
             session: {
                 anonymousHash: sessions.anonymousHash,
                 appVersion: sessions.appVersion,
@@ -444,6 +445,12 @@ export async function processArtifactJobFromBullMQ(
             },
         })
         .from(sessions)
+        // Fetch the exact artifact with the session in the same snapshot.
+        // A deleted session is a no-op. An absent artifact must still retry.
+        .leftJoin(recordingArtifacts, and(
+            eq(recordingArtifacts.id, artifactId),
+            eq(recordingArtifacts.sessionId, sessions.id),
+        ))
         .where(eq(sessions.id, sessionId))
         .limit(1);
 
@@ -453,15 +460,9 @@ export async function processArtifactJobFromBullMQ(
         return;
     }
 
-    const { session } = sessionResult;
+    const { session, artifact } = sessionResult;
     const replayState: SessionReplayState = sessionResult.replayState ?? {};
     const projectId = session.projectId;
-
-    const [artifact] = await db
-        .select()
-        .from(recordingArtifacts)
-        .where(eq(recordingArtifacts.id, artifactId))
-        .limit(1);
 
     if (!artifact) {
         throw new Error('Artifact not found');

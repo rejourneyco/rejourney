@@ -43,7 +43,7 @@ vi.mock('../db/clickhouse.js', () => ({
     }),
 }));
 
-import { gradeEngagementByDay, gradeUserDay } from '../services/engagementSegments.js';
+import { gradeEngagementByCountry, gradeEngagementByDay, gradeUserDay } from '../services/engagementSegments.js';
 import { ENGAGEMENT_GRADING_VERSION, regradeEngagementRollups } from '../services/engagementRollupRegrade.js';
 
 const facts = (overrides: Partial<Parameters<typeof gradeUserDay>[0]>) => ({
@@ -79,6 +79,11 @@ describe('retention-based engagement grading', () => {
             { date: '2026-10-30', bouncers: 5, casuals: 6, explorers: 7, loyalists: 8 },
         ]);
         const { sql, params } = new PgDialect().sqlToQuery(executed[0] as any);
+        expect(sql).not.toContain('array_agg(');
+        expect(sql).toContain('AND coalesce(sessions.duration_seconds, 0) <');
+        await gradeEngagementByCountry({ projectIds: ['p1'], fromDate: '2026-10-29', toDate: '2026-10-30' });
+        const country = new PgDialect().sqlToQuery(executed[1] as any);
+        expect(country.sql).toContain('array_agg(sessions.geo_country ORDER BY sessions.started_at DESC)');
         expect(sql).toContain('RANGE BETWEEN 27 PRECEDING AND CURRENT ROW');
         expect(sql).toContain("::date - 27)");
         expect(sql).toContain('PARTITION BY project_id, user_key');

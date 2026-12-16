@@ -1,3 +1,4 @@
+import { artifactAttemptsExhausted } from './artifactJobAttempts.js';
 import { pool } from '../db/client.js';
 import { logger } from '../logger.js';
 import { pingWorker } from '../services/monitoring.js';
@@ -64,14 +65,7 @@ export function startArtifactWorker(definition: ArtifactWorkerDefinition): void 
         });
 
         flushWorker.on('failed', (job: Job<ArtifactFlushJobData> | undefined, err: Error) => {
-            const maxAttempts = typeof job?.opts?.attempts === 'number'
-                ? job.opts.attempts
-                : FLUSH_MAX_ATTEMPTS;
-            const isExhausted = job != null
-                && typeof job.attemptsMade === 'number'
-                && job.attemptsMade >= maxAttempts;
-
-            if (isExhausted && job?.data?.artifactId) {
+            if (job?.data?.artifactId && artifactAttemptsExhausted(job, FLUSH_MAX_ATTEMPTS)) {
                 void markArtifactFlushFailedAfterExhausted(job.data.artifactId, err?.message ?? 'unknown');
             }
         });
@@ -107,11 +101,7 @@ export function startArtifactWorker(definition: ArtifactWorkerDefinition): void 
     // When all retry attempts are exhausted, mark the artifact row as 'failed'
     // so the session lifecycle worker doesn't keep trying to recover it.
     worker.on('failed', (job: Job<ArtifactJobData> | undefined, err: Error) => {
-        const isExhausted = job != null
-            && typeof job.attemptsMade === 'number'
-            && job.attemptsMade >= MAX_ATTEMPTS - 1;
-
-        if (isExhausted && job?.data?.artifactId) {
+        if (job?.data?.artifactId && artifactAttemptsExhausted(job, MAX_ATTEMPTS)) {
             void markArtifactFailedAfterExhausted(job.data.artifactId, err?.message ?? 'unknown');
         }
     });

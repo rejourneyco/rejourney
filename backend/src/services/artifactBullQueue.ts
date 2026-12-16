@@ -20,6 +20,7 @@
  */
 
 import { recoverQueueWorker } from './recoverQueueWorker.js';
+import { getRedis } from '../db/redis.js';
 import { createRequire } from 'module';
 import type { Job, Queue, Worker } from 'bullmq';
 import { config } from '../config.js';
@@ -355,7 +356,9 @@ export function createArtifactBullWorker<T = ArtifactJobData>(
 
     // Redis memory rejection can stop any fetch loop, including flush,
     // event rollup and the single revenue refresh consumer.
-    recoverQueueWorker(worker);
+    // Replay runs in a dedicated process. A blocked replay consumer can be
+    // replaced without interrupting uploads or the event processing queues.
+    recoverQueueWorker(worker, undefined, queueName === REPLAY_QUEUE_NAME ? getRedis : undefined);
 
     worker.on('error', (err: Error) => {
         logger.error({ err, queueName }, 'bullmq.worker_error');

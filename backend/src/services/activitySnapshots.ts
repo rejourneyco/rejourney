@@ -27,7 +27,10 @@ const PERSON_KEY_SQL = `coalesce(w.user_id, du.user_id, w.anonymous_id, w.device
 // identities even when part of its monthly window has already expired.
 export const ACTIVITY_SNAPSHOT_SQL = `
 WITH window_sessions AS MATERIALIZED (
-    SELECT s.id, s.started_at, s.platform, s.visitor_key, s.identity_scrubbed_at, s.app_version, s.geo_country,
+    SELECT s.id, s.started_at, s.platform, s.identity_scrubbed_at,
+        CASE WHEN s.started_at >= $2::date THEN s.visitor_key END AS visitor_key,
+        CASE WHEN s.started_at >= $2::date THEN s.app_version END AS app_version,
+        CASE WHEN s.started_at >= $2::date THEN s.geo_country END AS geo_country,
         nullif(trim(s.user_display_id), '') AS user_id,
         nullif(trim(s.device_id), '') AS device,
         coalesce(nullif(trim(s.anonymous_hash), ''), nullif(trim(s.anonymous_display_id), '')) AS anonymous_id
@@ -38,16 +41,27 @@ WITH window_sessions AS MATERIALIZED (
     SELECT w.started_at::date AS day, w.platform, pv.id AS visitor_id,
         ${PERSON_KEY_SQL} AS user_key,
         w.identity_scrubbed_at IS NOT NULL AS scrubbed,
-        coalesce(nullif(w.app_version, ''), 'Unknown') AS version, w.geo_country AS country
+        CASE WHEN w.started_at >= $2::date THEN coalesce(nullif(w.app_version, ''), 'Unknown') END AS version,
+        w.geo_country AS country
     FROM window_sessions w
     LEFT JOIN device_user du ON du.device = w.device
-    LEFT JOIN project_visitors pv ON pv.project_id = $1 AND pv.visitor_key = w.visitor_key AND pv.expires_at > now()
+    LEFT JOIN project_visitors pv ON w.visitor_key IS NOT NULL AND pv.project_id = $1
+        AND pv.visitor_key = w.visitor_key AND pv.expires_at > now()
+), historical_days AS MATERIALIZED (
+    SELECT DISTINCT day, platform FROM base WHERE day < $2::date
+), people AS (
+    -- Preserve every version and country on the target day. Earlier days
+    -- contribute one monthly presence per person/platform and a scrub flag.
+    SELECT * FROM base WHERE day = $2::date
+    UNION ALL
+    SELECT NULL::date, platform, NULL::uuid, user_key, bool_or(scrubbed), NULL, NULL
+    FROM base WHERE day < $2::date GROUP BY platform, user_key
 ), scopes AS (
     SELECT unnest(ARRAY['all', 'mobile', 'ios', 'android', 'web']) AS platform
 ), scoped AS MATERIALIZED (
-    SELECT scopes.platform AS scope, base.* FROM base JOIN scopes ON
-        scopes.platform = 'all' OR scopes.platform = base.platform OR
-        (scopes.platform = 'mobile' AND base.platform IN ('ios', 'android'))
+    SELECT scopes.platform AS scope, people.* FROM people JOIN scopes ON
+        scopes.platform = 'all' OR scopes.platform = people.platform OR
+        (scopes.platform = 'mobile' AND people.platform IN ('ios', 'android'))
 ), counts AS (
     SELECT scopes.platform,
         count(DISTINCT user_key) FILTER (WHERE day = $2::date)::int AS dau,
@@ -57,23 +71,26 @@ WITH window_sessions AS MATERIALIZED (
         count(*) FILTER (WHERE day = $2::date AND (scrubbed OR visitor_id IS NULL)) = 0 AS membership_complete
     FROM scopes LEFT JOIN scoped ON scoped.scope = scopes.platform GROUP BY scopes.platform
 ), membership AS (
-    SELECT scopes.platform, count(DISTINCT a.identity_key)::int AS mau FROM scopes
-    LEFT JOIN visitor_activity_days a ON a.project_id = $1
+    SELECT counts.platform, count(DISTINCT a.identity_key)::int AS mau FROM counts
+    JOIN visitor_activity_days a ON a.project_id = $1
       AND a.date BETWEEN $2::date - 29 AND $2::date
-      AND (scopes.platform = 'all' OR scopes.platform = a.platform OR
-        (scopes.platform = 'mobile' AND a.platform IN ('ios', 'android')))
-    GROUP BY scopes.platform
+      AND (counts.platform = 'all' OR counts.platform = a.platform OR
+        (counts.platform = 'mobile' AND a.platform IN ('ios', 'android')))
+    WHERE NOT counts.mau_complete
+    GROUP BY counts.platform
 ), covered AS (
-    SELECT counts.*, membership.mau AS membership_mau,
+    SELECT counts.*, coalesce(membership.mau, 0) AS membership_mau,
         -- Temporary participation covers current windows only. An old rerun
         -- must not mistake pruned participation for complete historical data.
         ($2::date >= (now() AT TIME ZONE 'UTC')::date - 2
          AND counts.membership_complete AND NOT EXISTS (
-            SELECT 1 FROM scoped b WHERE b.scope = counts.platform AND b.day < $2::date
+            SELECT 1 FROM historical_days b
+            WHERE (counts.platform = 'all' OR counts.platform = b.platform
+                   OR (counts.platform = 'mobile' AND b.platform IN ('ios', 'android')))
               AND NOT EXISTS (SELECT 1 FROM activity_snapshots a WHERE a.project_id = $1
                 AND a.platform = counts.platform AND a.date = b.day AND a.membership_complete)
          )) AS membership_window_complete
-    FROM counts JOIN membership USING (platform)
+    FROM counts LEFT JOIN membership USING (platform)
 ), versions AS (
     SELECT scope, version, count(DISTINCT user_key)::int AS n FROM scoped
     WHERE day = $2::date GROUP BY scope, version
@@ -116,14 +133,25 @@ async function captureActivityDay(projectId: string, date: string, client: Query
                 nullif(trim(s.device_id), '') AS device,
                 coalesce(nullif(trim(s.anonymous_hash), ''), nullif(trim(s.anonymous_display_id), '')) AS anonymous_id
             FROM sessions s
+            WHERE s.project_id = $1 AND s.started_at >= $2::date
+              AND s.started_at < $2::date + interval '1 day'
+              AND s.identity_scrubbed_at IS NULL
+        ), device_user AS MATERIALIZED (
+            -- Only signed-in sessions can map devices to users. Match the
+            -- covering index while looking back over the full identity window.
+            SELECT DISTINCT ON (nullif(trim(s.device_id), ''))
+                nullif(trim(s.device_id), '') AS device, nullif(trim(s.user_display_id), '') AS user_id
+            FROM sessions s
             WHERE s.project_id = $1 AND s.started_at >= $2::date - interval '29 days'
               AND s.started_at < $2::date + interval '1 day'
-        ), ${DEVICE_USER_CTE}
+              AND nullif(trim(s.device_id), '') IS NOT NULL AND nullif(trim(s.user_display_id), '') IS NOT NULL
+            ORDER BY nullif(trim(s.device_id), ''), s.started_at DESC
+        )
         SELECT DISTINCT pv.id AS visitor_id, ${PERSON_KEY_SQL} AS identity, coalesce(w.platform, 'unknown') AS platform
         FROM window_sessions w
         LEFT JOIN device_user du ON du.device = w.device
         JOIN project_visitors pv ON pv.project_id = $1 AND pv.visitor_key = w.visitor_key
-        WHERE w.started_at >= $2::date AND w.identity_scrubbed_at IS NULL AND pv.expires_at > now()
+        WHERE pv.expires_at > now()
     `, [projectId, date]);
     for (let offset = 0; offset < rows.length; offset += 1000) {
         const values = rows.slice(offset, offset + 1000).map(row => ({

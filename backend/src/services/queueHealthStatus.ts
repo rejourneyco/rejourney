@@ -4,7 +4,7 @@ interface QueueHealthSignals {
     oldestPendingAge: number | null;
     oldestReplayPendingAge: number | null;
     replayPendingByKind: { screenshots: number; hierarchy: number; rrweb: number };
-    stalePendingReplayArtifacts: number;
+    stalePendingReplayArtifacts: number | null;
     oldestStalePendingReplayArtifactAge: number | null;
 }
 
@@ -26,6 +26,7 @@ export function resolveQueueHealthStatus(
         signals.pendingJobs > 100
         || (signals.oldestPendingAge ?? 0) > 600
         || Object.values(signals.replayPendingByKind).some((count) => count > 100)
+        || signals.stalePendingReplayArtifacts == null
         || signals.stalePendingReplayArtifacts > 50
         || (signals.oldestStalePendingReplayArtifactAge ?? 0) > staleReplayArtifactCutoffSeconds
     ) {

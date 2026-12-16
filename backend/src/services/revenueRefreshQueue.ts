@@ -1,5 +1,6 @@
 import { Queue, type Job } from 'bullmq';
 
+import { customEventImportLockKey } from './customEventRevenueWindows.js';
 import { logger } from '../logger.js';
 import { createBullMQRedisConnection } from './artifactBullQueue.js';
 
@@ -31,6 +32,10 @@ async function isPending(job: Job<RevenueRefreshJob> | undefined): Promise<boole
 
 async function enqueueOrFindPending(projectId: string, schedule: boolean): Promise<boolean> {
     const queue = getQueue();
+    // The importer can outlive both minute buckets, including when a
+    // scheduled reconciliation is already processing this project. Check
+    // the same lease using the queue's bounded connection.
+    if (await (await queue.client).exists(customEventImportLockKey(projectId))) return true;
     const bucket = Math.floor(Date.now() / (REVENUE_REFRESH_INTERVAL_SECONDS * 1000));
     const jobId = `recent-revenue-${projectId}-${bucket}`;
     // A refresh across a minute boundary is still the work this viewer is waiting for.

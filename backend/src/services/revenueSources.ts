@@ -22,7 +22,8 @@ import {
 import { encrypt, isEncryptionKeyConfigured, safeDecrypt, safeEncrypt } from './crypto.js';
 import { getUsdRatesByDate, toUsdCents, type UsdRates } from './fxRates.js';
 import { getRedis } from '../db/redis.js';
-import { acquireRedisLease, releaseRedisLease, type RedisLease } from './redisLease.js';
+import { acquireRedisLease, releaseRedisLease, startRedisLeaseRenewal, type RedisLease } from './redisLease.js';
+import { customEventImportLockKey, reconcileCustomEventWindows } from './customEventRevenueWindows.js';
 import { getRecentRevenueRefreshPending, REVENUE_REFRESH_INTERVAL_SECONDS } from './revenueRefreshQueue.js';
 
 // Providers all write into the same generic revenue tables and ClickHouse
@@ -1491,10 +1492,6 @@ async function forgetCustomEventSyncPreview(projectId: string): Promise<void> {
     }
 }
 
-function customEventImportLockKey(projectId: string): string {
-    return `lock:revenue-custom-events:${projectId}`;
-}
-
 async function acquireCustomEventImportLock(projectId: string, waitMs: number): Promise<RedisLease | null> {
     const deadline = Date.now() + waitMs;
     for (;;) {
@@ -1537,11 +1534,33 @@ export async function refreshRecentCustomEventRevenue(projectId: string, backgro
         if (!connection || (connection.status !== 'connected' && (background || connection.status !== 'error'))) return false;
         const config = normalizeCustomEventConfig(connection.customEventConfig);
         if (!config) return false;
-        await rebuildCustomEventRevenueTransactions(
-            connection, config, new Date(Date.now() - REFRESH_IMPORT_WINDOW_MS),
-            { changedSince: background ? new Date(Date.now() - RECENT_CHANGE_OVERLAP_MS) : undefined },
-        );
-        return true;
+        const renewal = startRedisLeaseRenewal(getRedis(), lease);
+        try {
+            const since = new Date(Date.now() - REFRESH_IMPORT_WINDOW_MS);
+            // Publish exact matches first. A busy project can take minutes to
+            // inspect every spelling, even with the normal change filter.
+            const changedSince = background ? new Date(Date.now() - RECENT_CHANGE_OVERLAP_MS) : undefined;
+            await rebuildCustomEventRevenueTransactions(connection, config, since, { indexed: true, changedSince });
+            renewal.signal.throwIfAborted();
+
+            // Keep case-insensitive reconciliation, and coalesce expensive
+            // repeat scans only after one succeeded. The indexed pass above
+            // always runs. A viewer still gets the full six-hour window.
+            const scope = background ? 'changes' : 'viewer';
+            const key = `revenue:wide-refresh:${scope}:${projectId}`;
+            const fingerprint = JSON.stringify(config);
+            const previous = await getRedis().get(key).catch(() => null);
+            if (previous !== fingerprint) {
+                const start = Date.now();
+                await rebuildCustomEventRevenueTransactions(connection, config, since, { changedSince });
+                if (Date.now() - start >= 30_000 && !renewal.signal.aborted) {
+                    await getRedis().set(key, fingerprint, 'EX', 240).catch(() => null);
+                }
+            }
+            return true;
+        } finally {
+            renewal.stop();
+        }
     } catch (err) {
         logger.warn({ err, projectId }, 'Recent custom-event revenue import failed');
         return false;
@@ -2966,13 +2985,14 @@ async function rebuildGenericProviderDailyRollups(
     projectId: string,
     provider: RevenueProvider,
     dateKeys: string[],
+    transaction?: Pick<typeof db, 'delete' | 'insert' | 'execute'>,
 ): Promise<number> {
     const uniqueDateKeys = Array.from(new Set(dateKeys)).filter(Boolean);
     if (!uniqueDateKeys.length) return 0;
     const dateKeyArraySql = sql`ARRAY[${sql.join(uniqueDateKeys.map((dateKey) => sql`${dateKey}`), sql`, `)}]::date[]`;
 
     // One transaction, so readers never see the days deleted but not yet rebuilt.
-    return db.transaction(async (tx) => {
+    const rebuild = async (tx: Pick<typeof db, 'delete' | 'insert' | 'execute'>) => {
         await tx
             .delete(projectRevenueDaily)
             .where(and(
@@ -3053,7 +3073,8 @@ async function rebuildGenericProviderDailyRollups(
         }
 
         return uniqueDateKeys.length;
-    });
+    };
+    return transaction ? rebuild(transaction) : db.transaction(rebuild);
 }
 
 async function upsertDailyRow(
@@ -3113,7 +3134,7 @@ async function rebuildCustomEventRevenueTransactions(
     connection: NonNullable<Awaited<ReturnType<typeof getProviderConnection>>>,
     config: CustomRevenueEventConfig,
     since: Date | null,
-    recent?: { changedSince?: Date },
+    window?: { indexed?: boolean; changedSince?: Date; before?: Date },
 ): Promise<number> {
     const normalizedConfig = normalizeCustomEventConfig(config);
     if (!normalizedConfig) throw new Error('A revenue custom event name is required');
@@ -3143,30 +3164,20 @@ async function rebuildCustomEventRevenueTransactions(
         sql`s.events @> ${JSON.stringify([{ type: name }])}::jsonb`,
     ]), sql` OR `);
     const lateCutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-    const timeFilter = !since ? sql`` : !recent ? sql`AND s.started_at >= ${since}` : sql`
-        ${recent.changedSince ? sql`AND s.updated_at >= ${recent.changedSince}` : sql``}
-        AND (s.started_at >= ${since}
-             OR (s.started_at >= ${lateCutoff}
-                 ${recent.changedSince ? sql`` : sql`AND s.updated_at >= ${since}`}
-                 AND (${lateMatches})))`;
+    // Keep event containment outside the time disjunction. Postgres can
+    // intersect the JSON index with the project filter before expanding arrays.
+    // The narrow pass also catches late rollups after a skipped sweep.
+    const timeFilter = !since ? sql`` : window?.indexed ? sql`
+        AND (${lateMatches})
+        AND s.started_at >= ${lateCutoff}
+        ${window.changedSince
+            ? sql`AND s.updated_at >= ${window.changedSince}`
+            : sql`AND (s.started_at >= ${since} OR s.updated_at >= ${since})`}` : sql`
+        AND s.started_at >= ${since}
+        ${window?.before ? sql`AND s.started_at < ${window.before}` : sql``}
+        ${window?.changedSince ? sql`AND s.updated_at >= ${window.changedSince}` : sql``}`;
 
-    if (!since) {
-        await db
-            .delete(revenueProviderTransactions)
-            .where(and(
-                eq(revenueProviderTransactions.projectId, connection.projectId),
-                eq(revenueProviderTransactions.provider, 'custom_events'),
-                sql`COALESCE(${revenueProviderTransactions.metadata}->>'source', '') <> ${MANUAL_REVENUE_SOURCE}`,
-            ));
-        await db
-            .delete(projectRevenueDaily)
-            .where(and(
-                eq(projectRevenueDaily.projectId, connection.projectId),
-                eq(projectRevenueDaily.sourceProvider, 'custom_events'),
-            ));
-    }
-
-    const insertQuery = await db.execute(sql`
+    const upsert = sql`
         WITH event_rows AS (
           SELECT
             s.id AS session_id,
@@ -3357,9 +3368,15 @@ async function rebuildCustomEventRevenueTransactions(
             metadata,
             occurred_at::date::text AS date
         )
-        SELECT *
-        FROM inserted
-    `);
+        -- A data-modifying CTE and its parent share the pre-write snapshot.
+        -- If a corrected transaction crosses midnight, refresh both dates.
+        SELECT i.*, prior.occurred_at::date::text AS previous_date
+        FROM inserted i
+        LEFT JOIN ${revenueProviderTransactions} prior
+          ON prior.project_id = ${connection.projectId}
+         AND prior.provider = 'custom_events'
+         AND prior.external_transaction_id = i.external_transaction_id
+    `;
 
     type CustomRevenueInsertedRow = {
         external_transaction_id: string;
@@ -3375,24 +3392,52 @@ async function rebuildCustomEventRevenueTransactions(
         reporting_category: string | null;
         metadata: Record<string, unknown> | string | null;
         date: string;
+        previous_date: string | null;
     };
-    const rows = Array.isArray(insertQuery)
-        ? insertQuery as CustomRevenueInsertedRow[]
-        : (((insertQuery as unknown) as { rows?: CustomRevenueInsertedRow[] }).rows ?? []);
-    let dateKeys = Array.from(new Set(rows.map((row) => row.date).filter(Boolean)));
-    if (!since) {
-        const allDateRows = await dbRead
-            .select({
-                date: sql<string>`${revenueProviderTransactions.occurredAt}::date::text`,
-            })
-            .from(revenueProviderTransactions)
-            .where(and(
-                eq(revenueProviderTransactions.projectId, connection.projectId),
-                eq(revenueProviderTransactions.provider, 'custom_events'),
-            ))
-            .groupBy(sql`${revenueProviderTransactions.occurredAt}::date::text`);
-        dateKeys = allDateRows.map((row) => row.date).filter(Boolean);
-    }
+    // Commit the ledger and its daily totals together. A retry skips unchanged
+    // rows, so a crash between separate commits could leave totals stale.
+    const rows = await db.transaction(async (tx) => {
+        if (!since) {
+            await tx
+                .delete(revenueProviderTransactions)
+                .where(and(
+                    eq(revenueProviderTransactions.projectId, connection.projectId),
+                    eq(revenueProviderTransactions.provider, 'custom_events'),
+                    sql`COALESCE(${revenueProviderTransactions.metadata}->>'source', '') <> ${MANUAL_REVENUE_SOURCE}`,
+                ));
+            await tx
+                .delete(projectRevenueDaily)
+                .where(and(
+                    eq(projectRevenueDaily.projectId, connection.projectId),
+                    eq(projectRevenueDaily.sourceProvider, 'custom_events'),
+                ));
+        }
+
+        const insertQuery = await tx.execute(upsert);
+        const changed = Array.isArray(insertQuery)
+            ? insertQuery as CustomRevenueInsertedRow[]
+            : (((insertQuery as unknown) as { rows?: CustomRevenueInsertedRow[] }).rows ?? []);
+        if (since && changed.length === 0) return changed;
+        let dateKeys = Array.from(new Set(changed.flatMap((row) => row.previous_date ? [row.previous_date, row.date] : [row.date])));
+        if (!since) {
+            const allDateRows = await tx
+                .select({
+                    date: sql<string>`${revenueProviderTransactions.occurredAt}::date::text`,
+                })
+                .from(revenueProviderTransactions)
+                .where(and(
+                    eq(revenueProviderTransactions.projectId, connection.projectId),
+                    eq(revenueProviderTransactions.provider, 'custom_events'),
+                ))
+                .groupBy(sql`${revenueProviderTransactions.occurredAt}::date::text`);
+            dateKeys = allDateRows.map((row) => row.date).filter(Boolean);
+        }
+        await rebuildGenericProviderDailyRollups(connection.projectId, 'custom_events', dateKeys, tx);
+        return changed;
+    });
+    if (rows.length === 0) return 0;
+
+    // External writes must only see committed PostgreSQL transactions.
     const excludedIds = await getExcludedTransactionIds(connection.projectId, 'custom_events');
     const clickHouseRows = rows.map((row) => {
         const occurredAt = row.occurred_at instanceof Date ? row.occurred_at : new Date(row.occurred_at);
@@ -3421,7 +3466,6 @@ async function rebuildCustomEventRevenueTransactions(
         dedupeKey: `${connection.projectId}:custom_events:${modeSafeDateKey(since)}:${rows[0]?.external_transaction_id ?? 'empty'}:${rows[rows.length - 1]?.external_transaction_id ?? 'empty'}:x${excludedIds.size}`,
         rows: clickHouseRows,
     });
-    await rebuildGenericProviderDailyRollups(connection.projectId, 'custom_events', dateKeys);
     return rows.length;
 }
 
@@ -3508,14 +3552,26 @@ export async function syncGenericRevenueProvider(
                     : (connection.newestSyncedAt
                         ? new Date(connection.newestSyncedAt.getTime() - GENERIC_REVENUE_INCREMENTAL_OVERLAP_MS)
                         : null);
-                // Waits out a refresh import in progress. Without Redis this runs unlocked, as before.
-                const lease = await acquireCustomEventImportLock(projectId, CUSTOM_EVENT_IMPORT_LOCK_WAIT_MS).catch((err) => {
-                    logger.warn({ err, projectId }, 'Custom-event import lock unavailable; importing without it');
-                    return null;
-                });
+                const lease = await acquireCustomEventImportLock(projectId, CUSTOM_EVENT_IMPORT_LOCK_WAIT_MS);
+                if (!lease) throw new Error('Another custom revenue import is still active');
+                const renewal = startRedisLeaseRenewal(getRedis(), lease);
                 try {
-                    importedDateCount = await rebuildCustomEventRevenueTransactions(connection, normalizedConfig, since);
+                    // An initial import has its own replacement semantics. Never
+                    // pass a null cutoff to an incremental page or fresh check.
+                    importedDateCount = since
+                        ? await reconcileCustomEventWindows({
+                            since,
+                            signal: renewal.signal,
+                            refresh: () => rebuildCustomEventRevenueTransactions(
+                                connection, normalizedConfig, new Date(Date.now() - REFRESH_IMPORT_WINDOW_MS), { indexed: true },
+                            ),
+                            scan: (from, before) => rebuildCustomEventRevenueTransactions(
+                                connection, normalizedConfig, from, { before },
+                            ),
+                        })
+                        : await rebuildCustomEventRevenueTransactions(connection, normalizedConfig, null);
                 } finally {
+                    renewal.stop();
                     await releaseCustomEventImportLock(lease);
                 }
             } else {

@@ -65,6 +65,7 @@ function selectBuilder(result: any[]) {
 }
 
 vi.mock('drizzle-orm', () => ({
+    and: vi.fn(),
     eq: vi.fn(() => ({ op: 'eq' })),
     sql: vi.fn(() => ({ op: 'sql' })),
 }));
@@ -178,15 +179,24 @@ describe('processArtifactJobFromBullMQ completion effects', () => {
         vi.clearAllMocks();
         limitResults.length = 0;
         updateReturningRows.length = 0;
-        limitResults.push([sessionResult]);
-        limitResults.push([{
-            endpointId: null,
-            frameCount: null,
-            id: 'artifact-1',
-            status: 'uploaded',
-            uploadCompletedAt: null,
-            verifiedAt: null,
-        }]);
+        limitResults.push([{ ...sessionResult, artifact: {
+                endpointId: null,
+                frameCount: null,
+                id: 'artifact-1',
+                status: 'uploaded',
+                uploadCompletedAt: null,
+                verifiedAt: null,
+        } }]);
+    });
+
+    it('keeps a missing session distinct from a missing or unrelated artifact', async () => {
+        const config = { maxAttempts: 5, workerId: 'worker-1' };
+        limitResults.length = 0;
+        limitResults.push([], [{ ...sessionResult, artifact: null }]);
+        await expect(processArtifactJobFromBullMQ(makeJob('events') as any, config)).resolves.toBeUndefined();
+        await expect(processArtifactJobFromBullMQ(makeJob('events') as any, config)).rejects.toThrow('Artifact not found');
+        expect(txUpdateSetMock).not.toHaveBeenCalled();
+        expect(runArtifactCompletionEffectsMock).not.toHaveBeenCalled();
     });
 
     it('defers event metrics rollup for event artifacts after marking them ready', async () => {
@@ -225,16 +235,15 @@ describe('processArtifactJobFromBullMQ completion effects', () => {
 
     function queueSessionWithReplayState(replayState: Record<string, unknown>, artifact: Record<string, unknown> = {}) {
         limitResults.length = 0;
-        limitResults.push([{ ...sessionResult, replayState }]);
-        limitResults.push([{
-            endpointId: null,
-            frameCount: null,
-            id: 'artifact-1',
-            status: 'uploaded',
-            uploadCompletedAt: null,
-            verifiedAt: null,
-            ...artifact,
-        }]);
+        limitResults.push([{ ...sessionResult, replayState, artifact: {
+                endpointId: null,
+                frameCount: null,
+                id: 'artifact-1',
+                status: 'uploaded',
+                uploadCompletedAt: null,
+                verifiedAt: null,
+                ...artifact,
+        } }]);
     }
 
     it('reconciles the first rrweb segment immediately too', async () => {

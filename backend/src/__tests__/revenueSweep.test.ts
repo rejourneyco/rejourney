@@ -4,7 +4,7 @@ import { createPgliteHarness, type PgliteHarness } from './helpers/pgliteHarness
 const state = vi.hoisted(() => ({ harness: null as PgliteHarness | null }));
 vi.mock('../db/client.js', () => ({ db: state.harness!.db, dbRead: state.harness!.db }));
 vi.mock('../db/redis.js', () => ({
-    getRedis: () => ({ set: async () => 'OK', eval: async () => 1 }),
+    getRedis: () => ({ set: async () => 'OK', eval: async () => 1, get: async () => null }),
 }));
 vi.mock('../services/clickhouseRevenueEventsSink.js', () => ({
     buildClickHouseRevenueEventRow: (row: unknown) => row,
@@ -60,6 +60,55 @@ it('refreshes changed sessions without dashboard traffic, double counting, or im
         expect(await refreshRecentCustomEventRevenue(teamA.projectId)).toBe(true);
         expect(await refreshRecentCustomEventRevenue(teamA.projectId)).toBe(true);
         expect((await pg.client.query('SELECT id FROM revenue_provider_transactions')).rows).toHaveLength(4);
+
+        // A differently cased session with no exact match cannot be found by
+        // the GIN pass. The reconciliation must still process it exactly once.
+        await pg.client.query(`UPDATE sessions SET started_at=now()-interval '1 hour', updated_at=now(),
+            events=$1::jsonb WHERE id=$2`, [JSON.stringify([
+            { name: 'PuRcHaSe', properties: { transaction_id: 'mixed', price: 1.50 } },
+        ]), teamA.sessionIds[2]]);
+        await sweepRecentRevenue();
+        await sweepRecentRevenue();
+        const rows = await pg.client.query(`SELECT count(*)::int AS n, sum(net_cents)::int AS net
+            FROM revenue_provider_transactions WHERE project_id=$1`, [teamA.projectId]);
+        expect(rows.rows).toEqual([{ n: 5, net: 1925 }]);
+
+        // An interrupted daily write must roll back the corresponding ledger
+        // insert. Otherwise the unchanged-row optimization would skip it forever.
+        await pg.client.query(`ALTER TABLE project_revenue_daily ADD CONSTRAINT simulate_daily_failure
+            CHECK (net_amount_cents < 1000000)`);
+        await pg.client.query(`UPDATE sessions SET events = events || $1::jsonb, updated_at = now()
+            WHERE id = $2`, [JSON.stringify([
+            { name: 'purchase', properties: { transaction_id: 'retry', price: 20000 } },
+        ]), teamA.sessionIds[0]]);
+        expect(await refreshRecentCustomEventRevenue(teamA.projectId)).toBe(false);
+        const balances = async () => (await pg.client.query(`
+            SELECT (SELECT count(*)::int FROM revenue_provider_transactions WHERE project_id = $1) AS n,
+                   (SELECT sum(net_amount_cents)::int FROM project_revenue_daily WHERE project_id = $1) AS daily
+        `, [teamA.projectId])).rows;
+        expect(await balances()).toEqual([{ n: 5, daily: 1925 }]);
+        await pg.client.query('ALTER TABLE project_revenue_daily DROP CONSTRAINT simulate_daily_failure');
+        expect(await refreshRecentCustomEventRevenue(teamA.projectId)).toBe(true);
+        expect(await refreshRecentCustomEventRevenue(teamA.projectId)).toBe(true);
+        expect(await balances()).toEqual([{ n: 6, daily: 2001925 }]);
+
+        // Preserve the provider ID when the same purchase arrives with a
+        // corrected session day. Neither day may count it twice.
+        await pg.client.query(`UPDATE sessions SET started_at = date_trunc('day', now()) - interval '2 days',
+            updated_at = now() WHERE id = $1`, [teamA.sessionIds[0]]);
+        expect(await refreshRecentCustomEventRevenue(teamA.projectId)).toBe(true);
+        expect(await balances()).toEqual([{ n: 6, daily: 2001925 }]);
+        const mismatch = await pg.client.query(`
+            WITH tx AS (
+                SELECT occurred_at::date AS date, currency, sum(net_cents) AS net
+                FROM revenue_provider_transactions WHERE project_id = $1 GROUP BY 1, 2
+            ), daily AS (
+                SELECT date, currency, net_amount_cents AS net
+                FROM project_revenue_daily WHERE project_id = $1 AND source_provider = 'custom_events'
+            )
+            SELECT 1 FROM tx FULL JOIN daily USING (date, currency) WHERE tx.net IS DISTINCT FROM daily.net
+        `, [teamA.projectId]);
+        expect(mismatch.rows).toHaveLength(0);
     } finally {
         await pg.close();
     }

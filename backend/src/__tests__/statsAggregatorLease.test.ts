@@ -30,7 +30,7 @@ vi.mock('drizzle-orm', () => ({
 vi.mock('../db/client.js', () => ({
     db: { select: dbSelectMock },
     sessionMetrics: {},
-    sessions: {},
+    sessions: {}, projects: {},
 }));
 
 vi.mock('../db/redis.js', () => ({
@@ -131,7 +131,7 @@ describe('stats aggregation distributed lease', () => {
         dbSelectMock.mockImplementationOnce(() => ({
             from: vi.fn(() => ({
                 where: vi.fn(() => ({
-                    groupBy: vi.fn(async () => []),
+                    orderBy: vi.fn(async () => []),
                 })),
             })),
         }));
@@ -162,7 +162,7 @@ describe('stats aggregation distributed lease', () => {
         dbSelectMock.mockImplementationOnce(() => ({
             from: vi.fn(() => ({
                 where: vi.fn(() => ({
-                    groupBy: vi.fn(async () => []),
+                    orderBy: vi.fn(async () => []),
                 })),
             })),
         }));
@@ -185,7 +185,7 @@ describe('stats aggregation distributed lease', () => {
         dbSelectMock.mockImplementationOnce(() => ({
             from: vi.fn(() => ({
                 where: vi.fn(() => ({
-                    groupBy: vi.fn(async () => []),
+                    orderBy: vi.fn(async () => []),
                 })),
             })),
         }));
@@ -214,7 +214,7 @@ describe('stats aggregation distributed lease', () => {
         dbSelectMock.mockImplementation(() => ({
             from: vi.fn(() => ({
                 where: vi.fn(() => ({
-                    groupBy: vi.fn(async () => {
+                    orderBy: vi.fn(async () => {
                         lookupCount += 1;
                         if (lookupCount === 1) await firstDayGate;
                         return [];
@@ -255,7 +255,7 @@ describe('stats aggregation distributed lease', () => {
         dbSelectMock.mockImplementation(() => ({
             from: vi.fn(() => ({
                 where: vi.fn(() => ({
-                    groupBy: vi.fn(async () => {
+                    orderBy: vi.fn(async () => {
                         lookupCount += 1;
                         controller.abort();
                         return [];
@@ -288,7 +288,7 @@ describe('stats aggregation distributed lease', () => {
             .mockImplementationOnce(() => ({
                 from: vi.fn(() => ({
                     where: vi.fn(() => ({
-                        groupBy: vi.fn(async () => projectIds),
+                        orderBy: vi.fn(async () => projectIds),
                     })),
                 })),
             }))

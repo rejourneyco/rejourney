@@ -27,12 +27,14 @@ const model = vi.hoisted(() => ({
 function selectBuilder(result: any[]) {
     const builder: any = {};
     builder.from = () => builder;
+    builder.leftJoin = () => builder;
     builder.where = () => builder;
     builder.limit = async () => result;
     return builder;
 }
 
 vi.mock('drizzle-orm', () => ({
+    and: vi.fn(),
     eq: vi.fn(() => ({ op: 'eq' })),
     sql: vi.fn(() => ({ op: 'sql' })),
 }));
@@ -41,21 +43,18 @@ vi.mock('../db/client.js', () => ({
     db: {
         select: () => {
             model.selectCalls += 1;
-            // Each job reads the session row first, then its artifact row.
-            if (model.selectCalls % 2 === 1) {
-                return selectBuilder([{
-                    session: { id: 'session-1', projectId: 'project-1', startedAt: new Date('2026-11-27T12:00:00.000Z') },
-                    replayState: {
-                        isReplayExpired: false,
-                        recordingDeleted: false,
-                        replayAvailable: model.session.replayAvailable,
-                        replayQuotaBillingExhausted: false,
-                        replayRetentionState: model.session.replayRetentionState,
-                        smartCaptureStatus: 'not_applicable',
-                    },
-                }]);
-            }
-            return selectBuilder([{ id: `artifact-${model.selectCalls / 2}`, status: 'uploaded', endpointId: null, uploadCompletedAt: null, verifiedAt: null }]);
+            return selectBuilder([{
+                artifact: { id: `artifact-${model.selectCalls}`, status: 'uploaded', endpointId: null, uploadCompletedAt: null, verifiedAt: null },
+                session: { id: 'session-1', projectId: 'project-1', startedAt: new Date('2026-11-27T12:00:00.000Z') },
+                replayState: {
+                    isReplayExpired: false,
+                    recordingDeleted: false,
+                    replayAvailable: model.session.replayAvailable,
+                    replayQuotaBillingExhausted: false,
+                    replayRetentionState: model.session.replayRetentionState,
+                    smartCaptureStatus: 'not_applicable',
+                },
+            }]);
         },
         transaction: async (run: any) => run({
             execute: async () => undefined,

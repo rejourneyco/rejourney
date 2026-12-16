@@ -12,7 +12,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('drizzle-orm', () => ({ and: vi.fn(), eq: vi.fn(), gte: vi.fn(), lte: vi.fn(), sql: vi.fn() }));
-vi.mock('../db/client.js', () => ({ db: { select: mocks.dbSelect }, sessionMetrics: {}, sessions: {} }));
+vi.mock('../db/client.js', () => ({ db: { select: mocks.dbSelect }, sessionMetrics: {}, sessions: {}, projects: {} }));
 vi.mock('../db/redis.js', () => ({
     getRedis: () => ({ eval: vi.fn(async () => 1), get: vi.fn(async () => null), set: vi.fn(async () => 'OK') }),
 }));
@@ -32,7 +32,7 @@ function session(id: string, identity: Record<string, string | Date | null>) {
 
 function mockDay(daySessions: unknown[]) {
     mocks.dbSelect
-        .mockImplementationOnce(() => ({ from: () => ({ where: () => ({ groupBy: async () => [{ projectId: 'project-1' }] }) }) }))
+        .mockImplementationOnce(() => ({ from: () => ({ where: () => ({ orderBy: async () => [{ projectId: 'project-1' }] }) }) }))
         .mockImplementationOnce(() => ({ from: () => ({ leftJoin: () => ({ where: async () => daySessions }) }) }));
 }
 

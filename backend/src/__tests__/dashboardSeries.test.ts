@@ -3,7 +3,7 @@ import { snapshotSuffix, trendCalendarStart } from '../utils/rollupCalendar.js';
 
 const redis = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn(), ttl: vi.fn(), eval: vi.fn() }));
 vi.mock('../db/redis.js', () => ({ getRedis: () => redis }));
-import { dashboardSeries } from '../services/dashboardSeries.js';
+import { cachedDashboardValue, dashboardSeries, readSeries } from '../services/dashboardSeries.js';
 
 beforeEach(() => {
     vi.resetAllMocks();
@@ -51,6 +51,48 @@ it('reuses another replica’s result after contention', async () => {
         expect(await result).toBe('"winner"');
         expect(build).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
+});
+
+it('shares a bounded miss locally even if Redis refuses writes', async () => {
+    const req = { get: () => undefined } as unknown as import('express').Request;
+    redis.set.mockRejectedValue(new Error('OOM'));
+    const build = vi.fn(async () => ({ sessions: 2 }));
+    const read = () => readSeries(req, 'bounded:7d', false, build);
+    expect(await Promise.all([read(), read()])).toEqual(['{"sessions":2}', '{"sessions":2}']);
+    expect(build).toHaveBeenCalledOnce();
+    expect(redis.set).toHaveBeenCalledWith('bounded:7d', '{"sessions":2}', 'EX', 300);
+});
+
+it('honors a bounded refresh winner and serves the cache when another caller already won', async () => {
+    const req = { get: () => '1' } as unknown as import('express').Request;
+    redis.get.mockResolvedValue('"old"');
+    const build = vi.fn(async () => 'new');
+    expect(await readSeries(req, 'bounded:30d', false, build)).toBe('"new"');
+    redis.set.mockResolvedValueOnce(null);
+    expect(await readSeries(req, 'bounded:30d', false, build)).toBe('"old"');
+    expect(build).toHaveBeenCalledOnce();
+});
+
+it('rechecks a bounded cache miss after taking the cross-pod lock', async () => {
+    const req = { get: () => undefined } as unknown as import('express').Request;
+    redis.get.mockResolvedValueOnce(null).mockResolvedValue('"finished"');
+    const build = vi.fn();
+    expect(await readSeries(req, 'bounded:90d', false, build)).toBe('"finished"');
+    expect(build).not.toHaveBeenCalled();
+});
+
+it('shares a short-lived dashboard value without mixing scopes and repairs invalid JSON', async () => {
+    const build = vi.fn(async () => ({ sessions: 3 }));
+    const read = (key: string) => cachedDashboardValue(key, 15, build);
+    const values = await Promise.all([read('one:all'), read('one:all'), read('two:all')]);
+    expect(values).toEqual(Array(3).fill({ sessions: 3 }));
+    expect(build).toHaveBeenCalledTimes(2);
+    expect(redis.set).toHaveBeenCalledWith('one:all', '{"sessions":3}', 'EX', 15);
+    redis.get.mockResolvedValue('bad-json');
+    expect(await read('one:all')).toEqual({ sessions: 3 });
+    redis.get.mockResolvedValue('{"sessions":4}');
+    expect(await read('one:all')).toEqual({ sessions: 4 });
+    expect(build).toHaveBeenCalledTimes(3);
 });
 
 it('returns fresh results if Redis refuses writes and lets errors retry', async () => {

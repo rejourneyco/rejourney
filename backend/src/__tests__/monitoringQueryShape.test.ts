@@ -16,7 +16,13 @@ describe('monitoring query shape', () => {
         // Must use BullMQ queue count helpers — not a full-table ingest_jobs query
         expect(source).toContain('getIngestQueueCounts');
         expect(source).toContain('getReplayQueueCounts');
-        expect(source).toContain("recording_artifacts_pending_stalled_idx");
+        expect(source).toContain('await readStaleReplaySample(');
+        const replay = readWorkspaceFile('../services/staleReplaySample.ts');
+        // Matches the partial pending-artifact index. Keep the diagnostic bounded.
+        expect(replay).toContain("WHERE status = 'pending'");
+        expect(replay).toContain("AND upload_completed_at IS NULL");
+        expect(replay).toContain("SET LOCAL statement_timeout = '5s'");
+        expect(source).not.toContain("AS stale_count");
         // Must NOT query ingest_jobs for job counts (causes full-table seq scan)
         expect(source).not.toContain("FROM ingest_jobs");
         expect(source).not.toContain("COUNT(*) FILTER (WHERE status = 'pending')");
