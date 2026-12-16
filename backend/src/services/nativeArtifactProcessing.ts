@@ -89,6 +89,13 @@ type NativeAttentionGridInput = {
 };
 
 type ReplayNativeBinding = {
+    inferTimelineRageTaps?: (
+        commands: Float64Array,
+        windowMs: number,
+        radius: number,
+        threshold: number,
+        withinRadius: (dx: number, dy: number) => boolean,
+    ) => Uint32Array | null;
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
     summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
@@ -204,6 +211,10 @@ export function computeNativeMobileAttentionTouchScores(
     radius: number,
 ): Promise<Float64Array> | undefined {
     return loadBinding()?.computeMobileAttentionTouchScores?.(tiles, touches, width, height, radius);
+}
+
+export function getNativeTimelineRageTapInference(): ReplayNativeBinding['inferTimelineRageTaps'] {
+    return loadBinding()?.inferTimelineRageTaps;
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
