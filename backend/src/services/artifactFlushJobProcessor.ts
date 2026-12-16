@@ -1,4 +1,5 @@
-import { deleteArtifactBuffer, getArtifactBuffer } from '../db/redis.js';
+import { deferArtifactLookup } from './artifactLookupRetry.js';
+import { deleteArtifactBuffer, getArtifactBuffer, getArtifactBufferTtlMs } from '../db/redis.js';
 import { uploadBytesToS3ForArtifact } from '../db/s3.js';
 import { logger } from '../logger.js';
 import {
@@ -7,8 +8,10 @@ import {
 } from './ingestArtifactLifecycle.js';
 import type { ArtifactFlushJobData, Job } from './artifactBullQueue.js';
 
+type FlushJob = Pick<Job<ArtifactFlushJobData>, 'data' | 'timestamp' | 'token' | 'attemptsStarted' | 'moveToDelayed'>;
+
 export async function processArtifactFlushJobFromBullMQ(
-    job: Job<ArtifactFlushJobData>,
+    job: FlushJob,
 ): Promise<void> {
     const { artifactId } = job.data;
     if (!artifactId) {
@@ -28,6 +31,11 @@ export async function processArtifactFlushJobFromBullMQ(
     const uploadResult = await uploadBytesToS3ForArtifact(artifactId, buf);
     if (uploadResult.stale) return;
     if (!uploadResult.success) {
+        if (uploadResult.lookupUnavailable) {
+            await deferArtifactLookup(job, {
+                stored: false, remainingMs: () => getArtifactBufferTtlMs(artifactId),
+            });
+        }
         throw new Error(uploadResult.error ?? 'Failed to flush buffered artifact to S3');
     }
 

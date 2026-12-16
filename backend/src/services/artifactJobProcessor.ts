@@ -1,5 +1,7 @@
 import { and, eq, sql } from 'drizzle-orm';
 import { gunzipSync } from 'zlib';
+import { isDatabaseUnavailable } from '../utils/databaseUnavailable.js';
+import { deferArtifactLookup } from './artifactLookupRetry.js';
 import { db, recordingArtifacts, sessions } from '../db/client.js';
 import { decodeDownloadedArtifact, downloadFromS3ForArtifact, downloadRawFromS3ForArtifact } from '../db/s3.js';
 import { logger } from '../logger.js';
@@ -452,7 +454,13 @@ export async function processArtifactJobFromBullMQ(
             eq(recordingArtifacts.sessionId, sessions.id),
         ))
         .where(eq(sessions.id, sessionId))
-        .limit(1);
+        .limit(1)
+        .catch(async (err: unknown): Promise<never> => {
+            // Only this first SELECT is safe to defer. The processors below
+            // may already have written storage objects or committed updates.
+            if (isDatabaseUnavailable(err)) await deferArtifactLookup(bullJob, { stored: true });
+            throw err;
+        });
 
     if (!sessionResult) {
         // Session deleted — nothing to process; let BullMQ mark completed

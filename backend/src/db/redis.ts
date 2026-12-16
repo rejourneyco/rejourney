@@ -152,6 +152,10 @@ export async function getArtifactBuffer(artifactId: string): Promise<Buffer | nu
     return getRedis().getBuffer(`artifact:buf:${artifactId}`);
 }
 
+export async function getArtifactBufferTtlMs(artifactId: string): Promise<number> {
+    return getRedis().pttl(`artifact:buf:${artifactId}`);
+}
+
 export async function deleteArtifactBuffer(artifactId: string): Promise<void> {
     await deleteRedisKeyWithoutBlocking(getRedis(), `artifact:buf:${artifactId}`);
 }
