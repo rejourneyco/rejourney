@@ -1,3 +1,4 @@
+import { expectArtifactRecovery } from './artifactRecoveryRedis.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -101,53 +102,12 @@ describe('artifact flush', () => {
     it.runIf(process.env.RUN_FLUSH_REDIS_TEST === '1')(
         'keeps the original BullMQ job through two outages without spending a retry',
         async () => {
-            const { Queue, Worker } = await import('bullmq');
-            const { spawn } = await import('node:child_process');
-            const { existsSync, mkdtempSync, rmdirSync } = await import('node:fs');
-            const { tmpdir } = await import('node:os');
-            const { join } = await import('node:path');
-            const dir = mkdtempSync(join(tmpdir(), 'rj-flush-'));
-            const path = join(dir, 'r.sock');
-            const server = spawn('redis-server', [
-                '--port', '0', '--unixsocket', path, '--unixsocketperm', '700',
-                '--save', '', '--appendonly', 'no',
-            ], { cwd: dir, stdio: 'ignore' });
-            const exit = new Promise<void>(resolve => server.once('close', () => resolve()));
-            try {
-                await new Promise<void>((resolve, reject) => {
-                    server.once('spawn', resolve);
-                    server.once('error', reject);
-                });
-                await vi.waitFor(() => expect(existsSync(path)).toBe(true));
-                const connection = { path, maxRetriesPerRequest: null };
-                const queue = new Queue('flush-tests', { connection });
-                const calls: number[][] = [];
-                const worker = new Worker(queue.name, async current => {
-                    calls.push([current.attemptsStarted, current.attemptsMade]);
-                    await processArtifactFlushJobFromBullMQ(current);
-                }, { connection });
-                try {
-                    const error = { success: false, lookupUnavailable: true, error: 'Unavailable' };
-                    mocks.upload.mockResolvedValueOnce(error).mockResolvedValueOnce(error);
-                    mocks.ttl.mockResolvedValue(1_200_000);
-                    const active = await queue.add('flush', job.data, { jobId: 'flush-artifact', attempts: 2 });
-                    await vi.waitFor(async () => {
-                        expect(await active.getState()).toBe('completed');
-                    }, { timeout: 12_000, interval: 150 });
-                    expect(calls).toEqual([[1, 0], [2, 0], [3, 0]]);
-                    expect(await queue.getCompletedCount()).toBe(1);
-                    expect(await queue.getFailedCount()).toBe(0);
-                    expect(mocks.store).toHaveBeenCalledOnce();
-                    expect(mocks.release).toHaveBeenCalledOnce();
-                } finally {
-                    await worker.close();
-                    await queue.close();
-                }
-            } finally {
-                server.kill('SIGTERM');
-                await exit;
-                rmdirSync(dir);
-            }
+            const error = { success: false, lookupUnavailable: true, error: 'Unavailable' };
+            mocks.upload.mockResolvedValueOnce(error).mockResolvedValueOnce(error);
+            mocks.ttl.mockResolvedValue(1_200_000);
+            await expectArtifactRecovery(job.data, processArtifactFlushJobFromBullMQ, 3);
+            expect(mocks.store).toHaveBeenCalledOnce();
+            expect(mocks.release).toHaveBeenCalledOnce();
         },
         18_000,
     );

@@ -1,3 +1,4 @@
+import { expectArtifactRecovery } from './artifactRecoveryRedis.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
@@ -20,7 +21,7 @@ const {
         enqueueSessionEventRollupJobMock: vi.fn(async () => true),
         enqueueSessionEffectsJobMock: vi.fn(async () => true),
         executeMock: vi.fn(async () => undefined),
-        limitResults: [] as any[][],
+        limitResults: [] as (any[] | Error)[],
         processEventsArtifactMock: vi.fn(async () => undefined),
         processRecoveredReplayArtifactMock: vi.fn(async () => undefined),
         reconcileSessionStateMock: vi.fn(async () => ({
@@ -55,12 +56,15 @@ const loggerMock = vi.hoisted(() => {
     return log;
 });
 
-function selectBuilder(result: any[]) {
+function selectBuilder(result: any[] | Error) {
     const builder: any = {};
     builder.from = vi.fn(() => builder);
     builder.leftJoin = vi.fn(() => builder);
     builder.where = vi.fn(() => builder);
-    builder.limit = vi.fn(async () => result);
+    builder.limit = vi.fn(async () => {
+        if (result instanceof Error) throw result;
+        return result;
+    });
     return builder;
 }
 
@@ -188,6 +192,76 @@ describe('processArtifactJobFromBullMQ completion effects', () => {
                 verifiedAt: null,
         } }]);
     });
+
+    const config = { maxAttempts: 5, workerId: 'worker-1' };
+    function liveJob(kind: string, fields = {}) {
+        return {
+            ...makeJob(kind), timestamp: Date.now() - 90 * 60_000, token: 'owner', attemptsStarted: 1,
+            moveToDelayed: vi.fn().mockResolvedValue(undefined), ...fields,
+        };
+    }
+
+    function initialLookupFails(code = '57P03') {
+        const err = new Error('Failed query', { cause: Object.assign(new Error('offline'), { code }) });
+        limitResults.unshift(err);
+        return err;
+    }
+
+    it.each(['screenshots', 'hierarchy', 'events'])(
+        'defers an initial %s connection error before a download or update, even for old work',
+        async kind => {
+            const job = liveJob(kind);
+            initialLookupFails();
+            const start = Date.now();
+            await expect(processArtifactJobFromBullMQ(job as any, config)).rejects.toMatchObject({ name: 'DelayedError' });
+            expect(job.moveToDelayed).toHaveBeenCalledOnce();
+            const [[at, token]] = job.moveToDelayed.mock.calls;
+            expect(token).toBe('owner');
+            expect(at).toBeGreaterThanOrEqual(start + 2500);
+            expect(at).toBeLessThanOrEqual(Date.now() + 2000);
+            expect(downloadFromS3ForArtifactMock).not.toHaveBeenCalled();
+            expect(txUpdateSetMock).not.toHaveBeenCalled();
+            expect(enqueueSessionEventRollupJobMock).not.toHaveBeenCalled();
+            expect(runArtifactCompletionEffectsMock).not.toHaveBeenCalled();
+        },
+    );
+
+    it.each([{ token: undefined }, { timestamp: Infinity }, { attemptsStarted: 73 }])(
+        'keeps ordinary retries for a stored artifact with %o', async fields => {
+            const job = liveJob('events', fields);
+            const err = initialLookupFails();
+            await expect(processArtifactJobFromBullMQ(job as any, config)).rejects.toBe(err);
+            expect(job.moveToDelayed).not.toHaveBeenCalled();
+        },
+    );
+
+    it('never defers a query bug, a missing artifact, a later download or a commit error', async () => {
+        const job = liveJob('events');
+        const readError = initialLookupFails('42703');
+        await expect(processArtifactJobFromBullMQ(job as any, config)).rejects.toBe(readError);
+        limitResults.unshift([{ ...sessionResult, artifact: null }]);
+        await expect(processArtifactJobFromBullMQ(job as any, config)).rejects.toThrow('Artifact not found');
+        limitResults.push(limitResults[0]);
+        const reset = Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+        downloadFromS3ForArtifactMock.mockRejectedValueOnce(reset);
+        await expect(processArtifactJobFromBullMQ(job as any, config)).rejects.toThrow();
+        transactionMock.mockRejectedValueOnce(reset);
+        await expect(processArtifactJobFromBullMQ(job as any, config)).rejects.toBe(reset);
+        expect(job.moveToDelayed).not.toHaveBeenCalled();
+        expect(enqueueSessionEventRollupJobMock).not.toHaveBeenCalled();
+    });
+
+    it.runIf(process.env.RUN_FLUSH_REDIS_TEST === '1')(
+        'lets the original stored event continue exactly once after the lookup recovers',
+        async () => {
+            initialLookupFails('ECONNREFUSED');
+            await expectArtifactRecovery(makeJob('events').data, job => processArtifactJobFromBullMQ(job, config), 2);
+            expect(downloadFromS3ForArtifactMock).toHaveBeenCalledOnce();
+            expect(txUpdateSetMock).toHaveBeenCalledOnce();
+            expect(enqueueSessionEventRollupJobMock).toHaveBeenCalledOnce();
+        },
+        18_000,
+    );
 
     it('keeps a missing session distinct from a missing or unrelated artifact', async () => {
         const config = { maxAttempts: 5, workerId: 'worker-1' };
