@@ -58,8 +58,20 @@ type QueueArtifactJobResult = {
     alreadyCompleted: boolean;
 };
 
+// Only send the fields needed to identify and sign the upload.
+// On a conflict the full stored row still decides whether retry is safe.
+const presignArtifactSelection = {
+    id: recordingArtifacts.id,
+    clientUploadId: recordingArtifacts.clientUploadId,
+    s3ObjectKey: recordingArtifacts.s3ObjectKey,
+    endpointId: recordingArtifacts.endpointId,
+    status: recordingArtifacts.status,
+};
+
+type PresignArtifact = Pick<ArtifactRow, keyof typeof presignArtifactSelection>;
+
 type ReplayArtifactPreparationResult = {
-    artifact: any;
+    artifact: PresignArtifact & Partial<ArtifactRow>;
     action: 'created' | 'reused' | 'reopened' | 'skip';
     alreadyCompleted: boolean;
 };
@@ -377,7 +389,7 @@ async function isEmptyEventAttempt(projectId: string, row: ArtifactRow): Promise
 // Do not reopen a terminal artifact or change its original storage location.
 const MAX_EVENT_SUCCESSORS = 3;
 
-async function insertPendingArtifact(params: PendingArtifactParams, attempt: number): Promise<ArtifactRow> {
+async function insertPendingArtifact(params: PendingArtifactParams, attempt: number): Promise<PresignArtifact> {
     const insert = db.insert(recordingArtifacts).values({
         sessionId: params.sessionId,
         kind: params.kind,
@@ -397,7 +409,7 @@ async function insertPendingArtifact(params: PendingArtifactParams, attempt: num
     const reuse = params.reuseEventUpload && params.kind === 'events' && Boolean(params.projectId);
     const [artifact] = await (reuse
         ? insert.onConflictDoNothing({ target: recordingArtifacts.clientUploadId })
-        : insert).returning();
+        : insert).returning(presignArtifactSelection);
     if (!artifact) {
         const current = reuse && params.projectId
             ? await getArtifactWithSessionByUploadId(params.projectId, params.clientUploadId)
