@@ -7,11 +7,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
     dbSelect: vi.fn(),
+    streamSessions: vi.fn(),
     writeRollup: vi.fn(),
     existingUniqueUsers: vi.fn(async (): Promise<number | null> => null),
 }));
 
 vi.mock('drizzle-orm', () => ({ and: vi.fn(), eq: vi.fn(), gte: vi.fn(), lte: vi.fn(), sql: vi.fn() }));
+vi.mock('../services/dailySessions.js', () => ({ streamDailySessions: mocks.streamSessions }));
 vi.mock('../db/client.js', () => ({ db: { select: mocks.dbSelect }, sessionMetrics: {}, sessions: {}, projects: {} }));
 vi.mock('../db/redis.js', () => ({
     getRedis: () => ({ eval: vi.fn(async () => 1), get: vi.fn(async () => null), set: vi.fn(async () => 'OK') }),
@@ -31,14 +33,18 @@ function session(id: string, identity: Record<string, string | Date | null>) {
 }
 
 function mockDay(daySessions: unknown[]) {
-    mocks.dbSelect
-        .mockImplementationOnce(() => ({ from: () => ({ where: () => ({ orderBy: async () => [{ projectId: 'project-1' }] }) }) }))
-        .mockImplementationOnce(() => ({ from: () => ({ leftJoin: () => ({ where: async () => daySessions }) }) }));
+    mocks.dbSelect.mockImplementationOnce(() => ({
+        from: () => ({ where: () => ({ orderBy: async () => [{ projectId: 'project-1' }] }) }),
+    }));
+    mocks.streamSessions.mockImplementationOnce(async (_project, _start, _end, consume) => {
+        for (const row of daySessions) consume(row);
+    });
 }
 
 describe('daily rollup unique users', () => {
     beforeEach(() => {
         mocks.dbSelect.mockReset();
+        mocks.streamSessions.mockReset();
         mocks.writeRollup.mockReset();
         mocks.existingUniqueUsers.mockReset();
     });
@@ -68,10 +74,22 @@ describe('daily rollup unique users', () => {
 
         await expect(runDailyRollup(new Date('2026-01-15T00:00:00Z'))).resolves.toBe('completed');
 
-        expect(mocks.dbSelect.mock.calls[1][0]).not.toHaveProperty('events');
+        expect(mocks.streamSessions).toHaveBeenCalledWith(
+            'project-1', new Date('2026-01-15T00:00:00Z'), new Date('2026-01-15T23:59:59.999Z'), expect.any(Function),
+        );
         expect(mocks.writeRollup).toHaveBeenCalledWith(expect.objectContaining({
             customEventBreakdown: { Checkout: 2, Open: 2 },
         }));
+    });
+
+    it('does not publish a partial day on a broken stream', async () => {
+        mockDay([]);
+        mocks.streamSessions.mockReset().mockImplementationOnce(async (_project, _start, _end, consume) => {
+            consume(session('s1', {}));
+            throw new Error('connection lost');
+        });
+        await expect(runDailyRollup(new Date('2026-01-15T00:00:00Z'))).rejects.toThrow('Daily rollup failed');
+        expect(mocks.writeRollup).not.toHaveBeenCalled();
     });
 
     it('leaves scrubbed sessions uncounted and keeps the identity-scrub protection', async () => {

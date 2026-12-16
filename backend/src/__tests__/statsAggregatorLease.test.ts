@@ -7,12 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
     dbSelectMock,
+    streamSessionsMock,
     pingWorkerMock,
     redisEvalMock,
     redisGetMock,
     redisSetMock,
 } = vi.hoisted(() => ({
     dbSelectMock: vi.fn(),
+    streamSessionsMock: vi.fn(),
     pingWorkerMock: vi.fn(async () => undefined),
     redisEvalMock: vi.fn(async () => 1),
     redisGetMock: vi.fn(async (): Promise<string | null> => new Date().toISOString()),
@@ -27,6 +29,7 @@ vi.mock('drizzle-orm', () => ({
     sql: vi.fn(),
 }));
 
+vi.mock('../services/dailySessions.js', () => ({ streamDailySessions: streamSessionsMock }));
 vi.mock('../db/client.js', () => ({
     db: { select: dbSelectMock },
     sessionMetrics: {},
@@ -76,6 +79,7 @@ describe('stats aggregation distributed lease', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         dbSelectMock.mockReset();
+        streamSessionsMock.mockReset();
         redisSetMock.mockResolvedValue('OK');
         redisGetMock.mockImplementation(async (key?: string) => key === 'stats:daily_rollup:last_rolled_up_date'
             ? new Date(Date.now() - 86_400_000).toISOString().slice(0, 10) : new Date().toISOString());
@@ -284,33 +288,28 @@ describe('stats aggregation distributed lease', () => {
         const firstBatchGate = new Promise<void>((resolve) => {
             finishFirstBatch = resolve;
         });
-        dbSelectMock
-            .mockImplementationOnce(() => ({
-                from: vi.fn(() => ({
-                    where: vi.fn(() => ({
-                        orderBy: vi.fn(async () => projectIds),
-                    })),
+        dbSelectMock.mockImplementationOnce(() => ({
+            from: vi.fn(() => ({
+                where: vi.fn(() => ({
+                    orderBy: vi.fn(async () => projectIds),
                 })),
-            }))
-            .mockImplementation(() => ({
-                from: vi.fn(() => ({
-                    leftJoin: vi.fn(() => ({
-                        where: vi.fn(() => firstBatchGate.then(() => [])),
-                    })),
-                })),
-            }));
+            })),
+        }));
+        streamSessionsMock.mockImplementation(() => firstBatchGate);
 
         try {
             const aggregation = runStatsAggregation();
             await vi.waitFor(() => {
-                expect(dbSelectMock).toHaveBeenCalledTimes(4);
+                expect(dbSelectMock).toHaveBeenCalledTimes(1);
+                expect(streamSessionsMock).toHaveBeenCalledTimes(3);
             });
 
             await vi.advanceTimersByTimeAsync(20_000);
             finishFirstBatch?.();
             await aggregation;
 
-            expect(dbSelectMock).toHaveBeenCalledTimes(4);
+            expect(dbSelectMock).toHaveBeenCalledTimes(1);
+            expect(streamSessionsMock).toHaveBeenCalledTimes(3);
             expect(redisSetMock).toHaveBeenCalledTimes(1);
             expect(pingWorkerMock).not.toHaveBeenCalled();
             expect(redisEvalMock).toHaveBeenCalledWith(

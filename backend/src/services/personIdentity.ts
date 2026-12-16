@@ -133,3 +133,45 @@ export function createPersonResolver(rows: Iterable<PersonIdentityRow>): (row: P
             ?? clean(row.sessionId);
     };
 }
+
+/**
+ * Count the same distinct keys as createPersonResolver in a single pass over
+ * one project's sessions. Every signed-in person is already counted in their
+ * own row. If a device ever signs in, all its anonymous rows map to one of
+ * those people, regardless of which sign-in came last.
+ */
+export class DailyPersonCount {
+    private readonly people = new Set<string>();
+    // null marks a signed-in device. Most anonymous devices have only one key.
+    private readonly pending = new Map<string, string | Set<string> | null>();
+
+    add(row: PersonIdentityRow): void {
+        const device = clean(row.deviceId);
+        const user = clean(row.userDisplayId);
+        if (user) {
+            this.people.add(user);
+            if (device) this.pending.set(device, null);
+            return;
+        }
+        const key = clean(row.anonymousHash) ?? clean(row.anonymousDisplayId) ?? device ?? clean(row.sessionId);
+        if (!key) return;
+        if (!device) {
+            this.people.add(key);
+            return;
+        }
+        const previous = this.pending.get(device);
+        if (previous === null || previous === key) return;
+        if (previous === undefined) this.pending.set(device, key);
+        else if (typeof previous === 'string') this.pending.set(device, new Set([previous, key]));
+        else previous.add(key);
+    }
+
+    finish(): number {
+        for (const entry of this.pending.values()) {
+            if (typeof entry === 'string') this.people.add(entry);
+            else if (entry) for (const key of entry) this.people.add(key);
+        }
+        this.pending.clear();
+        return this.people.size;
+    }
+}
