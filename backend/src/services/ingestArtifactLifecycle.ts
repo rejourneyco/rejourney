@@ -21,6 +21,7 @@ import {
 
 const artifactLifecycleSessionSelection = {
     endedAt: sessions.endedAt,
+    lastIngestActivityAt: sessions.lastIngestActivityAt,
     id: sessions.id,
     isReplayExpired: sessions.isReplayExpired,
     platform: sessions.platform,
@@ -486,7 +487,10 @@ export async function markArtifactBuffered(artifactId: string) {
     }
 
     if (!isSessionIngestImmutable(session)) {
-        await markSessionIngestActivity(session.id, { at: bufferedAt });
+        await markSessionIngestActivity(session.id, {
+            at: bufferedAt,
+            observedActivityAt: session.lastIngestActivityAt,
+        });
     }
 
     const queued = await ensureArtifactFlushJob(artifact.id);
@@ -597,7 +601,10 @@ export async function markArtifactUploadStored(params: {
     }
 
     if (!isSessionIngestImmutable(session)) {
-        await markSessionIngestActivity(session.id, { at: uploadedAt });
+        await markSessionIngestActivity(session.id, {
+            at: uploadedAt,
+            observedActivityAt: session.lastIngestActivityAt,
+        });
     }
 
     let jobState: QueueArtifactJobResult;
@@ -789,7 +796,10 @@ export async function completeArtifactUpload(params: CompleteArtifactParams) {
     const acknowledgedAt = new Date();
 
     if (!isSessionIngestImmutable(session)) {
-        await markSessionIngestActivity(session.id, { at: acknowledgedAt });
+        await markSessionIngestActivity(session.id, {
+            at: acknowledgedAt,
+            observedActivityAt: session.lastIngestActivityAt,
+        });
     }
 
     if (params.frameCount !== undefined && params.frameCount !== null) {
