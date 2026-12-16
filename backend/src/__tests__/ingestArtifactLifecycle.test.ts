@@ -347,6 +347,81 @@ describe('ingestArtifactLifecycle', () => {
         );
     });
 
+    describe('replay reservations', () => {
+        const session = { id: 'session_1', projectId: 'project_1', status: 'processing' };
+        const params = {
+            projectId: session.projectId, sessionId: session.id, kind: 'rrweb',
+            clientUploadId: 'seg_session_1_rrweb_1000_na', s3ObjectKey: 'new/key',
+            endpointId: 'new-store', declaredSizeBytes: 256, prefetchedSession: session,
+        };
+        const winner = {
+            id: 'winner', clientUploadId: params.clientUploadId, kind: params.kind,
+            sessionId: session.id, s3ObjectKey: 'initial/key', endpointId: 'first-store',
+            declaredSizeBytes: 256, status: 'pending',
+        };
+
+        const queueInsert = (rows: unknown[]) => {
+            const returning = vi.fn(async () => rows);
+            const onConflictDoNothing = vi.fn(() => ({ returning }));
+            mocks.db.insert.mockReturnValueOnce({ values: () => ({ onConflictDoNothing }) });
+            return onConflictDoNothing;
+        };
+
+        it('inserts a new reservation with the client upload ID as the conflict target', async () => {
+            queueJoinedSelectResult(null);
+            const target = queueInsert([winner]);
+            const result = await prepareReplayArtifactForUpload(params);
+            expect(result).toMatchObject({ artifact: winner, action: 'created', alreadyCompleted: false });
+            expect(target).toHaveBeenCalledWith({ target: mocks.recordingArtifacts.clientUploadId });
+            expect(mocks.db.select).toHaveBeenCalledTimes(1);
+        });
+
+        it.each(['pending', 'buffered', 'uploaded', 'ready'])('preserves a concurrent %s winner', async status => {
+            queueJoinedSelectResult(null);
+            const target = queueInsert([]);
+            const stored = { ...winner, status };
+            queueJoinedSelectResult({ session, artifact: stored });
+            const result = await prepareReplayArtifactForUpload(params);
+            expect(target).toHaveBeenCalledOnce();
+            expect(result.artifact).toEqual(stored);
+            expect(result.action).toBe(status === 'ready' ? 'skip' : 'reused');
+            expect(mocks.markSessionIngestActivity).toHaveBeenCalledTimes(1);
+            expect(mocks.db.update).not.toHaveBeenCalled();
+        });
+
+        it.each([
+            null,
+            { session: { ...session, projectId: 'other' }, artifact: winner },
+            { session: { ...session, id: 'other' }, artifact: winner },
+            { session, artifact: { ...winner, kind: 'events' } },
+            { session, artifact: { ...winner, declaredSizeBytes: 512 } },
+            { session, artifact: { ...winner, clientUploadId: 'other' } },
+        ])('rejects missing or inconsistent retry targets', async current => {
+            queueJoinedSelectResult(null);
+            queueInsert([]);
+            queueJoinedSelectResult(current);
+            await expect(prepareReplayArtifactForUpload(params)).rejects.toThrow('Replay upload conflict');
+            expect(mocks.db.update).not.toHaveBeenCalled();
+        });
+
+        it('preserves the no-write rule if a concurrent retry already reopened the row', async () => {
+            queueJoinedSelectResult({ session, artifact: { ...winner, status: 'failed' } });
+            const returning = vi.fn(async () => []);
+            mocks.db.update.mockReturnValueOnce({ set: () => ({ where: () => ({ returning }) }) });
+            await expect(prepareReplayArtifactForUpload(params)).rejects.toThrow('changed during retry');
+            expect(mocks.eq).toHaveBeenCalledWith(mocks.recordingArtifacts.status, 'failed');
+            expect(returning).toHaveBeenCalledOnce();
+        });
+
+        it('propagates unrelated database errors without another lookup', async () => {
+            queueJoinedSelectResult(null);
+            const fail = new Error('storage unavailable');
+            mocks.db.insert.mockImplementationOnce(() => { throw fail; });
+            await expect(prepareReplayArtifactForUpload(params)).rejects.toBe(fail);
+            expect(mocks.db.select).toHaveBeenCalledOnce();
+        });
+    });
+
     it('skips replay upload when the segment is already ready', async () => {
         queueJoinedSelectResult({
             artifact: {
@@ -411,7 +486,7 @@ describe('ingestArtifactLifecycle', () => {
 
         expect(result.action).toBe('reused');
         expect(mocks.db.insert).not.toHaveBeenCalled();
-        expect(mocks.db.update).toHaveBeenCalledWith(mocks.recordingArtifacts);
+        expect(mocks.db.update).not.toHaveBeenCalled();
     });
 
     it('reopens an abandoned replay artifact for retry and clears upload state', async () => {
@@ -420,7 +495,7 @@ describe('ingestArtifactLifecycle', () => {
             set: vi.fn((payload) => {
                 updateCalls.push({ table, payload });
                 return {
-                    where: vi.fn(async () => ({ table, payload })),
+                    where: vi.fn(() => ({ returning: vi.fn(async () => [{ id: 'artifact_abandoned' }]) })),
                 };
             }),
         }));
@@ -483,6 +558,7 @@ describe('ingestArtifactLifecycle', () => {
             },
         });
 
+        mockAbandonedIds(['artifact_abandoned']);
         await prepareReplayArtifactForUpload({
             projectId: 'project_1',
             sessionId: 'session_1',

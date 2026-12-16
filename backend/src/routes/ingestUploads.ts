@@ -857,7 +857,7 @@ router.post(
             sequence: data.sequence,
             eventCount: data.eventCount,
             sizeBytes: requestedSizeBytes,
-            endpointId: endpoint.id,
+            endpointId: artifact.endpointId ?? endpoint.id,
         }, 'RRWeb presigned URL generated');
 
         res.json({
@@ -865,8 +865,8 @@ router.post(
             uploadId,
             segmentId: uploadId,
             sessionId: session.id,
-            s3Key,
-            endpointId: endpoint.id,
+            s3Key: artifact.s3ObjectKey,
+            endpointId: artifact.endpointId ?? endpoint.id,
         });
     })
 );
@@ -1302,8 +1302,8 @@ router.post(
                 endTime: data.endTime,
                 frameCount: data.frameCount,
                 sizeBytes: requestedSizeBytes,
-                s3KeySuffix: s3Key.length > 80 ? s3Key.slice(-80) : s3Key,
-                endpointId: endpoint.id,
+                s3KeySuffix: artifact.s3ObjectKey.slice(-80),
+                endpointId: artifact.endpointId ?? endpoint.id,
             },
             'ingest.replay_relay_url_issued',
         );
@@ -1324,8 +1324,8 @@ router.post(
             presignedUrl,
             segmentId,
             sessionId: session.id,
-            s3Key,
-            endpointId: endpoint.id,
+            s3Key: artifact.s3ObjectKey,
+            endpointId: artifact.endpointId ?? endpoint.id,
         });
     })
 );

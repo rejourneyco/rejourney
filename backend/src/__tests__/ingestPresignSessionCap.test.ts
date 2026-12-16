@@ -204,7 +204,7 @@ describe('presign per-session cap', () => {
         mocks.incrementSessionArtifactCount.mockResolvedValue(42);
         mocks.claimSessionArtifactCapLog.mockResolvedValue(true);
         mocks.registerPendingArtifact.mockResolvedValue({ id: 'artifact-1' });
-        mocks.prepareReplayArtifactForUpload.mockResolvedValue({ artifact: { id: 'artifact-1' }, action: 'created', alreadyCompleted: false });
+        mocks.prepareReplayArtifactForUpload.mockResolvedValue({ artifact: { id: 'artifact-1', s3ObjectKey: 'replay/key', endpointId: 'endpoint-1' }, action: 'created', alreadyCompleted: false });
     });
 
     it.each(requests)('does no additional presign work if the %s response already closed', async (_, path, body) => {
@@ -308,6 +308,18 @@ describe('presign per-session cap', () => {
         mocks.incrementSessionArtifactCount.mockResolvedValue(MAX_ARTIFACTS_PER_SESSION + 1);
         expect((await post('/presign', upload)).body.skipUpload).toBe(true);
         expect(mocks.registerPendingArtifact).not.toHaveBeenCalled();
+    });
+
+    it.each(requests.slice(1))('keeps the original storage location on a %s retry', async (_kind, path, body) => {
+        mocks.prepareReplayArtifactForUpload.mockResolvedValueOnce({
+            artifact: { id: 'original', s3ObjectKey: 'original/key', endpointId: 'first-store' },
+            action: 'reused',
+            alreadyCompleted: false,
+        });
+        const result = await post(path, body);
+        expect(result.body).toMatchObject({
+            presignedUrl: expect.any(String), s3Key: 'original/key', endpointId: 'first-store',
+        });
     });
 
     it.each(requests)('issues an upload URL for %s while the session is under the cap, counting it once', async (_kind, path, body) => {
