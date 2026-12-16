@@ -358,8 +358,11 @@ const segmentProjectLimit = {
 };
 export const ingestSegmentProjectRateLimiter = rateLimit(segmentProjectLimit);
 
+// Pause and end share a budget for admitted work. Counting 429 retries
+// can otherwise keep both routes locked out indefinitely at steady load.
 export const ingestLifecycleProjectRateLimiter = rateLimit({
     ...rateLimits.ingest.perProjectLifecycle,
+    countAdmissionsOnly: true,
     keyGenerator: scopeRateLimitKey('lifecycle', buildIngestProjectRateLimitKey),
     failOpen: false,
     message: 'Session lifecycle ingest rate limit exceeded for this project.',

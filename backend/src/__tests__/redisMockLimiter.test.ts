@@ -158,6 +158,23 @@ describe('ioredis-mock as an in-process Redis substitute', () => {
         expect(await redis.eval(SPEND_CREDITS_SCRIPT, 1, key, '2', String(limit), '60000')).toEqual([1, 25]);
     });
 
+    it('resumes a saturated lifecycle window as admissions age out despite continuing retries', async () => {
+        const key = 'rate:ingest:project:p:bucket:lifecycle';
+        const check = (time: number) => checkRateLimitWithClient(
+            redis, key, 60_000, 4, time, undefined, 'admissions',
+        );
+        // Simulate entries left by an attempt-counting pod during rollout.
+        await redis.zadd(key, 1000, 'a', 2000, 'b', 3000, 'c', 4000, 'd', 5000, 'e');
+        for (let t = 6000; t <= 60000; t += 1000) {
+            expect((await check(t)).allowed).toBe(false);
+        }
+        expect(await redis.zcard(key)).toBe(5);
+        expect((await check(61000)).allowed).toBe(false);
+        expect((await check(62000)).allowed).toBe(true);
+        expect((await check(62000)).allowed).toBe(false);
+        expect(await redis.zcard(key)).toBe(4);
+    });
+
     it('a Lua concurrency semaphore holds its cap and frees slots', async () => {
         const key = 'mcp:inflight:user-a';
         const acquire = () => redis.eval(ACQUIRE_SLOT_SCRIPT, 1, key, '4', '20000') as Promise<number>;
