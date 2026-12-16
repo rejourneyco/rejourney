@@ -109,6 +109,23 @@ it('refreshes changed sessions without dashboard traffic, double counting, or im
             SELECT 1 FROM tx FULL JOIN daily USING (date, currency) WHERE tx.net IS DISTINCT FROM daily.net
         `, [teamA.projectId]);
         expect(mismatch.rows).toHaveLength(0);
+
+        // With both sources active the fallback runs after both indexed passes.
+        // The same provider transaction IDs in separate projects stay isolated.
+        await pg.client.query("UPDATE project_revenue_source_settings SET active_provider='custom_events' WHERE project_id=$1",
+            [teamB.projectId]);
+        await pg.client.query(`UPDATE sessions SET started_at=now()-interval '2 hours', updated_at=now(),
+            events=$1::jsonb WHERE id=$2`, [JSON.stringify([
+            { type: 'PuRcHaSe', properties: { transaction_id: 'mixed', price: 1.50 } },
+        ]), teamB.sessionIds[1]]);
+        await sweepRecentRevenue();
+        await sweepRecentRevenue();
+        expect(await balances()).toEqual([{ n: 6, daily: 2001925 }]);
+        const other = await pg.client.query(`
+            SELECT (SELECT count(*)::int FROM revenue_provider_transactions WHERE project_id = $1) AS n,
+                   sum(net_amount_cents)::int AS net, sum(refund_count)::int AS refunds
+              FROM project_revenue_daily WHERE project_id = $1`, [teamB.projectId]);
+        expect(other.rows).toEqual([{ n: 3, net: 1200, refunds: 1 }]);
     } finally {
         await pg.close();
     }
