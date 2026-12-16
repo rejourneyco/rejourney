@@ -2867,7 +2867,10 @@ export const GeneralOverview: React.FC = () => {
                 markFailed('trends');
             });
 
-        getGrowthObservability(selectedProject.id, observabilityRange, observabilityMode, normalizedPlatform)
+        // General only draws custom events from this response. Both modes
+        // read those from the same daily rollup. Full mode also samples
+        // sessions for first-visit metrics that are shown on a different page.
+        getGrowthObservability(selectedProject.id, observabilityRange, 'summary', normalizedPlatform)
             .then((data) => {
                 if (isCancelled) return;
                 setOverviewObs(data || null);

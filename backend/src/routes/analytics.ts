@@ -773,153 +773,145 @@ router.get(
 
         // Build cache key (v3: rollup-backed geo for non-24h windows)
         const cacheKey = `analytics:geo:v3:${productRollupSourceKey()}:${projectIds.sort().join(',')}:${timeRange || 'all'}:through:${await getLastRolledUpDate()}`;
-        const cached = await readRefreshableCache(req, cacheKey);
-        if (cached) {
-            res.json(JSON.parse(cached));
-            return;
-        }
-
-        // Build time filter (rolling window lower bound)
-        let startedAfter: Date | undefined;
-        if (timeRange && timeRange !== 'all' && timeRange !== 'max') {
-            const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
-            if (days) {
-                startedAfter = new Date();
-                startedAfter.setDate(startedAfter.getDate() - days);
-            }
-        }
-
-        const tr = typeof timeRange === 'string' ? timeRange : undefined;
-
-        // Last 24h: single SQL aggregate on sessions (one scan, no row materialization in app).
-        if (tr === '24h') {
-            const conditions = [inArray(sessions.projectId, projectIds)];
-            if (startedAfter) {
-                conditions.push(gte(sessions.startedAt, startedAfter));
+        const allTime = !timeRange || timeRange === 'all' || timeRange === 'max';
+        const payload = await readSeries(req, cacheKey, allTime, async () => {
+            // Build time filter (rolling window lower bound)
+            let startedAfter: Date | undefined;
+            if (timeRange && timeRange !== 'all' && timeRange !== 'max') {
+                const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
+                if (days) {
+                    startedAfter = new Date();
+                    startedAfter.setDate(startedAfter.getDate() - days);
+                }
             }
 
-            const geoAgg = await db
-                .select({
-                    country: sessions.geoCountry,
-                    city: sessions.geoCity,
-                    count: sql<number>`count(*)`,
-                    latitude: sql<number>`min(${sessions.geoLatitude})`,
-                    longitude: sql<number>`min(${sessions.geoLongitude})`,
-                })
-                .from(sessions)
-                .where(and(...conditions))
-                .groupBy(sessions.geoCountry, sessions.geoCity);
+            const tr = typeof timeRange === 'string' ? timeRange : undefined;
+
+            // Last 24h: single SQL aggregate on sessions (one scan, no row materialization in app).
+            if (tr === '24h') {
+                const conditions = [inArray(sessions.projectId, projectIds)];
+                if (startedAfter) {
+                    conditions.push(gte(sessions.startedAt, startedAfter));
+                }
+
+                const geoAgg = await db
+                    .select({
+                        country: sessions.geoCountry,
+                        city: sessions.geoCity,
+                        count: sql<number>`count(*)`,
+                        latitude: sql<number>`min(${sessions.geoLatitude})`,
+                        longitude: sql<number>`min(${sessions.geoLongitude})`,
+                    })
+                    .from(sessions)
+                    .where(and(...conditions))
+                    .groupBy(sessions.geoCountry, sessions.geoCity);
+
+                const countryMap: Record<string, GeoCountryMapEntry> = {};
+
+                for (const row of geoAgg) {
+                    if (!row.country) continue;
+
+                    if (!countryMap[row.country]) {
+                        countryMap[row.country] = {
+                            count: 0,
+                            cities: {},
+                            lat: row.latitude ?? undefined,
+                            lng: row.longitude ?? undefined,
+                        };
+                    }
+                    countryMap[row.country].count += Number(row.count);
+
+                    if (row.city) {
+                        countryMap[row.country].cities[row.city] = {
+                            count: Number(row.count),
+                            lat: row.latitude ?? undefined,
+                            lng: row.longitude ?? undefined,
+                        };
+                    }
+                }
+
+                return buildGeoSummaryFromCountryMap(countryMap);
+            }
+
+            // Broader ranges: merge ClickHouse daily country rollups (O(days)) + tail sessions after last rollup day.
+            const lastRolledUpDate = await getLastRolledUpDate();
+
+            let startDateStr: string | undefined;
+            if (timeRange && timeRange !== 'all' && timeRange !== 'max') {
+                const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
+                if (days) {
+                    const start = new Date();
+                    start.setDate(start.getDate() - days);
+                    startDateStr = start.toISOString().split('T')[0];
+                }
+            }
+
+            const dailyRows = await readProductDailyRollupRows({
+                projectIds,
+                startDate: startDateStr,
+                endDate: lastRolledUpDate,
+            });
+
+            const rollupCountryCounts = mergeGeoCountryCountsFromDailyRows(dailyRows);
 
             const countryMap: Record<string, GeoCountryMapEntry> = {};
+            for (const [country, cnt] of Object.entries(rollupCountryCounts)) {
+                countryMap[country] = {
+                    count: cnt,
+                    cities: {},
+                    lat: undefined,
+                    lng: undefined,
+                };
+            }
 
-            for (const row of geoAgg) {
-                if (!row.country) continue;
+            const tailDateStr = addCalendarDaysUtc(lastRolledUpDate, 1);
+            const tailStart = new Date(`${tailDateStr}T00:00:00.000Z`);
+            if (Date.now() >= tailStart.getTime()) {
+                const lowerBound = startedAfter && startedAfter.getTime() > tailStart.getTime() ? startedAfter : tailStart;
+                const tailConditions = [inArray(sessions.projectId, projectIds), gte(sessions.startedAt, lowerBound)];
 
-                if (!countryMap[row.country]) {
-                    countryMap[row.country] = {
-                        count: 0,
-                        cities: {},
-                        lat: row.latitude ?? undefined,
-                        lng: row.longitude ?? undefined,
-                    };
-                }
-                countryMap[row.country].count += Number(row.count);
+                const tailAgg = await db
+                    .select({
+                        country: sessions.geoCountry,
+                        city: sessions.geoCity,
+                        count: sql<number>`count(*)`,
+                        latitude: sql<number>`min(${sessions.geoLatitude})`,
+                        longitude: sql<number>`min(${sessions.geoLongitude})`,
+                    })
+                    .from(sessions)
+                    .where(and(...tailConditions))
+                    .groupBy(sessions.geoCountry, sessions.geoCity);
 
-                if (row.city) {
-                    countryMap[row.country].cities[row.city] = {
-                        count: Number(row.count),
-                        lat: row.latitude ?? undefined,
-                        lng: row.longitude ?? undefined,
-                    };
+                for (const row of tailAgg) {
+                    if (!row.country) continue;
+                    const c = row.country;
+
+                    if (!countryMap[c]) {
+                        countryMap[c] = {
+                            count: 0,
+                            cities: {},
+                            lat: row.latitude ?? undefined,
+                            lng: row.longitude ?? undefined,
+                        };
+                    }
+                    countryMap[c].count += Number(row.count);
+                    if (row.latitude != null && countryMap[c].lat === undefined) {
+                        countryMap[c].lat = row.latitude ?? undefined;
+                        countryMap[c].lng = row.longitude ?? undefined;
+                    }
+                    if (row.city) {
+                        countryMap[c].cities[row.city] = {
+                            count: Number(row.count),
+                            lat: row.latitude ?? undefined,
+                            lng: row.longitude ?? undefined,
+                        };
+                    }
                 }
             }
 
-            const result = buildGeoSummaryFromCountryMap(countryMap);
-            await redis.set(cacheKey, JSON.stringify(result), 'EX', CACHE_TTL);
-            res.json(result);
-            return;
-        }
-
-        // Broader ranges: merge ClickHouse daily country rollups (O(days)) + tail sessions after last rollup day.
-        const lastRolledUpDate = await getLastRolledUpDate();
-
-        let startDateStr: string | undefined;
-        if (timeRange && timeRange !== 'all' && timeRange !== 'max') {
-            const days = boundedTimeRangeToDays(typeof timeRange === 'string' ? timeRange : '');
-            if (days) {
-                const start = new Date();
-                start.setDate(start.getDate() - days);
-                startDateStr = start.toISOString().split('T')[0];
-            }
-        }
-
-        const dailyRows = await readProductDailyRollupRows({
-            projectIds,
-            startDate: startDateStr,
-            endDate: lastRolledUpDate,
+            return buildGeoSummaryFromCountryMap(countryMap);
         });
-
-        const rollupCountryCounts = mergeGeoCountryCountsFromDailyRows(dailyRows);
-
-        const countryMap: Record<string, GeoCountryMapEntry> = {};
-        for (const [country, cnt] of Object.entries(rollupCountryCounts)) {
-            countryMap[country] = {
-                count: cnt,
-                cities: {},
-                lat: undefined,
-                lng: undefined,
-            };
-        }
-
-        const tailDateStr = addCalendarDaysUtc(lastRolledUpDate, 1);
-        const tailStart = new Date(`${tailDateStr}T00:00:00.000Z`);
-        if (Date.now() >= tailStart.getTime()) {
-            const lowerBound = startedAfter && startedAfter.getTime() > tailStart.getTime() ? startedAfter : tailStart;
-            const tailConditions = [inArray(sessions.projectId, projectIds), gte(sessions.startedAt, lowerBound)];
-
-            const tailAgg = await db
-                .select({
-                    country: sessions.geoCountry,
-                    city: sessions.geoCity,
-                    count: sql<number>`count(*)`,
-                    latitude: sql<number>`min(${sessions.geoLatitude})`,
-                    longitude: sql<number>`min(${sessions.geoLongitude})`,
-                })
-                .from(sessions)
-                .where(and(...tailConditions))
-                .groupBy(sessions.geoCountry, sessions.geoCity);
-
-            for (const row of tailAgg) {
-                if (!row.country) continue;
-                const c = row.country;
-
-                if (!countryMap[c]) {
-                    countryMap[c] = {
-                        count: 0,
-                        cities: {},
-                        lat: row.latitude ?? undefined,
-                        lng: row.longitude ?? undefined,
-                    };
-                }
-                countryMap[c].count += Number(row.count);
-                if (row.latitude != null && countryMap[c].lat === undefined) {
-                    countryMap[c].lat = row.latitude ?? undefined;
-                    countryMap[c].lng = row.longitude ?? undefined;
-                }
-                if (row.city) {
-                    countryMap[c].cities[row.city] = {
-                        count: Number(row.count),
-                        lat: row.latitude ?? undefined,
-                        lng: row.longitude ?? undefined,
-                    };
-                }
-            }
-        }
-
-        const result = buildGeoSummaryFromCountryMap(countryMap);
-
-        await redis.set(cacheKey, JSON.stringify(result), 'EX', CACHE_TTL);
-        res.json(result);
+        res.json(JSON.parse(payload));
     }),
 );
 
