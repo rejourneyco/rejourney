@@ -1,10 +1,14 @@
 import { pool } from '../db/client.js';
 import { getRedis } from '../db/redis.js';
+import { boundedProbe } from './apiReadiness.js';
+
+// The upload server checks its actual pool. pool.query handles release on
+// success and error. Keep at most one probe waiting on each dependency.
+const database = boundedProbe(() => pool.query('SELECT 1'), 'database');
+const redis = boundedProbe(async () => {
+    if (await getRedis().ping() !== 'PONG') throw new Error('Redis did not respond to ping');
+}, 'redis');
 
 export async function checkUploadDependencies(): Promise<void> {
-    // pool.query manages checkout/release internally, including every failure
-    // path. The former explicit connect/query/release sequence leaked a client
-    // whenever SELECT 1 threw.
-    await pool.query('SELECT 1');
-    await getRedis().ping();
+    await Promise.all([database(), redis()]);
 }

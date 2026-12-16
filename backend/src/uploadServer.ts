@@ -69,18 +69,16 @@ app.get('/health/live', (_req, res) => {
 });
 
 const uploadReadinessHandler = async (_req: Request, res: Response) => {
-    if (isShuttingDown) {
-        res.status(503).json({
-            status: 'draining',
-            service: 'ingest-upload',
-            timestamp: new Date().toISOString(),
-        });
-        return;
-    }
-
     try {
-        await checkUploadDependencies();
-
+        if (!isShuttingDown) await checkUploadDependencies();
+        if (isShuttingDown) {
+            res.status(503).json({
+                status: 'draining',
+                service: 'ingest-upload',
+                timestamp: new Date().toISOString(),
+            });
+            return;
+        }
         res.json({ status: 'ok', service: 'ingest-upload', timestamp: new Date().toISOString() });
     } catch (error) {
         logger.warn(
