@@ -44,10 +44,21 @@ function ingestBaseUrl(config: RejourneyWebConfig): string {
 }
 
 const encoder = new TextEncoder();
+const NATIVE_GZIP_MIN_BYTES = 32 * 1024;
 
 async function gzipJson(payload: unknown): Promise<Uint8Array> {
+  const bytes = encoder.encode(JSON.stringify(payload));
+  if (bytes.byteLength >= NATIVE_GZIP_MIN_BYTES && typeof CompressionStream === 'function') {
+    try {
+      const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    } catch {
+      // Some embedded browsers expose the API but fail when creating or reading the stream.
+    }
+  }
+
   const { gzipSync } = await import('fflate');
-  return gzipSync(encoder.encode(JSON.stringify(payload)));
+  return gzipSync(bytes);
 }
 
 async function sha1Prefix(bytes: Uint8Array): Promise<string> {

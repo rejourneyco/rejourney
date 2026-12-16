@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { gunzipSync } from 'node:zlib';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   enqueueChunk: vi.fn(),
@@ -67,6 +68,44 @@ describe('ReplayUploadQueue', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.listQueuedChunks.mockResolvedValue([eventChunk]);
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    { path: 'native gzip for a large replay batch', size: 64 * 1024, useNative: true, fail: false },
+    { path: 'the fallback after a native stream error', size: 64 * 1024, useNative: true, fail: true },
+    { path: 'the fallback for a small replay batch', size: 1024, useNative: false, fail: false },
+    { path: 'the fallback when native compression is unavailable', size: 64 * 1024, useNative: false, fail: false, unavailable: true },
+  ])('persists a compatible payload with $path', async ({ size, useNative, fail, unavailable }) => {
+    const NativeCompressionStream = globalThis.CompressionStream;
+    const compress = vi.fn(function (format: CompressionFormat) {
+      if (fail) {
+        return new TransformStream({
+          transform() { throw new Error('gzip stream failed'); },
+        });
+      }
+      return new NativeCompressionStream(format);
+    });
+    vi.stubGlobal('CompressionStream', unavailable ? undefined : compress);
+    mocks.listQueuedChunks.mockResolvedValue([]);
+    const queue = buildQueue();
+    const event = { type: 3, data: 'é'.repeat(size / 2) };
+    queue.queueRrwebEvent(event);
+
+    await queue.flushRrweb();
+
+    if (useNative) {
+      expect(compress).toHaveBeenCalledExactlyOnceWith('gzip');
+    } else {
+      expect(compress).not.toHaveBeenCalled();
+    }
+    const saved = mocks.enqueueChunk.mock.calls[0]?.[0] as QueuedUploadChunk;
+    expect(saved.sizeBytes).toBe(saved.payload.byteLength);
+    expect(JSON.parse(gunzipSync(saved.payload).toString('utf8'))).toMatchObject({
+      format: 'rrweb',
+      events: [event],
+    });
   });
 
   it('counts UTF-8 replay bytes at the chunk boundary and resets on flush', async () => {
