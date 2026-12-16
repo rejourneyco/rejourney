@@ -555,6 +555,12 @@ export async function ensureIngestSession(
         const videoRetention = await resolveVideoRetention(projectId);
         const initialSdkVersion = normalizeIngestSdkVersion(metadata?.sdkVersion);
         const sessionClock = resolveSessionClock(sessionId, serverNow);
+        // Include the same normalized fields as a later metadata merge. A
+        // conflicting insert still reads the winning row and patches it below.
+        const initialMetadata = {
+            ...buildSessionJsonMetadata(metadata),
+            ...(sessionClock.metadata ? { [SESSION_CLOCK_METADATA_KEY]: sessionClock.metadata } : {}),
+        };
 
         const inserted = await db.insert(sessions).values({
             id: sessionId,
@@ -569,7 +575,7 @@ export async function ensureIngestSession(
             anonymousDisplayId: inferred.anonymousDisplayId,
             deviceId: metadata?.deviceId || null,
             startedAt: sessionClock.startedAt,
-            ...(sessionClock.metadata ? { metadata: { [SESSION_CLOCK_METADATA_KEY]: sessionClock.metadata } } : {}),
+            ...(Object.keys(initialMetadata).length ? { metadata: initialMetadata } : {}),
             retentionTier: videoRetention.tier,
             retentionDays: videoRetention.days,
             isSampledIn: true,
