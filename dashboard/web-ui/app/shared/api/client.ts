@@ -2518,18 +2518,18 @@ export async function getRevenueOverview(
     projectId: string,
     timeRange?: string,
     currency?: string | null,
-    options?: { checkPendingOnly?: boolean },
+    options?: { checkPendingOnly?: boolean; signal?: AbortSignal },
 ): Promise<RevenueOverview> {
     const params = new URLSearchParams();
     if (timeRange) params.set('timeRange', timeRange);
     if (currency) params.set('currency', currency);
     if (options?.checkPendingOnly) params.set('refresh', 'status');
     const qs = params.toString();
-    return fetchJsonWithTransientRetry<RevenueOverview>(`/api/projects/${projectId}/revenue${qs ? `?${qs}` : ''}`, {}, 2);
+    return fetchJsonWithTransientRetry<RevenueOverview>(`/api/projects/${projectId}/revenue${qs ? `?${qs}` : ''}`, { signal: options?.signal }, 2);
 }
 
-export async function getRevenueRefreshStatus(projectId: string): Promise<{ pending: boolean }> {
-    return fetchJson<{ pending: boolean }>(`/api/projects/${projectId}/revenue/refresh-status`);
+export async function getRevenueRefreshStatus(projectId: string, signal?: AbortSignal): Promise<{ pending: boolean }> {
+    return fetchJson<{ pending: boolean }>(`/api/projects/${projectId}/revenue/refresh-status`, { signal });
 }
 
 export async function getRevenueEventPreview(projectId: string): Promise<RevenueSyncPreview | null> {

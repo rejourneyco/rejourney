@@ -1,4 +1,4 @@
-import { watchRevenueImport } from './watchRevenueImport';
+import { useRevenueImpactData, type RevenueActionState } from './useRevenueImpactData';
 import { usePanelProximity } from './usePanelProximity';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -48,8 +48,6 @@ import {
     getActivityPreview,
     getObservabilityDeepMetrics,
     getRevenueEventPreview,
-    getRevenueOverview,
-    getRevenueRefreshStatus,
     REVENUE_USD_TOTAL,
     getRetentionCohorts,
     getSessionsPaginated,
@@ -787,17 +785,6 @@ type RevenueProviderStatusView = RevenueOverview['providers'][number];
 type RevenueConnectionView = RevenueOverview['connection'];
 type RevenueStatus = RevenueConnectionView['status'];
 
-type RevenueActionState = {
-    kind:
-        | 'select_provider'
-        | 'sync'
-        | 'connect_superwall'
-        | 'connect_revenuecat'
-        | 'save_custom_events'
-        | 'disconnect';
-    provider?: RevenueProvider;
-} | null;
-
 function fallbackRevenueProviderStatus(provider: RevenueProvider): RevenueProviderStatusView {
     return {
         provider,
@@ -1528,6 +1515,9 @@ const RevenueImpactSectionView: React.FC<{
     revenue: RevenueOverview | null;
     isLoading: boolean;
     error: string | null;
+    staleAt: number | null;
+    onRetry: () => void;
+    isRefreshing: boolean;
     selectedCurrency: string | null;
     onCurrencyChange: (currency: string | null) => void;
     onSync: (provider: RevenueProvider) => void;
@@ -1549,6 +1539,9 @@ const RevenueImpactSectionView: React.FC<{
     revenue,
     isLoading,
     error,
+    staleAt,
+    onRetry,
+    isRefreshing,
     selectedCurrency,
     onCurrencyChange,
     onSync,
@@ -1589,7 +1582,7 @@ const RevenueImpactSectionView: React.FC<{
     const connection = revenue?.connection;
     const activeProvider = revenue?.activeProvider ?? null;
     const status = connection?.status ?? 'not_connected';
-    const canManage = Boolean(connection?.canManage);
+    const canManage = Boolean(connection?.canManage) && staleAt === null;
     const hasActiveConnection = status === 'connected' || status === 'syncing' || status === 'error';
     const currency = revenue?.selectedCurrency
         ?? (selectedCurrency === REVENUE_USD_TOTAL ? 'usd' : selectedCurrency)
@@ -1677,6 +1670,7 @@ const RevenueImpactSectionView: React.FC<{
 
     const statusLabel = isLoading
         ? 'Loading'
+        : staleAt !== null ? 'Last known totals'
         : isDisconnectPending
         ? 'Disconnecting'
         : isSyncPending
@@ -1697,6 +1691,7 @@ const RevenueImpactSectionView: React.FC<{
     const accountLabel = connection?.accountName || connection?.accountId || activeProviderMeta?.shortLabel || 'Revenue source';
     const statusClass = isLoading
         ? dashboardChipClass('info')
+        : staleAt !== null ? dashboardChipClass('warning')
         : isDisconnectPending
         ? dashboardChipClass('warning')
         : actionMessage
@@ -2398,6 +2393,15 @@ const RevenueImpactSectionView: React.FC<{
 
                 {!isCollapsed && (
                     <div id={revenueBodyId}>
+                        {staleAt !== null && (
+                            <div role="status" className="mb-3 flex flex-wrap items-center justify-between gap-2 border border-[#f9d681] bg-[#fef7e0] px-3 py-2 text-sm text-[#684b00]">
+                                <span>Revenue couldn’t refresh. Showing totals loaded {new Date(staleAt).toLocaleString()}.</span>
+                                <button type="button" className="font-medium underline underline-offset-2 disabled:opacity-60"
+                                    onClick={onRetry} disabled={isRefreshing}>
+                                    {isRefreshing ? 'Refreshing…' : 'Retry revenue'}
+                                </button>
+                            </div>
+                        )}
                         {isLoading ? (
                             <div aria-busy="true">
                                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
@@ -2415,8 +2419,12 @@ const RevenueImpactSectionView: React.FC<{
                                 </div>
                             </div>
                         ) : error ? (
-                            <div className="border border-[#f6aea9] bg-[#fce8e6] px-3 py-2 text-sm text-[#a50e0e]">
-                                {error}
+                            <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border border-[#f6aea9] bg-[#fce8e6] px-3 py-2 text-sm text-[#a50e0e]">
+                                <span>{error}</span>
+                                <button type="button" className="font-medium underline underline-offset-2 disabled:opacity-60"
+                                    onClick={onRetry} disabled={isRefreshing || isActionLoading}>
+                                    Retry revenue
+                                </button>
                             </div>
                         ) : !showRevenueDataView ? (
                             <div className="space-y-4">
@@ -2665,12 +2673,7 @@ export const GeneralOverview: React.FC = () => {
     const [webReferralSessions, setWebReferralSessions] = useState<RecordingSession[]>([]);
     const [isReferralLoading, setIsReferralLoading] = useState(false);
     const [retentionCohortRows, setRetentionCohortRows] = useState<RetentionCohortRow[]>([]);
-    const [revenueOverview, setRevenue] = useState<RevenueOverview | null>(null);
-    const [isRevenueLoading, setIsRevenueLoading] = useState(false);
-    const [revenueOverviewError, setRevenueError] = useState<string | null>(null);
     const [revenueOverviewCurrency, setRevenueCurrency] = useState<string | null>(REVENUE_USD_TOTAL);
-    const [revenueActionState, setRevenueActionState] = useState<RevenueActionState>(null);
-    const isRevenueActionLoading = revenueActionState !== null;
     const [copiedTopUserKey, setCopiedTopUserKey] = useState<string | null>(null);
     const [copiedDocsPrompt, setCopiedDocsPrompt] = useState(false);
     const [referralSourceMode, setReferralSourceMode] = useState<ReferralSourceMode>('referrer');
@@ -2683,7 +2686,6 @@ export const GeneralOverview: React.FC = () => {
     const sessionDataScopeRef = useRef<string | null>(null);
     const topUsersDataScopeRef = useRef<string | null>(null);
     const referralDataScopeRef = useRef<string | null>(null);
-    const revenueProjectScopeRef = useRef<string | null>(null);
     const [revenueCurrencyProjectId, setRevenueCurrencyProjectId] = useState<string | null>(selectedProject?.id ?? null);
 
     // Reset the currency in the same render as a project switch so the revenue
@@ -2693,84 +2695,14 @@ export const GeneralOverview: React.FC = () => {
         setRevenueCurrency(REVENUE_USD_TOTAL);
     }
 
-    const loadRevenue = useCallback(async (options: { showLoading?: boolean } = {}) => {
-        const showLoading = options.showLoading ?? true;
-        if (!selectedProject?.id || isDemoMode) {
-            setRevenue(null);
-            setRevenueError(null);
-            setIsRevenueLoading(false);
-            return;
-        }
-
-        if (showLoading) setIsRevenueLoading(true);
-        setRevenueError(null);
-        try {
-            const data = await getRevenueOverview(selectedProject.id, timeRange, revenueOverviewCurrency);
-            setRevenue(data);
-        } catch (error) {
-            setRevenue(null);
-            setRevenueError(error instanceof Error ? error.message : 'Unable to load revenue.');
-        } finally {
-            setIsRevenueLoading(false);
-        }
-    }, [isDemoMode, selectedProject?.id, timeRange, revenueOverviewCurrency]);
-
-    useEffect(() => {
-        let isCancelled = false;
-
-        if (!lensReady) return;
-
-        if (!selectedProject?.id || isDemoMode) {
-            revenueProjectScopeRef.current = null;
-            setRevenue(null);
-            setRevenueError(null);
-            setIsRevenueLoading(false);
-            return;
-        }
-
-        const projectId = selectedProject.id;
-        if (revenueProjectScopeRef.current !== projectId) {
-            // Never show another project's revenue while this one loads.
-            if (revenueProjectScopeRef.current !== null) setRevenue(null);
-            revenueProjectScopeRef.current = projectId;
-        }
-
-        setIsRevenueLoading(true);
-        setRevenueError(null);
-
-        getRevenueOverview(projectId, timeRange, revenueOverviewCurrency)
-            .then((data) => {
-                if (isCancelled) return;
-                setRevenue(data);
-            })
-            .catch((error) => {
-                if (isCancelled) return;
-                setRevenue(null);
-                setRevenueError(error instanceof Error ? error.message : 'Unable to load revenue.');
-            })
-            .finally(() => {
-                if (!isCancelled) {
-                    setIsRevenueLoading(false);
-                }
-            });
-
-        return () => {
-            isCancelled = true;
-        };
-    }, [isDemoMode, lensReady, manualRefreshVersion, selectedProject?.id, timeRange, revenueOverviewCurrency]);
-
-    const fullRevenueSyncPending = revenueOverview?.connection.status === 'syncing';
-    const recentRevenueImportPending = Boolean(revenueOverview?.importPending);
-    useEffect(() => {
-        const projectId = selectedProject?.id;
-        if (!projectId || isDemoMode || !(fullRevenueSyncPending || recentRevenueImportPending)) return;
-        return watchRevenueImport<RevenueOverview>({
-            pending: async () => !fullRevenueSyncPending && (await getRevenueRefreshStatus(projectId)).pending,
-            read: () => getRevenueOverview(projectId, timeRange, revenueOverviewCurrency, { checkPendingOnly: true }),
-            publish: setRevenue,
-            stillRunning: data => data.connection.status === 'syncing' || Boolean(data.importPending),
-        });
-    }, [fullRevenueSyncPending, recentRevenueImportPending, isDemoMode, selectedProject?.id, timeRange, revenueOverviewCurrency]);
+    const {
+        revenueOverview, isRevenueLoading, revenueOverviewError, staleAt, revenueActionState,
+        setRevenue, setRevenueError, setRevenueActionState, loadRevenue,
+    } = useRevenueImpactData({
+        projectId: lensReady && !isDemoMode ? selectedProject?.id ?? null : null,
+        timeRange, currency: revenueOverviewCurrency,
+    }, manualRefreshVersion);
+    const isRevenueActionLoading = revenueActionState !== null;
 
     useEffect(() => {
         if (!lensReady) return;
@@ -3781,6 +3713,9 @@ export const GeneralOverview: React.FC = () => {
                         revenue={displayRevenue}
                         isLoading={isRevenueImpactLoading}
                         error={isDemoMode ? null : revenueOverviewError}
+                        staleAt={staleAt}
+                        onRetry={loadRevenue}
+                        isRefreshing={isRevenueLoading}
                         selectedCurrency={revenueOverviewCurrency}
                         onCurrencyChange={setRevenueCurrency}
                         onSync={handleSyncRevenue}
