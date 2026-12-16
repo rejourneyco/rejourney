@@ -504,6 +504,9 @@ export async function processEventsArtifact(
             : parseMaybeGzippedJson(data);
     const eventsData = payload.events || [];
     const deviceInfo = payload.deviceInfo;
+    // Deferred rollups apply device telemetry and counters together, only
+    // after claiming this artifact. Direct callers retain their write order.
+    const deferredDeviceMetrics: Record<string, unknown> = {};
     // Update session metadata from device info
     if (deviceInfo) {
         const sessionUpdate = buildDeviceInfoSessionUpdate(job.sessionId, session, deviceInfo);
@@ -527,7 +530,9 @@ export async function processEventsArtifact(
                 isExpensive: deviceInfo.isExpensive,
             });
         }
-        if (Object.keys(deviceMetricUpdates).length > 0) {
+        if (options.deferRollupCommit) {
+            Object.assign(deferredDeviceMetrics, deviceMetricUpdates);
+        } else if (Object.keys(deviceMetricUpdates).length > 0) {
             await db.update(sessionMetrics)
                 .set(deviceMetricUpdates)
                 .where(eq(sessionMetrics.sessionId, job.sessionId));
@@ -1152,7 +1157,9 @@ export async function processEventsArtifact(
     // Track artifact size
     updates.eventsSizeBytes = (existingMetrics.eventsSizeBytes || 0) + data.length;
 
-    await db.update(sessionMetrics).set(updates).where(eq(sessionMetrics.sessionId, job.sessionId));
+    if (!options.deferRollupCommit) {
+        await db.update(sessionMetrics).set(updates).where(eq(sessionMetrics.sessionId, job.sessionId));
+    }
 
     await writeApiEndpointEventsToClickHouse({
         artifactId: job.artifactId,
@@ -1370,7 +1377,9 @@ export async function processEventsArtifact(
         startTime: earliestClientEventAt?.getTime() ?? null,
         endTime: latestClientEventAt?.getTime() ?? null,
     } : {};
-    if (options.deferRollupCommit) return { sessionChanges, timing };
+    if (options.deferRollupCommit) {
+        return { sessionChanges, timing, metricChanges: { ...deferredDeviceMetrics, ...updates } };
+    }
 
     if (earliestClientEventAt || latestClientEventAt) {
         await db.update(recordingArtifacts).set(timing).where(eq(recordingArtifacts.id, job.artifactId));
