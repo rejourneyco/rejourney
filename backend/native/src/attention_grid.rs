@@ -60,13 +60,13 @@ struct Entry {
     return_dwell: f64,
 }
 
-struct Candidates {
-    indices: Vec<u32>,
+pub(crate) struct Candidates {
+    pub(crate) indices: Vec<u32>,
     seen: Vec<bool>,
 }
 
 impl Candidates {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             indices: Vec::with_capacity(TILE_COUNT),
             seen: vec![false; TILE_COUNT],
@@ -81,7 +81,7 @@ impl Candidates {
         }
     }
 
-    fn add(&mut self, index: usize) {
+    pub(crate) fn add(&mut self, index: usize) {
         if !self.seen[index] {
             self.seen[index] = true;
             self.indices.push(index as u32);

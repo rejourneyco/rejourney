@@ -1,4 +1,9 @@
-import { computeNativeMobileAttentionTouchScores, decodeArtifactBytes, scoreNativeMobileAttentionGrid } from '../services/nativeArtifactProcessing.js';
+import {
+    computeNativeMobileAttentionTouchScores,
+    decodeArtifactBytes,
+    rasterizeNativeMobileAttentionAreas,
+    scoreNativeMobileAttentionGrid,
+} from '../services/nativeArtifactProcessing.js';
 import { normalizeHeatmapScreenName } from './heatmapScreens.js';
 import { isGameplayTelemetryEvent } from './gameplayIntervals.js';
 
@@ -19,6 +24,7 @@ const TOUCH_LOOKAHEAD_WINDOW_MS = 1_200;
 const TOUCH_RADIUS_LOGICAL_UNITS = 44;
 const NATIVE_TOUCH_SCORE_MIN_PAIRS = 8_192;
 const NATIVE_GRID_MIN_TILE_INTERVALS = 4_096;
+const NATIVE_RASTER_MIN_TILE_VISITS = 2_048;
 const MAX_GRID_INTERVALS = 128;
 const DEFAULT_VIEWPORT_WIDTH = 393;
 const DEFAULT_VIEWPORT_HEIGHT = 852;
@@ -712,13 +718,12 @@ function intersectRect(
     return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
 }
 
-function addAoiToFeatures(
-    features: TileFeatures,
+function prepareAttentionArea(
     rect: { x: number; y: number; w: number; h: number },
     saliency: number,
     dimensions: { width: number; height: number },
-    options: AoiOptions = {},
-): void {
+    options: AoiOptions,
+) {
     const tileWidth = dimensions.width / GRID_COLUMNS;
     const tileHeight = dimensions.height / GRID_ROWS;
     const spreadX = Math.max(
@@ -739,6 +744,35 @@ function addAoiToFeatures(
     const maxColumn = Math.min(GRID_COLUMNS - 1, Math.floor((rect.x + rect.w + spreadX) / tileWidth));
     const minRow = Math.max(0, Math.floor((rect.y - spreadY) / tileHeight));
     const maxRow = Math.min(GRID_ROWS - 1, Math.floor((rect.y + rect.h + spreadY) / tileHeight));
+    return {
+        rect, saliency, minColumn, maxColumn, minRow, maxRow, spreadX, spreadY,
+        haloStrength: options.haloStrength ?? 0.42,
+        exposureHalo: options.exposureHalo ?? 0.24,
+    };
+}
+
+type AttentionArea = ReturnType<typeof prepareAttentionArea>;
+
+function packAttentionAreas(areas: AttentionArea[]): Float64Array {
+    const packed = new Float64Array(areas.length * 13);
+    for (const [index, area] of areas.entries()) {
+        const { rect, minColumn, maxColumn, minRow, maxRow, spreadX, spreadY, saliency, haloStrength, exposureHalo } = area;
+        packed.set([
+            rect.x, rect.y, rect.w, rect.h, minColumn, maxColumn, minRow, maxRow, spreadX, spreadY,
+            saliency, haloStrength, exposureHalo,
+        ], index * 13);
+    }
+    return packed;
+}
+
+function addAoiToFeatures(
+    features: TileFeatures,
+    area: AttentionArea,
+    dimensions: { width: number; height: number },
+): void {
+    const { rect, saliency, minColumn, maxColumn, minRow, maxRow, spreadX, spreadY, haloStrength, exposureHalo } = area;
+    const tileWidth = dimensions.width / GRID_COLUMNS;
+    const tileHeight = dimensions.height / GRID_ROWS;
     const tileArea = tileWidth * tileHeight;
     const saliencyMagnitude = Math.abs(saliency);
 
@@ -766,7 +800,7 @@ function addAoiToFeatures(
                     : 0;
             const halo = coverage > 0
                 ? coverage
-                : Math.exp(-0.5 * ((dx / spreadX) ** 2 + (dy / spreadY) ** 2)) * (options.haloStrength ?? 0.42);
+                : Math.exp(-0.5 * ((dx / spreadX) ** 2 + (dy / spreadY) ** 2)) * haloStrength;
             const signal = Math.max(coverage, halo);
             if (signal <= 0.025) continue;
             const index = tileIndex(column, row);
@@ -775,7 +809,7 @@ function addAoiToFeatures(
             }
             features.exposure[index] = Math.max(
                 features.exposure[index],
-                coverage > 0 ? coverage : VISIBLE_SCREEN_BASE_EXPOSURE + signal * (options.exposureHalo ?? 0.24),
+                coverage > 0 ? coverage : VISIBLE_SCREEN_BASE_EXPOSURE + signal * exposureHalo,
             );
             if (saliency >= 0) {
                 features.saliency[index] += saliencyMagnitude * signal;
@@ -801,38 +835,33 @@ function largestScrollOffsetY(node: Record<string, unknown>): number | null {
     return largest;
 }
 
-function buildTileFeatures(
-    snapshot: MobileHierarchySnapshot | null,
-    dimensions: { width: number; height: number },
-    platform?: string | null,
-): TileFeatures {
-    const features: TileFeatures = {
-        exposure: new Float64Array(GRID_SIZE),
+function seedTileFeatures(exposure: number, scrollOffsetY: number | null): TileFeatures {
+    const candidates = new Set<number>();
+    for (let row = 1; row < GRID_ROWS; row += VISIBLE_SCREEN_SAMPLE_STEP) {
+        for (let column = 1; column < GRID_COLUMNS; column += VISIBLE_SCREEN_SAMPLE_STEP) {
+            candidates.add(tileIndex(column, row));
+        }
+    }
+    return {
+        exposure: new Float64Array(GRID_SIZE).fill(exposure),
         aoiExposure: new Float64Array(GRID_SIZE),
         saliency: new Float64Array(GRID_SIZE),
         suppression: new Float64Array(GRID_SIZE),
-        candidates: new Set<number>(),
-        scrollOffsetY: snapshot ? largestScrollOffsetY(snapshot.rootElement) : null,
+        candidates,
+        scrollOffsetY,
     };
+}
 
-    const seedVisibleScreen = (exposure: number) => {
-        for (let index = 0; index < GRID_SIZE; index += 1) {
-            features.exposure[index] = exposure;
-            const row = Math.floor(index / GRID_COLUMNS);
-            const column = index % GRID_COLUMNS;
-            if (row % VISIBLE_SCREEN_SAMPLE_STEP === 1 && column % VISIBLE_SCREEN_SAMPLE_STEP === 1) {
-                features.candidates.add(index);
-            }
-        }
-    };
+async function buildTileFeatures(
+    snapshot: MobileHierarchySnapshot | null,
+    dimensions: { width: number; height: number },
+    platform?: string | null,
+): Promise<TileFeatures> {
+    if (!snapshot) return seedTileFeatures(1, null);
 
-    if (!snapshot) {
-        seedVisibleScreen(1);
-        return features;
-    }
-
-    seedVisibleScreen(VISIBLE_SCREEN_BASE_EXPOSURE);
-
+    const scrollOffsetY = largestScrollOffsetY(snapshot.rootElement);
+    const areas: AttentionArea[] = [];
+    let tileVisits = 0;
     const screenBounds = { x: 0, y: 0, w: dimensions.width, h: dimensions.height };
     const platformLower = String(platform ?? '').toLowerCase();
     const usesAbsoluteFrames = platformLower === 'android';
@@ -857,13 +886,14 @@ function buildTileFeatures(
             if (clipped) {
                 const semantic = nodeSemanticScore(node, clipped, dimensions, depth, statsCache);
                 if (semantic.meaningful) {
-                    addAoiToFeatures(
-                        features,
+                    const area = prepareAttentionArea(
                         clipped,
                         semantic.saliency > 0 ? Math.max(0.04, semantic.saliency) : semantic.saliency,
                         dimensions,
                         semantic,
                     );
+                    areas.push(area);
+                    tileVisits += (area.maxColumn - area.minColumn + 1) * (area.maxRow - area.minRow + 1);
                 }
             }
         }
@@ -878,11 +908,15 @@ function buildTileFeatures(
 
     visit(snapshot.rootElement, 0, { x: 0, y: 0 });
 
-    if (features.candidates.size === 0) {
-        for (let index = 0; index < GRID_SIZE; index += 1) {
-            features.exposure[index] = 1;
-            features.candidates.add(index);
-        }
+    const native = tileVisits >= NATIVE_RASTER_MIN_TILE_VISITS
+        && process.env.RJ_NATIVE_MOBILE_ATTENTION_RASTER !== 'false'
+        ? await rasterizeNativeMobileAttentionAreas(packAttentionAreas(areas), dimensions.width, dimensions.height)?.catch(() => undefined)
+        : undefined;
+    const features: TileFeatures = native
+        ? { ...native, candidates: new Set(native.candidates), scrollOffsetY }
+        : seedTileFeatures(VISIBLE_SCREEN_BASE_EXPOSURE, scrollOffsetY);
+    if (!native) {
+        for (const area of areas) addAoiToFeatures(features, area, dimensions);
     }
 
     let maxSaliency = 0;
@@ -1316,9 +1350,7 @@ export async function buildMobileAttentionHeatmap(
         const shouldScope = hasMatchingScreenHint(events, snapshots, normalizedScreenName);
         let routeActive = !shouldScope;
         let appActive = true;
-        let currentFeatures = snapshots.length > 0
-            ? buildTileFeatures(snapshots[0], dims, session.platform)
-            : buildTileFeatures(null, dims, session.platform);
+        let currentFeatures = await buildTileFeatures(snapshots[0] ?? null, dims, session.platform);
         let previousProbabilities: Float64Array<ArrayBufferLike> = new Float64Array(GRID_SIZE);
         let lastExposedAt: Float64Array = new Float64Array(GRID_SIZE);
         let lastSnapshotOffsetY: number | null = currentFeatures.scrollOffsetY;
@@ -1430,7 +1462,7 @@ export async function buildMobileAttentionHeatmap(
                 await scoreIntervals();
                 const hint = screenHintFromSnapshot(item.snapshot);
                 if (hint && shouldScope) routeActive = hint === normalizedScreenName;
-                currentFeatures = buildTileFeatures(item.snapshot, dims, session.platform);
+                currentFeatures = await buildTileFeatures(item.snapshot, dims, session.platform);
                 if (currentFeatures.scrollOffsetY !== null && lastSnapshotOffsetY !== null && lastSnapshotAt !== null && timestamp > lastSnapshotAt) {
                     const delta = Math.abs(currentFeatures.scrollOffsetY - lastSnapshotOffsetY);
                     const seconds = Math.max(0.001, (timestamp - lastSnapshotAt) / 1000);
