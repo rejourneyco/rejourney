@@ -89,6 +89,13 @@ type NativeAttentionGridInput = {
 };
 
 type ReplayNativeBinding = {
+    selectMobileAttentionHotspots?: (
+        intensities: Float64Array,
+        strata: Uint16Array,
+        stratumCount: number,
+        topLimit: number,
+        limit: number,
+    ) => Uint32Array | null;
     lookupGeoIp?: (databasePath: string, ip: string) => Promise<Partial<MmdbGeoData> | null>;
     projectWebAttention?: (input: Buffer) => Promise<string | null>;
     summarizeNetworkArtifact?: (input: Buffer) => Promise<NativeNetworkRollup | null>;
@@ -204,6 +211,11 @@ export function computeNativeMobileAttentionTouchScores(
     radius: number,
 ): Promise<Float64Array> | undefined {
     return loadBinding()?.computeMobileAttentionTouchScores?.(tiles, touches, width, height, radius);
+}
+
+export function getNativeMobileAttentionHotspotSelection(): ReplayNativeBinding['selectMobileAttentionHotspots'] {
+    if (process.env.RJ_NATIVE_MOBILE_ATTENTION_HOTSPOTS === 'false') return undefined;
+    return loadBinding()?.selectMobileAttentionHotspots;
 }
 
 export function scoreNativeMobileAttentionGrid(input: NativeAttentionGridInput): Promise<NativeAttentionGridState> | undefined {
