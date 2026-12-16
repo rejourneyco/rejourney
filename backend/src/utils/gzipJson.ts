@@ -1,7 +1,4 @@
-import { promisify } from 'node:util';
-import { gunzip } from 'node:zlib';
-
-const gunzipAsync = promisify(gunzip);
+import { decodeArtifactBytes } from '../services/nativeArtifactProcessing.js';
 
 export type GzipMagicMinimumBytes = 2 | 3;
 
@@ -26,14 +23,14 @@ export async function parseMaybeGzippedJson(
     s3ObjectKey?: string | null,
     gzipMagicMinimumBytes: GzipMagicMinimumBytes = 2,
 ): Promise<any> {
-    if (!isMaybeGzippedJson(data, s3ObjectKey, gzipMagicMinimumBytes)) {
-        return JSON.parse(data.toString('utf8'));
+    if (isMaybeGzippedJson(data, s3ObjectKey, gzipMagicMinimumBytes)) {
+        try {
+            const decoded = await decodeArtifactBytes(data);
+            // Storage may have already decompressed a .gz artifact.
+            if (decoded !== data) return JSON.parse(decoded.toString('utf8'));
+        } catch {
+            // Preserve the original raw JSON fallback, including its syntax errors.
+        }
     }
-
-    try {
-        const decompressed = await gunzipAsync(data);
-        return JSON.parse(decompressed.toString('utf8'));
-    } catch {
-        return JSON.parse(data.toString('utf8'));
-    }
+    return JSON.parse(data.toString('utf8'));
 }
