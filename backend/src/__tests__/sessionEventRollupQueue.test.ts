@@ -11,6 +11,7 @@ const {
     executeMock,
     existsMock,
     getJobMock,
+    waitingCount,
     insertValuesMock,
     processEventsArtifactMock,
     selectProjectionArgs,
@@ -28,6 +29,7 @@ const {
     executeMock: vi.fn(async () => undefined),
     existsMock: vi.fn(async () => 0),
     getJobMock: vi.fn(async (): Promise<any> => null),
+    waitingCount: vi.fn(async () => 1_200),
     insertValuesMock: vi.fn(() => ({ onConflictDoNothing: vi.fn(async () => undefined) })),
     processEventsArtifactMock: vi.fn(async () => ({ sessionChanges: {}, timing: {} })),
     selectProjectionArgs: [] as any[],
@@ -134,6 +136,7 @@ vi.mock('../services/artifactBullQueue.js', () => ({
     getSessionEventRollupQueue: () => ({
         add: addMock,
         getJob: getJobMock,
+        getWaitingCount: waitingCount,
     }),
 }));
 
@@ -233,6 +236,53 @@ describe('sessionEventRollupQueue', () => {
                 jobId: 'session-event-rollup-session-1',
             },
         );
+    });
+
+    it('moves a verified purchase to the front without a second job or removing history', async () => {
+        const job = {
+            getState: vi.fn(async () => 'delayed'),
+            remove: vi.fn(), promote: vi.fn(), changePriority: vi.fn(),
+        };
+        getJobMock.mockResolvedValueOnce(job);
+        expect(await enqueueSessionEventRollupJob('session-1', { expedite: true })).toBe(false);
+        expect(job.promote).toHaveBeenCalledOnce();
+        expect(job.changePriority).toHaveBeenCalledWith({ priority: 0, lifo: true });
+        expect(job.remove).not.toHaveBeenCalled();
+        expect(addMock).not.toHaveBeenCalled();
+    });
+
+    it('keeps active work intact and tolerates a race with a worker', async () => {
+        const job = {
+            getState: vi.fn(async () => 'active'), remove: vi.fn(), promote: vi.fn(),
+            changePriority: vi.fn(async () => { throw new Error('already processed'); }),
+        };
+        getJobMock.mockResolvedValueOnce(job);
+        await enqueueSessionEventRollupJob('session-2', { expedite: true });
+        expect(job.changePriority).not.toHaveBeenCalled();
+        job.getState.mockResolvedValue('waiting');
+        getJobMock.mockResolvedValueOnce(job);
+        expect(await enqueueSessionEventRollupJob('session-2', { expedite: true })).toBe(false);
+        expect(job.changePriority).toHaveBeenCalledOnce();
+        expect(job.promote).not.toHaveBeenCalled();
+        expect(job.remove).not.toHaveBeenCalled();
+        expect(addMock).not.toHaveBeenCalled();
+    });
+
+    it('avoids a linear list search in a severely backlogged queue', async () => {
+        const job = { getState: async () => 'waiting', changePriority: vi.fn(), remove: vi.fn() };
+        waitingCount.mockResolvedValueOnce(50_001);
+        getJobMock.mockResolvedValueOnce(job);
+        await enqueueSessionEventRollupJob('session-2', { expedite: true });
+        expect(job.changePriority).not.toHaveBeenCalled();
+        expect(job.remove).not.toHaveBeenCalled();
+        expect(addMock).not.toHaveBeenCalled();
+    });
+
+    it('puts a new expedited job first using the same id and no wait', async () => {
+        getJobMock.mockResolvedValueOnce(null);
+        await enqueueSessionEventRollupJob('session-3', { expedite: true });
+        expect(addMock).toHaveBeenCalledWith('session-event-rollup', { sessionId: 'session-3' },
+            { delay: 0, lifo: true, jobId: 'session-event-rollup-session-3' });
     });
 
     it('marks a dirty flag but skips enqueue when a live session job exists', async () => {

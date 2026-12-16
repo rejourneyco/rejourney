@@ -32,12 +32,13 @@ export async function verifyStoredEvent(
     startedAt: Date | null | undefined,
     clockClamped: boolean | null | undefined,
     now: Date,
+    revenueNames?: string[],
 ) {
     const threshold = now.getTime() + MAX_FUTURE_CLIENT_CLOCK_SKEW_MS;
     if (!canVerifyStoredEvent(body) || clockClamped !== false || !startedAt
         || !Number.isFinite(startedAt.getTime()) || startedAt.getTime() > threshold) return;
     try {
-        const result = await inspectNativeIngestJsonArtifact(body, MAX_DECODED_BYTES, threshold, 'events');
+        const result = await inspectNativeIngestJsonArtifact(body, MAX_DECODED_BYTES, threshold, 'events', revenueNames);
         if (!result?.eventSummary || result.mayHaveFutureTimestamp || !result.decodedBytes
             || result.decodedBytes > MAX_DECODED_BYTES) return;
         const { startTime, endTime, eventCount } = result.eventSummary;
@@ -45,7 +46,11 @@ export async function verifyStoredEvent(
             || !Number.isSafeInteger(startTime) || !Number.isSafeInteger(endTime)
             || startTime <= 0 || endTime < startTime || endTime > threshold) return;
 
-        return { startTime, endTime, sizeBytes: objectKey.endsWith('.gz') ? result.decodedBytes : body.length };
+        return {
+            startTime, endTime,
+            sizeBytes: objectKey.endsWith('.gz') ? result.decodedBytes : body.length,
+            ...(result.eventSummary.revenueHint && revenueNames?.length ? { revenueHint: true } : {}),
+        };
     } catch {
         return;
     }

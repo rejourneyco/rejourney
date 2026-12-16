@@ -37,6 +37,7 @@ export type InspectedJsonArtifact = {
     hierarchySummary?: HierarchySummary;
     eventSummary?: {
         eventCount: number;
+        revenueHint?: boolean;
         startTime?: number;
         endTime?: number;
     };
@@ -111,6 +112,7 @@ type ReplayNativeBinding = {
         maxOutputBytes: number,
         futureTimestampThreshold: number | undefined,
         verification?: number,
+        revenueNames?: string[],
     ) => Promise<InspectedJsonArtifact>;
 };
 
@@ -149,10 +151,11 @@ export function inspectNativeIngestJsonArtifact(
     maxOutputBytes: number,
     futureTimestampThreshold: number,
     verification?: NativeIngestVerification,
+    revenueNames?: string[],
 ): Promise<InspectedJsonArtifact> | undefined {
     if (process.env.RJ_NATIVE_EVENT_CLOCK_SCAN === 'false') return undefined;
     const verifier = verification && INGEST_VERIFICATION[verification];
-    return loadBinding()?.inspectIngestJsonArtifact?.(input, maxOutputBytes, futureTimestampThreshold, verifier);
+    return loadBinding()?.inspectIngestJsonArtifact?.(input, maxOutputBytes, futureTimestampThreshold, verifier, revenueNames);
 }
 
 export function summarizeNativeNetworkArtifact(input: Buffer): Promise<NativeNetworkRollup | null> | undefined {

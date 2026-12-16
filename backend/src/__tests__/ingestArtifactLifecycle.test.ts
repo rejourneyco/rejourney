@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
     enqueueArtifactJob: vi.fn(async () => true),
     enqueueSessionEventRollupJob: vi.fn(),
     verifyStoredEvent: vi.fn(),
+    claimRevenueRollupSlot: vi.fn(),
     ensureArtifactFlushJob: vi.fn(async () => true),
     removeArtifactJobIfQueued: vi.fn(async () => undefined),
     db: {
@@ -71,6 +72,10 @@ vi.mock('../db/s3.js', () => ({
     inspectArtifactObject: mocks.inspectArtifactObject,
 }));
 
+vi.mock('../services/ingestRevenueHint.js', () => ({
+    revenueNamesForUpload: () => ['purchase_completed'],
+    claimRevenueRollupSlot: mocks.claimRevenueRollupSlot,
+}));
 vi.mock('../services/verifyStoredEvent.js', () => ({
     canVerifyStoredEvent: (body?: Buffer) => Boolean(body),
     verifyStoredEvent: mocks.verifyStoredEvent,
@@ -614,15 +619,27 @@ describe('ingestArtifactLifecycle', () => {
 
         beforeEach(() => {
             mocks.db.select.mockReset();
+            mocks.claimRevenueRollupSlot.mockReset();
             mocks.verifyStoredEvent.mockReset().mockResolvedValue(timing);
             mocks.enqueueSessionEventRollupJob.mockReset().mockResolvedValue(true);
+        });
+
+        it.each([true, false])('uses only a granted revenue slot after storage (granted %s)', async allowed => {
+            select('buffered');
+            mocks.verifyStoredEvent.mockResolvedValueOnce({ ...timing, revenueHint: true });
+            mocks.claimRevenueRollupSlot.mockResolvedValueOnce(allowed);
+            await markArtifactUploadStored(options);
+            expect(mocks.claimRevenueRollupSlot).toHaveBeenCalledWith(session.projectId);
+            expect(mocks.enqueueSessionEventRollupJob.mock.calls).toEqual(
+                allowed ? [['s', { expedite: true }]] : [['s']],
+            );
         });
 
         it.each(['pending', 'buffered'])('records ready status and rollup together for a %s PUT', async status => {
             const set = select(status);
             const result = await markArtifactUploadStored({ ...options, onlyIfPending: status === 'pending' });
             expect(result).toMatchObject({ ignored: false, queued: true, alreadyCompleted: false });
-            expect(mocks.verifyStoredEvent).toHaveBeenCalledWith(source.body, source.objectKey, startedAt, false, expect.any(Date));
+            expect(mocks.verifyStoredEvent).toHaveBeenCalledWith(source.body, source.objectKey, startedAt, false, expect.any(Date), ['purchase_completed']);
             expect(set).toHaveBeenCalledOnce();
             expect(set).toHaveBeenCalledWith({
                 ...timing, status: 'ready', endpointId: 'fallback',
@@ -655,7 +672,9 @@ describe('ingestArtifactLifecycle', () => {
 
         it('does not schedule follow-up work if the artifact changed during verification', async () => {
             select('buffered', true);
+            mocks.verifyStoredEvent.mockResolvedValueOnce({ ...timing, revenueHint: true });
             expect(await markArtifactUploadStored(options)).toMatchObject({ ignored: true, queued: false });
+            expect(mocks.claimRevenueRollupSlot).not.toHaveBeenCalled();
             expect(mocks.markSessionIngestActivity).not.toHaveBeenCalled();
             expect(mocks.enqueueArtifactJob).not.toHaveBeenCalled();
             expect(mocks.enqueueSessionEventRollupJob).not.toHaveBeenCalled();

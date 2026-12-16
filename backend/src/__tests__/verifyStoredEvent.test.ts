@@ -22,6 +22,23 @@ describe('verification from the successful storage PUT', () => {
         expect(await verifyStoredEvent(bytes, 'a.gz', startedAt, false, now)).toEqual({ ...range, sizeBytes: raw.length });
         expect(await verifyStoredEvent(bytes, 'a', startedAt, false, now)).toEqual({ ...range, sizeBytes: bytes.length });
     });
+    it('hints only the configured top-level event names after verified storage', async ({ skip }) => {
+        if (!await inspectNativeIngestJsonArtifact(bytes, 65536, threshold, 'events')) return skip();
+        const names = ['purchase_completed', 'refund'];
+        const compressed = (event: object) => gzipSync(JSON.stringify({ events: [
+            { timestamp: +now - 5, payload: { name: 'refund', padding: 'x'.repeat(1200) }, ...event },
+        ] }));
+        const purchase = compressed({ name: 'Purchase_Completed' });
+        for (const body of [purchase, compressed({ name: '', type: 'REFUND' })]) {
+            const result = await verifyStoredEvent(body, 'a.gz', startedAt, false, now, names);
+            expect(result?.revenueHint).toBe(true);
+        }
+        for (const body of [compressed({}), compressed({ name: 'other', type: 'refund' })]) {
+            expect((await verifyStoredEvent(body, 'a.gz', startedAt, false, now, names))?.revenueHint).toBeUndefined();
+        }
+        expect((await verifyStoredEvent(purchase, 'a.gz', startedAt, false, now))?.revenueHint).toBeUndefined();
+        expect(await verifyStoredEvent(purchase, 'a.gz', startedAt, true, now, names)).toBeUndefined();
+    });
     it('leaves clamped, unknown, future and nonnumeric clocks for normalization', async () => {
         for (const flag of [true, undefined, null]) {
             expect(await verifyStoredEvent(bytes, 'a.gz', startedAt, flag, now)).toBeUndefined();

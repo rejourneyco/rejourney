@@ -9,6 +9,7 @@ mod hierarchy_summary;
 mod network_rollup;
 mod research_archive;
 mod research_jpeg;
+mod revenue_hint;
 mod web_attention;
 
 pub use attention::compute_mobile_attention_touch_scores;
@@ -176,6 +177,7 @@ pub fn summarize_binary_screenshot_archive(
 #[napi(object)]
 pub struct NumericEventSummary {
     pub event_count: u32,
+    pub revenue_hint: Option<bool>,
     pub start_time: Option<f64>,
     pub end_time: Option<f64>,
 }
@@ -201,6 +203,7 @@ pub struct InspectJsonArtifact {
     maximum_output: u32,
     future_threshold: Option<f64>,
     verification: Option<u32>,
+    revenue_names: Option<Vec<String>>,
 }
 
 impl Task for InspectJsonArtifact {
@@ -231,6 +234,11 @@ impl Task for InspectJsonArtifact {
         let event_summary = if verification == Some(2) {
             event_summary::summarize_numeric_events(bytes).map(|s| NumericEventSummary {
                 event_count: s.count,
+                revenue_hint: self
+                    .revenue_names
+                    .as_deref()
+                    .is_some_and(|names| revenue_hint::matches(bytes, names))
+                    .then_some(true),
                 start_time: s.start,
                 end_time: s.end,
             })
@@ -275,12 +283,14 @@ pub fn inspect_ingest_json_artifact(
     maximum_output: u32,
     future_threshold: Option<f64>,
     verification: Option<u32>,
+    revenue_names: Option<Vec<String>>,
 ) -> AsyncTask<InspectJsonArtifact> {
     AsyncTask::new(InspectJsonArtifact {
         input,
         maximum_output,
         future_threshold,
         verification,
+        revenue_names,
     })
 }
 

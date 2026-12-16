@@ -92,11 +92,11 @@ async function hasRollupDirty(sessionId: string): Promise<boolean> {
 
 export async function enqueueSessionEventRollupJob(
     sessionId: string,
-    options: { delayMs?: number; nowMs?: number } = {},
+    options: { delayMs?: number; nowMs?: number; expedite?: boolean } = {},
 ): Promise<boolean> {
     if (!sessionId) return false;
 
-    const delayMs = options.delayMs ?? resolveSessionEventRollupDelayMs();
+    const delayMs = options.expedite ? 0 : options.delayMs ?? resolveSessionEventRollupDelayMs();
     const queue = getSessionEventRollupQueue();
     const jobId = buildSessionEventRollupJobId(sessionId, options.nowMs ?? Date.now(), delayMs);
     await markRollupDirty(sessionId);
@@ -106,13 +106,30 @@ export async function enqueueSessionEventRollupJob(
     if (existing) {
         const state = await existing.getState();
         if (state !== 'completed' && state !== 'failed' && state !== 'unknown') {
+            if (options.expedite && (state === 'waiting' || state === 'delayed')) {
+                try {
+                    if (state === 'delayed') await existing.promote();
+                    // BullMQ priority 0 keeps the regular FIFO queue. A positive
+                    // priority would put the job behind all unprioritized work.
+                    // Bound the Redis list search if a queue is severely backed up.
+                    if (await queue.getWaitingCount() <= 50_000) {
+                        await existing.changePriority({ priority: 0, lifo: true });
+                    }
+                } catch (err) {
+                    // A concurrent pickup is normal. Keep the dirty flag and
+                    // the original job instead of enqueueing a duplicate.
+                    logger.debug({ err, jobId }, 'session.event_rollup_hint_skipped');
+                }
+            }
             logger.debug({ sessionId, jobId, existingState: state }, 'session.event_rollup_job_already_exists');
             return false;
         }
         await existing.remove().catch(() => {/* ignore races */});
     }
 
-    await queue.add('session-event-rollup', { sessionId }, { jobId, delay: delayMs });
+    await queue.add('session-event-rollup', { sessionId }, {
+        jobId, delay: delayMs, ...(options.expedite ? { lifo: true } : {}),
+    });
     logger.debug({ sessionId, jobId, delayMs }, 'session.event_rollup_job_enqueued');
     return true;
 }
