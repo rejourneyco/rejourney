@@ -6,6 +6,7 @@ mod event_summary;
 mod feature_grid;
 mod geoip;
 mod hierarchy_summary;
+mod journey_graph;
 mod network_rollup;
 mod research_archive;
 mod research_jpeg;
@@ -13,6 +14,7 @@ mod web_attention;
 
 pub use attention::compute_mobile_attention_touch_scores;
 pub use attention_grid::score_mobile_attention_grid;
+pub use journey_graph::aggregate_positioned_journey;
 
 use napi::{
     Env, Error, Result, Task,

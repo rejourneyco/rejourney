@@ -1,3 +1,5 @@
+import { getNativePositionedJourneyAggregation, type NativeJourneyStats } from './nativeArtifactProcessing.js';
+
 export type PositionedJourneyHealth = 'healthy' | 'degraded' | 'problematic';
 
 export interface PositionedJourneySession {
@@ -78,6 +80,14 @@ interface MutableStats {
 type PositionedLinkMeta = Pick<PositionedJourneyLink,
     'id' | 'step' | 'sourceId' | 'targetId' | 'from' | 'to' | 'isAggregate' | 'isTerminal'>;
 
+type PositionedNodeMeta = Pick<PositionedJourneyNode, 'step' | 'screen' | 'kind'>;
+type LinkEndpoint = Pick<PositionedJourneyNode, 'id' | 'screen' | 'kind'>;
+type PathRow = { session: PositionedJourneySession; path: string[] };
+type JourneyStats = {
+    nodes: Map<string, { meta: PositionedNodeMeta; stats: MutableStats }>;
+    links: Map<string, { meta: PositionedLinkMeta; stats: MutableStats }>;
+};
+
 const OTHER_SCREEN = 'Other';
 const EXIT_SCREEN = 'Exit';
 const CONTINUE_SCREEN = 'Continues';
@@ -91,6 +101,17 @@ const nodeId = (step: number, screen: string, kind: PositionedJourneyNode['kind'
 
 const linkId = (step: number, from: string, to: string): string =>
     `p${step}:${encodeURIComponent(from)}→${encodeURIComponent(to)}`;
+
+const linkMetadata = (id: string, step: number, source: LinkEndpoint, target: LinkEndpoint): PositionedLinkMeta => ({
+    id,
+    step,
+    sourceId: source.id,
+    targetId: target.id,
+    from: source.screen,
+    to: target.screen,
+    isAggregate: source.kind === 'other' || target.kind === 'other',
+    isTerminal: target.kind === 'exit' || target.kind === 'continue',
+});
 
 const createStats = (): MutableStats => ({
     count: 0,
@@ -128,6 +149,164 @@ const getHealth = (stats: MutableStats): PositionedJourneyHealth => {
     return 'healthy';
 };
 
+function collectJourneyStats(
+    pathRows: PathRow[],
+    visibleScreens: Set<string>[],
+    maxSteps: number,
+): JourneyStats {
+    const mapScreen = (step: number, screen: string): { screen: string; kind: PositionedJourneyNode['kind'] } =>
+        visibleScreens[step]?.has(screen)
+            ? { screen, kind: 'screen' }
+            : { screen: OTHER_SCREEN, kind: 'other' };
+
+    const nodes: JourneyStats['nodes'] = new Map();
+    const links: JourneyStats['links'] = new Map();
+
+    const ensureNode = (step: number, screen: string, kind: PositionedJourneyNode['kind']): [string, MutableStats] => {
+        const id = nodeId(step, screen, kind);
+        let node = nodes.get(id);
+        if (!node) {
+            node = { meta: { step, screen, kind }, stats: createStats() };
+            nodes.set(id, node);
+        }
+        return [id, node.stats];
+    };
+
+    const ensureLink = (
+        step: number,
+        source: LinkEndpoint,
+        target: LinkEndpoint,
+    ): MutableStats => {
+        const id = linkId(step, source.screen, target.screen);
+        let link = links.get(id);
+        if (!link) {
+            link = { meta: linkMetadata(id, step, source, target), stats: createStats() };
+            links.set(id, link);
+        }
+        return link.stats;
+    };
+
+    for (const { session, path } of pathRows) {
+        const renderedPath = path.slice(0, maxSteps).map((screen, step) => ({ step, ...mapScreen(step, screen) }));
+        renderedPath.forEach((item, index) => {
+            const [sourceId, stats] = ensureNode(item.step, item.screen, item.kind);
+            addSession(stats, session);
+            if (index === path.length - 1) stats.exitCount += 1;
+            else stats.continuationCount += 1;
+
+            if (index < renderedPath.length - 1) {
+                const next = renderedPath[index + 1];
+                const [targetId] = ensureNode(next.step, next.screen, next.kind);
+                addSession(ensureLink(item.step, { id: sourceId, screen: item.screen, kind: item.kind }, { id: targetId, screen: next.screen, kind: next.kind }), session);
+                return;
+            }
+
+            const terminalKind: PositionedJourneyNode['kind'] = path.length > maxSteps ? 'continue' : 'exit';
+            const terminalScreen = terminalKind === 'continue' ? CONTINUE_SCREEN : EXIT_SCREEN;
+            const [targetId, terminalStats] = ensureNode(item.step + 1, terminalScreen, terminalKind);
+            addSession(terminalStats, session);
+            addSession(ensureLink(item.step, { id: sourceId, screen: item.screen, kind: item.kind }, { id: targetId, screen: terminalScreen, kind: terminalKind }), session);
+        });
+    }
+
+    return { nodes, links };
+}
+
+const JOURNEY_NATIVE_MIN_SESSIONS = 512;
+const JOURNEY_NATIVE_MAX_SESSIONS = 5_000;
+const JOURNEY_SCREEN_SLOTS = 15;
+const JOURNEY_OTHER_SLOT = 12;
+const JOURNEY_EXIT_SLOT = 13;
+const JOURNEY_CONTINUE_SLOT = 14;
+const JOURNEY_METRIC_FIELDS = 7;
+
+function collectNativeJourneyStats(
+    pathRows: PathRow[],
+    visibleScreens: Set<string>[],
+    maxSteps: number,
+): JourneyStats | undefined {
+    if (pathRows.length < JOURNEY_NATIVE_MIN_SESSIONS || pathRows.length > JOURNEY_NATIVE_MAX_SESSIONS
+        || !Number.isInteger(maxSteps)) return;
+    const aggregate = getNativePositionedJourneyAggregation();
+    if (!aggregate) return;
+
+    const stride = maxSteps + 1;
+    const paths = new Uint8Array(pathRows.length * stride);
+    const metrics = new Float64Array(pathRows.length * JOURNEY_METRIC_FIELDS);
+    const labelAliases = new Uint8Array(stride * JOURNEY_SCREEN_SLOTS);
+    const reservedLabels = [OTHER_SCREEN, EXIT_SCREEN, CONTINUE_SCREEN];
+    const reservedKinds = ['other', 'exit', 'continue'] as const;
+    const labelsByStep = Array.from({ length: stride }, (_, step) => Array.from(visibleScreens[step] ?? []));
+    const slotsByStep = labelsByStep.map((labels, step) => {
+        const slots = new Map(labels.map((label, slot) => [label, slot]));
+        const offset = step * JOURNEY_SCREEN_SLOTS;
+        for (let slot = 0; slot < JOURNEY_SCREEN_SLOTS; slot++) labelAliases[offset + slot] = slot;
+        reservedLabels.forEach((label, index) => {
+            const slot = JOURNEY_OTHER_SLOT + index;
+            labelAliases[offset + slot] = slots.get(label) ?? slot;
+        });
+        return slots;
+    });
+    // Repeated IDs share an index, with zero reserved for sessions without replay.
+    const replayRows = new Map<string, number>();
+    for (let row = 0; row < pathRows.length; row++) {
+        const { session, path } = pathRows[row];
+        const end = Math.min(maxSteps, path.length);
+        const offset = row * stride;
+        for (let step = 0; step < end; step++) {
+            paths[offset + step] = slotsByStep[step].get(path[step]) ?? JOURNEY_OTHER_SLOT;
+        }
+        paths[offset + end] = path.length > maxSteps ? JOURNEY_CONTINUE_SLOT : JOURNEY_EXIT_SLOT;
+        let replayRow = 0;
+        if (session.replayAvailable) {
+            replayRow = replayRows.get(session.id) ?? row + 1;
+            if (replayRow === row + 1) replayRows.set(session.id, replayRow);
+        }
+        const metricOffset = row * JOURNEY_METRIC_FIELDS;
+        metrics[metricOffset] = replayRow;
+        metrics[metricOffset + 1] = Number(session.crashCount || 0);
+        metrics[metricOffset + 2] = Number(session.anrCount || 0);
+        metrics[metricOffset + 3] = Number(session.rageTapCount || 0);
+        metrics[metricOffset + 4] = Number(session.apiErrorCount || 0);
+        metrics[metricOffset + 5] = Number(session.apiTotalCount || 0);
+        metrics[metricOffset + 6] = Number(session.apiAvgResponseMs || 0);
+    }
+
+    try {
+        const result = aggregate(paths, metrics, labelAliases, stride);
+        if (!result) return;
+        const unpack = ({ sampleSessionRows, ...stats }: NativeJourneyStats): MutableStats => ({
+            ...stats,
+            sampleSessionIds: sampleSessionRows.map((row) => pathRows[row - 1].session.id),
+        });
+        const metadata = new Map<number, PositionedNodeMeta & { id: string }>();
+        const nodes: JourneyStats['nodes'] = new Map();
+        for (const { node, stats } of result.nodes) {
+            const step = Math.floor(node / JOURNEY_SCREEN_SLOTS);
+            const slot = node % JOURNEY_SCREEN_SLOTS;
+            const kind = reservedKinds[slot - JOURNEY_OTHER_SLOT] ?? 'screen';
+            const screen = reservedLabels[slot - JOURNEY_OTHER_SLOT] ?? labelsByStep[step][slot];
+            const id = nodeId(step, screen, kind);
+            const meta = { step, kind, screen };
+            metadata.set(node, { ...meta, id });
+            nodes.set(id, { meta, stats: unpack(stats) });
+        }
+        const links: JourneyStats['links'] = new Map();
+        for (const { source, target, stats } of result.links) {
+            const from = metadata.get(source)!;
+            const to = metadata.get(target)!;
+            const id = linkId(from.step, from.screen, to.screen);
+            links.set(id, {
+                meta: linkMetadata(id, from.step, from, to),
+                stats: unpack(stats),
+            });
+        }
+        return { nodes, links };
+    } catch {
+        return undefined;
+    }
+}
+
 export function buildPositionedJourneyGraph(
     sessions: PositionedJourneySession[],
     happyPath: string[] | null = null,
@@ -158,80 +337,16 @@ export function buildPositionedJourneyGraph(
         return new Set(visible);
     });
 
-    const mapScreen = (step: number, screen: string): { screen: string; kind: PositionedJourneyNode['kind'] } =>
-        visibleScreens[step]?.has(screen)
-            ? { screen, kind: 'screen' }
-            : { screen: OTHER_SCREEN, kind: 'other' };
-
-    const nodeStats = new Map<string, MutableStats>();
-    const nodeMeta = new Map<string, { step: number; screen: string; kind: PositionedJourneyNode['kind'] }>();
-    const linkStats = new Map<string, MutableStats>();
-    const linkMeta = new Map<string, PositionedLinkMeta>();
-
-    const ensureNode = (step: number, screen: string, kind: PositionedJourneyNode['kind']): [string, MutableStats] => {
-        const id = nodeId(step, screen, kind);
-        if (!nodeStats.has(id)) {
-            nodeStats.set(id, createStats());
-            nodeMeta.set(id, { step, screen, kind });
-        }
-        return [id, nodeStats.get(id)!];
-    };
-
-    const ensureLink = (
-        step: number,
-        source: { id: string; screen: string; kind: PositionedJourneyNode['kind'] },
-        target: { id: string; screen: string; kind: PositionedJourneyNode['kind'] },
-    ): MutableStats => {
-        const id = linkId(step, source.screen, target.screen);
-        if (!linkStats.has(id)) {
-            linkStats.set(id, createStats());
-            linkMeta.set(id, {
-                id,
-                step,
-                sourceId: source.id,
-                targetId: target.id,
-                from: source.screen,
-                to: target.screen,
-                isAggregate: source.kind === 'other' || target.kind === 'other',
-                isTerminal: target.kind === 'exit' || target.kind === 'continue',
-            });
-        }
-        return linkStats.get(id)!;
-    };
-
-    for (const { session, path } of pathRows) {
-        const renderedPath = path.slice(0, maxSteps).map((screen, step) => ({ step, ...mapScreen(step, screen) }));
-        renderedPath.forEach((item, index) => {
-            const [sourceId, stats] = ensureNode(item.step, item.screen, item.kind);
-            addSession(stats, session);
-            if (index === path.length - 1) stats.exitCount += 1;
-            else stats.continuationCount += 1;
-
-            if (index < renderedPath.length - 1) {
-                const next = renderedPath[index + 1];
-                const [targetId] = ensureNode(next.step, next.screen, next.kind);
-                addSession(ensureLink(item.step, { id: sourceId, screen: item.screen, kind: item.kind }, { id: targetId, screen: next.screen, kind: next.kind }), session);
-                return;
-            }
-
-            const terminalKind: PositionedJourneyNode['kind'] = path.length > maxSteps ? 'continue' : 'exit';
-            const terminalScreen = terminalKind === 'continue' ? CONTINUE_SCREEN : EXIT_SCREEN;
-            const [targetId, terminalStats] = ensureNode(item.step + 1, terminalScreen, terminalKind);
-            addSession(terminalStats, session);
-            addSession(ensureLink(item.step, { id: sourceId, screen: item.screen, kind: item.kind }, { id: targetId, screen: terminalScreen, kind: terminalKind }), session);
-        });
-    }
-
+    const statsById = collectNativeJourneyStats(pathRows, visibleScreens, maxSteps)
+        ?? collectJourneyStats(pathRows, visibleScreens, maxSteps);
     const stepTotals = new Map<number, number>();
-    for (const [id, stats] of nodeStats) {
-        const meta = nodeMeta.get(id)!;
+    for (const { meta, stats } of statsById.nodes.values()) {
         if (meta.kind === 'screen' || meta.kind === 'other') {
             stepTotals.set(meta.step, (stepTotals.get(meta.step) || 0) + stats.count);
         }
     }
 
-    const nodes: PositionedJourneyNode[] = [...nodeStats.entries()].map(([id, stats]) => {
-        const meta = nodeMeta.get(id)!;
+    const nodes: PositionedJourneyNode[] = [...statsById.nodes].map(([id, { meta, stats }]) => {
         const denominator = meta.kind === 'screen' || meta.kind === 'other'
             ? stepTotals.get(meta.step) || pathRows.length
             : pathRows.length;
@@ -254,8 +369,7 @@ export function buildPositionedJourneyGraph(
     });
 
     const nodeCountById = new Map(nodes.map((node) => [node.id, node.count]));
-    const links: PositionedJourneyLink[] = [...linkStats.entries()].map(([id, stats]) => {
-        const meta = linkMeta.get(id)!;
+    const links: PositionedJourneyLink[] = [...statsById.links.values()].map(({ meta, stats }) => {
         const sourceCount = nodeCountById.get(meta.sourceId) || stats.count;
         return {
             ...meta,

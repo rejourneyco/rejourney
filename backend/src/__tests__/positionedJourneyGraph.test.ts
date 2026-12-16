@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as nativeArtifacts from '../services/nativeArtifactProcessing.js';
 import { buildPositionedJourneyGraph, type PositionedJourneySession } from '../services/positionedJourneyGraph.js';
 
 const session = (id: string, screensVisited: string[], overrides: Partial<PositionedJourneySession> = {}): PositionedJourneySession => ({
@@ -63,5 +64,47 @@ describe('positioned journey graph', () => {
 
         expect(link).toMatchObject({ health: 'problematic', crashCount: 1, replayCount: 1, sampleSessionIds: ['bad'] });
         expect(link?.apiErrorRate).toBe(60);
+    });
+
+    it('preserves graph order, reserved labels and replay evidence with native aggregation and fallback', () => {
+        const rows = Array.from({ length: 640 }, (_, index) => [
+            session('same', ['Home'], { apiAvgResponseMs: 10.5 }),
+            session('same', ['Home', 'Exit'], { crashCount: 1, apiAvgResponseMs: 20.5 }),
+            session('other-' + index, ['Home', 'Other', 'é', 'Continues'], { rageTapCount: 2 }),
+            session('tail-' + index, ['Home', 'Hidden ' + index, 'e\u0301'], { replayAvailable: false }),
+            session('blank-' + index, ['  ']),
+        ]).flat();
+        const happyPath = ['Home', 'Other'];
+        const options = { maxSteps: 3, maxScreensPerStep: 3 };
+        const binding = nativeArtifacts.getNativePositionedJourneyAggregation();
+        const getter = vi.spyOn(nativeArtifacts, 'getNativePositionedJourneyAggregation').mockReturnValue(undefined);
+        try {
+            const expected = buildPositionedJourneyGraph(rows, happyPath, options);
+            expect(expected.links.find((link) => link.from === 'Home' && link.to === 'Exit')).toMatchObject({
+                count: 1280,
+                avgApiLatencyMs: 16,
+                health: 'problematic',
+                isTerminal: true,
+                sampleSessionIds: ['same'],
+            });
+            expect(expected.nodes.some((node) => node.screen === 'Other' && node.kind === 'screen')).toBe(true);
+            expect(expected.nodes.some((node) => node.screen === 'Other' && node.kind === 'other')).toBe(true);
+            expect(expected.nodes.some((node) => node.kind === 'continue')).toBe(true);
+            expect(expected.nodes.some((node) => node.kind === 'exit')).toBe(true);
+            if (binding) {
+                const wrapped = vi.fn(binding);
+                getter.mockReturnValue(wrapped);
+                expect(buildPositionedJourneyGraph(rows, happyPath, options)).toEqual(expected);
+                expect(wrapped).toHaveBeenCalledOnce();
+                expect(wrapped.mock.results[0].value).toBeTruthy();
+            }
+
+            getter.mockReturnValue(() => {
+                throw new Error('native aggregation unavailable');
+            });
+            expect(buildPositionedJourneyGraph(rows, happyPath, options)).toEqual(expected);
+        } finally {
+            getter.mockRestore();
+        }
     });
 });
