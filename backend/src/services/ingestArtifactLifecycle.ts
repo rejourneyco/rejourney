@@ -239,31 +239,29 @@ function buildArtifactRetryUpdate(params: PendingArtifactParams) {
 export async function prepareReplayArtifactForUpload(
     params: PendingArtifactParams & { projectId: string }
 ): Promise<ReplayArtifactPreparationResult> {
-    const existing = await getArtifactWithSessionByUploadId(params.projectId, params.clientUploadId);
-
-    if (!existing) {
-        try {
-            return {
-                artifact: await registerPendingArtifact(params),
-                action: 'created',
-                alreadyCompleted: false,
-            };
-        } catch (err: any) {
-            if (err?.code !== '23505') {
-                throw err;
-            }
-        }
-    }
-
-    const current = existing ?? await getArtifactWithSessionByUploadId(params.projectId, params.clientUploadId);
+    // Concurrent presigns can both miss this first lookup. Let the unique
+    // client_upload_id index choose a winner, then read it in a new statement.
+    // Drizzle wraps database errors, so checking a top-level error code alone
+    // can turn a routine retry into a 500.
+    let current = await getArtifactWithSessionByUploadId(params.projectId, params.clientUploadId);
+    const sessionTouchedOnInsert = !current;
     if (!current) {
-        throw new Error(`Artifact registration race lost for ${params.clientUploadId}`);
+        await checkAndTouchUploadSession(params);
+        const created = await insertArtifactRow(params, true);
+        if (created) {
+            return { artifact: created, action: 'created', alreadyCompleted: false };
+        }
+        current = await getArtifactWithSessionByUploadId(params.projectId, params.clientUploadId);
     }
 
-    const { artifact, session } = current;
-    if (session.id !== params.sessionId) {
-        throw new Error(`Artifact ${artifact.id} belongs to unexpected session ${session.id}`);
+    if (!current || current.session.projectId !== params.projectId
+        || current.session.id !== params.sessionId || current.artifact.kind !== params.kind
+        || current.artifact.clientUploadId !== params.clientUploadId
+        || (current.artifact.declaredSizeBytes != null && params.declaredSizeBytes != null
+            && current.artifact.declaredSizeBytes !== params.declaredSizeBytes)) {
+        throw ApiError.conflict('Replay upload conflict. The reservation does not match this segment.');
     }
+    const { artifact, session } = current;
 
     if (artifact.status === 'ready') {
         return {
@@ -277,14 +275,22 @@ export async function prepareReplayArtifactForUpload(
         throw ApiError.conflict('Session is closed to ingest; no new uploads or mutations are accepted.');
     }
 
-    await touchSessionForArtifactMutation(session, params);
-
-    const update = buildArtifactRetryUpdate(params);
+    if (!sessionTouchedOnInsert) await touchSessionForArtifactMutation(session, params);
 
     if (artifact.status === 'abandoned' || artifact.status === 'failed') {
-        await db.update(recordingArtifacts)
+        const update = buildArtifactRetryUpdate(params);
+        // A second retry may have reopened and stored this object since
+        // the lookup. Never reset an upload that has advanced in the meantime.
+        const [reopened] = await db.update(recordingArtifacts)
             .set(update)
-            .where(eq(recordingArtifacts.id, artifact.id));
+            .where(and(
+                eq(recordingArtifacts.id, artifact.id),
+                eq(recordingArtifacts.status, artifact.status),
+            ))
+            .returning({ id: recordingArtifacts.id });
+        if (!reopened) {
+            throw ApiError.conflict('Replay reservation changed during retry. Request a fresh URL.');
+        }
 
         logger.info({
             sessionId: session.id,
@@ -300,42 +306,16 @@ export async function prepareReplayArtifactForUpload(
         };
     }
 
-    if (artifact.status === 'pending' || artifact.status === 'buffered' || artifact.status === 'uploaded') {
-        await db.update(recordingArtifacts)
-            .set({
-                s3ObjectKey: params.s3ObjectKey,
-                endpointId: params.endpointId ?? null,
-                declaredSizeBytes: params.declaredSizeBytes ?? null,
-                timestamp: params.timestamp ?? null,
-                startTime: params.startTime ?? null,
-                endTime: params.endTime ?? null,
-                frameCount: params.frameCount ?? null,
-            })
-            .where(eq(recordingArtifacts.id, artifact.id));
-
-        logger.info({
-            sessionId: session.id,
-            artifactId: artifact.id,
-            kind: artifact.kind,
-            clientUploadId: artifact.clientUploadId,
-            status: artifact.status,
-        }, 'artifact.reused');
-
-        return {
-            artifact: {
-                ...artifact,
-                s3ObjectKey: params.s3ObjectKey,
-                endpointId: params.endpointId ?? null,
-                declaredSizeBytes: params.declaredSizeBytes ?? null,
-                timestamp: params.timestamp ?? null,
-                startTime: params.startTime ?? null,
-                endTime: params.endTime ?? null,
-                frameCount: params.frameCount ?? null,
-            },
-            action: 'reused',
-            alreadyCompleted: false,
-        };
-    }
+    // A pending URL may already be in flight. Buffered jobs and stored
+    // uploads also refer to the original destination. Keep that reservation
+    // intact if storage routing has changed since the first request.
+    logger.info({
+        sessionId: session.id,
+        artifactId: artifact.id,
+        kind: artifact.kind,
+        clientUploadId: artifact.clientUploadId,
+        status: artifact.status,
+    }, 'artifact.reused');
 
     return {
         artifact,
@@ -345,6 +325,11 @@ export async function prepareReplayArtifactForUpload(
 }
 
 export async function registerPendingArtifact(params: PendingArtifactParams) {
+    await checkAndTouchUploadSession(params);
+    return insertPendingArtifact(params, 0);
+}
+
+async function checkAndTouchUploadSession(params: PendingArtifactParams) {
     let guardSession = (
         params.prefetchedSession?.id === params.sessionId
         && (!params.projectId || params.prefetchedSession?.projectId === params.projectId)
@@ -369,7 +354,6 @@ export async function registerPendingArtifact(params: PendingArtifactParams) {
     assertSessionAcceptsNewIngestWork(guardSession);
 
     await touchSessionForArtifactMutation(guardSession, params);
-    return insertPendingArtifact(params, 0);
 }
 
 type ArtifactRow = typeof recordingArtifacts.$inferSelect;
@@ -389,7 +373,10 @@ async function isEmptyEventAttempt(projectId: string, row: ArtifactRow): Promise
 // Do not reopen a terminal artifact or change its original storage location.
 const MAX_EVENT_SUCCESSORS = 3;
 
-async function insertPendingArtifact(params: PendingArtifactParams, attempt: number): Promise<PresignArtifact> {
+async function insertArtifactRow(
+    params: PendingArtifactParams,
+    allowDuplicateUploadId: boolean,
+): Promise<PresignArtifact | undefined> {
     const insert = db.insert(recordingArtifacts).values({
         sessionId: params.sessionId,
         kind: params.kind,
@@ -403,13 +390,32 @@ async function insertPendingArtifact(params: PendingArtifactParams, attempt: num
         endTime: params.endTime ?? null,
         frameCount: params.frameCount ?? null,
     });
+    const [artifact] = await (allowDuplicateUploadId
+        ? insert.onConflictDoNothing({ target: recordingArtifacts.clientUploadId })
+        : insert).returning(presignArtifactSelection);
+    if (!artifact) return undefined;
+
+    const replayArtifact = params.kind === 'screenshots' || params.kind === 'hierarchy';
+    logger.info({
+        event: 'artifact.presigned',
+        replayArtifact,
+        sessionId: params.sessionId,
+        artifactId: artifact.id,
+        kind: params.kind,
+        clientUploadId: params.clientUploadId,
+        s3ObjectKey: params.s3ObjectKey,
+        endpointId: params.endpointId ?? null,
+    }, 'artifact.presigned');
+
+    return artifact;
+}
+
+async function insertPendingArtifact(params: PendingArtifactParams, attempt: number): Promise<PresignArtifact> {
     // A second presign can race the first, or arrive after a successful
     // upload lost its response. A unique insert picks the winner without
     // an extra lookup on the normal path. Never reset or repoint it.
     const reuse = params.reuseEventUpload && params.kind === 'events' && Boolean(params.projectId);
-    const [artifact] = await (reuse
-        ? insert.onConflictDoNothing({ target: recordingArtifacts.clientUploadId })
-        : insert).returning(presignArtifactSelection);
+    const artifact = await insertArtifactRow(params, Boolean(reuse));
     if (!artifact) {
         const current = reuse && params.projectId
             ? await getArtifactWithSessionByUploadId(params.projectId, params.clientUploadId)
@@ -431,17 +437,6 @@ async function insertPendingArtifact(params: PendingArtifactParams, attempt: num
         throw ApiError.conflict('Event upload conflict. The original batch cannot be reused.');
     }
 
-    const replayArtifact = params.kind === 'screenshots' || params.kind === 'hierarchy';
-    logger.info({
-        event: 'artifact.presigned',
-        replayArtifact,
-        sessionId: params.sessionId,
-        artifactId: artifact.id,
-        kind: params.kind,
-        clientUploadId: params.clientUploadId,
-        s3ObjectKey: params.s3ObjectKey,
-        endpointId: params.endpointId ?? null,
-    }, 'artifact.presigned');
 
     return artifact;
 }
