@@ -14,6 +14,7 @@ import { canVerifyStoredEvent, verifyStoredEvent, type StoredEventSource } from 
 import {
     enqueueArtifactJob,
     ensureArtifactFlushJob,
+    hasEventUploadWork,
     removeArtifactJobIfQueued,
     type ArtifactJobData,
 } from './artifactBullQueue.js';
@@ -35,6 +36,7 @@ type PendingArtifactParams = {
     s3ObjectKey: string;
     endpointId?: string | null;
     clientUploadId: string;
+    reuseEventUpload?: boolean;
     declaredSizeBytes?: number | null;
     timestamp?: number | null;
     startTime?: number | null;
@@ -348,11 +350,34 @@ export async function registerPendingArtifact(params: PendingArtifactParams) {
     if (!guardSession) {
         throw ApiError.internal('Session not found for artifact registration');
     }
+    if (params.projectId && params.projectId !== guardSession.projectId) {
+        throw ApiError.conflict('Artifact registration conflict. Session does not match the project.');
+    }
     assertSessionAcceptsNewIngestWork(guardSession);
 
     await touchSessionForArtifactMutation(guardSession, params);
+    return insertPendingArtifact(params, 0);
+}
 
-    const [artifact] = await db.insert(recordingArtifacts).values({
+type ArtifactRow = typeof recordingArtifacts.$inferSelect;
+
+async function isEmptyEventAttempt(projectId: string, row: ArtifactRow): Promise<boolean> {
+    if ((row.status !== 'abandoned' && row.status !== 'failed') || !row.endpointId
+        || row.sizeBytes !== null || row.uploadCompletedAt !== null || row.readyAt !== null
+        || row.verifiedAt !== null || row.eventRollupRequestedAt !== null || row.eventRollupProcessedAt !== null) {
+        return false;
+    }
+    const inspection = await inspectArtifactObject(projectId, row.s3ObjectKey, row.endpointId);
+    return inspection.status === 'missing' && !await hasEventUploadWork(row.id);
+}
+
+// A device can reconnect after an empty presign has expired. Use a bounded,
+// deterministic successor so simultaneous retries still choose one row.
+// Do not reopen a terminal artifact or change its original storage location.
+const MAX_EVENT_SUCCESSORS = 3;
+
+async function insertPendingArtifact(params: PendingArtifactParams, attempt: number): Promise<ArtifactRow> {
+    const insert = db.insert(recordingArtifacts).values({
         sessionId: params.sessionId,
         kind: params.kind,
         s3ObjectKey: params.s3ObjectKey,
@@ -364,7 +389,34 @@ export async function registerPendingArtifact(params: PendingArtifactParams) {
         startTime: params.startTime ?? null,
         endTime: params.endTime ?? null,
         frameCount: params.frameCount ?? null,
-    }).returning();
+    });
+    // A second presign can race the first, or arrive after a successful
+    // upload lost its response. A unique insert picks the winner without
+    // an extra lookup on the normal path. Never reset or repoint it.
+    const reuse = params.reuseEventUpload && params.kind === 'events' && Boolean(params.projectId);
+    const [artifact] = await (reuse
+        ? insert.onConflictDoNothing({ target: recordingArtifacts.clientUploadId })
+        : insert).returning();
+    if (!artifact) {
+        const current = reuse && params.projectId
+            ? await getArtifactWithSessionByUploadId(params.projectId, params.clientUploadId)
+            : null;
+        const winner = current?.artifact;
+        if (!current || !winner
+            || current.session.projectId !== params.projectId || current.session.id !== params.sessionId
+            || winner.sessionId !== params.sessionId || winner.kind !== params.kind
+            || winner.clientUploadId !== params.clientUploadId
+            || winner.declaredSizeBytes !== params.declaredSizeBytes) {
+            throw ApiError.conflict('Event upload conflict. The original batch cannot be reused.');
+        }
+        assertSessionAcceptsNewIngestWork(current.session);
+        if (['pending', 'buffered', 'uploaded', 'ready'].includes(winner.status)) return winner;
+        if (attempt < MAX_EVENT_SUCCESSORS && params.projectId && winner.s3ObjectKey !== params.s3ObjectKey
+            && await isEmptyEventAttempt(params.projectId, winner)) {
+            return insertPendingArtifact({ ...params, clientUploadId: params.clientUploadId + 'r' }, attempt + 1);
+        }
+        throw ApiError.conflict('Event upload conflict. The original batch cannot be reused.');
+    }
 
     const replayArtifact = params.kind === 'screenshots' || params.kind === 'hierarchy';
     logger.info({

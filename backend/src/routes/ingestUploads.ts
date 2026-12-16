@@ -41,6 +41,7 @@ import {
 } from '../services/ingestUploadRelay.js';
 import {
     buildReplaySegmentId,
+    eventUploadSuffix,
     extractDeviceIdFromUploadToken,
     parseBatchId,
     parseRequestedSizeBytes,
@@ -359,8 +360,11 @@ router.post(
             anrs: 'anrs',
         };
         const kind = contentTypeMap[data.contentType] || 'events';
-        const batchId = `batch_${session.id}_${data.contentType}_${data.batchNumber}_${randomBytes(4).toString('hex')}`;
-        const filename = `${data.contentType}_${data.batchNumber}_${Date.now()}.json.gz`;
+        const suffix = data.contentType === 'events' && providedSessionId
+            ? eventUploadSuffix(projectId, session.id, data.batchNumber, requestedSizeBytes, data.eventUploadKey)
+            : null;
+        const requestedBatchId = `batch_${session.id}_${data.contentType}_${data.batchNumber}_${suffix ?? randomBytes(4).toString('hex')}`;
+        const filename = `${data.contentType}_${data.batchNumber}_${Date.now()}${suffix ? '_' + suffix : ''}.json.gz`;
         const s3Key = generateS3Key(teamId, projectId, session.id, kind, filename);
         const endpoint = await getEndpointForSession(session.id, projectId);
 
@@ -370,11 +374,13 @@ router.post(
             kind,
             s3ObjectKey: s3Key,
             endpointId: endpoint.id,
-            clientUploadId: batchId,
+            clientUploadId: requestedBatchId,
+            reuseEventUpload: suffix !== null,
             declaredSizeBytes: requestedSizeBytes,
             timestamp: Date.now(),
             prefetchedSession: session,
         });
+        const batchId = artifact.clientUploadId ?? requestedBatchId;
         const presignedUrl = buildArtifactUploadRelayUrl({
             artifactId: artifact.id,
             projectId,
@@ -401,8 +407,8 @@ router.post(
             presignedUrl,
             batchId,
             sessionId: session.id,
-            s3Key,
-            endpointId: endpoint.id,
+            s3Key: suffix ? artifact.s3ObjectKey : s3Key,
+            endpointId: suffix ? artifact.endpointId : endpoint.id,
         });
     })
 );

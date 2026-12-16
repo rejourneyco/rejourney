@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import CryptoKit
 import Foundation
 
 final class SegmentDispatcher {
@@ -877,6 +878,7 @@ final class SegmentDispatcher {
         if upload.contentType == "events" {
             body["contentType"] = "events"
             body["batchNumber"] = upload.batchNumber
+            body["eventUploadKey"] = upload.eventUploadKey
         } else {
             body["kind"] = upload.contentType
             body["startTime"] = upload.rangeStart
@@ -1158,6 +1160,17 @@ final class SegmentDispatcher {
 
     private static func nowMs() -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1000)
+    }
+}
+
+// Retries keep the random persistence key. Include the bytes so independent
+// batches and even a changed payload never share an upload identity.
+private extension PendingUpload {
+    var eventUploadKey: String {
+        var digest = SHA256()
+        digest.update(data: Data(persistenceKey.utf8))
+        digest.update(data: payload)
+        return Data(digest.finalize()).base64EncodedString()
     }
 }
 

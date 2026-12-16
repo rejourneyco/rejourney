@@ -276,6 +276,21 @@ export type BullQueueCounts = {
     delayed: number;
 };
 
+// A terminal upload can still have an accepted body or a worker in flight.
+// Check all three keys in one round trip on the rare offline retry path.
+export async function hasEventUploadWork(artifactId: string): Promise<boolean> {
+    // Use BullMQ's default prefix like our queues, without opening two
+    // long-lived queue connections on an API pod just to generate keys.
+    const { QueueKeys } = require('bullmq') as typeof import('bullmq');
+    const keys = new QueueKeys();
+    const count = await getRedis().exists(
+        `artifact:buf:${artifactId}`,
+        keys.toKey(FLUSH_QUEUE_NAME, `flush-${artifactId}`),
+        keys.toKey(INGEST_QUEUE_NAME, `artifact-${artifactId}`),
+    );
+    return count !== 0;
+}
+
 export async function getIngestQueueCounts(): Promise<BullQueueCounts> {
     const q = getIngestQueue();
     const counts = await q.getJobCounts('waiting', 'active', 'failed', 'delayed');
