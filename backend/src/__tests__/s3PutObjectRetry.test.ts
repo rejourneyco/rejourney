@@ -181,6 +181,33 @@ describe('S3 PutObject OperationAborted retry', () => {
         expect(mocks.send.mock.calls[0][0].input.IfNoneMatch).toBe('*');
     });
 
+    it.each([
+        { code: 'ECONNREFUSED' }, { code: '57P03' }, { code: '08006' }, { code: '53300' },
+        { message: 'timeout exceeded when trying to connect' },
+        { message: 'Connection terminated unexpectedly' },
+    ])('recognizes a wrapped unavailable database before any upload %o', async cause => {
+        mocks.db.select.mockImplementationOnce(() => { throw new Error('query failed', { cause }); });
+        const result = await uploadBytesToS3ForArtifact('a', Buffer.from('small batch'));
+        expect(result).toMatchObject({ success: false, lookupUnavailable: true });
+        expect(mocks.send).not.toHaveBeenCalled();
+    });
+
+    it.each(['42501', '23505', '28P01', '57014'])('keeps ordinary handling for SQLSTATE %s', async code => {
+        mocks.db.select.mockImplementationOnce(() => { throw Object.assign(new Error('query failed'), { code }); });
+        const result = await uploadBytesToS3ForArtifact('a', Buffer.from('bytes'));
+        expect(result.success).toBe(false);
+        expect(result.lookupUnavailable).toBeUndefined();
+        expect(mocks.send).not.toHaveBeenCalled();
+    });
+
+    it('does not classify storage connection errors as unavailable database lookups', async () => {
+        bufferedEvent();
+        mocks.send.mockRejectedValueOnce(Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }));
+        const result = await uploadBytesToS3ForArtifact('a', Buffer.from('bytes'));
+        expect(result.success).toBe(false);
+        expect(result.lookupUnavailable).toBeUndefined();
+    });
+
     function bufferedEvent(status = 'buffered') {
         const artifact = { id: 'a', kind: 'events', status, sessionId: 's', s3ObjectKey: 'e.gz', endpointId: mocks.endpoint.id };
         mocks.db.select.mockImplementationOnce(() => ({

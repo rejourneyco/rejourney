@@ -29,6 +29,7 @@ import { safeDecrypt } from '../services/crypto.js';
 import { decodeArtifactBytes } from '../services/nativeArtifactProcessing.js';
 import { resolvePublicStorageEndpointForSignedUrls } from '../utils/storageEndpoint.js';
 import { isAbortLikeError } from '../utils/abortLikeError.js';
+import { isDatabaseUnavailable } from '../utils/databaseUnavailable.js';
 
 // =============================================================================
 // Types
@@ -941,7 +942,9 @@ export async function uploadBytesToS3ForArtifact(
     error?: string;
     stale?: boolean;
     eventSource?: import('../services/verifyStoredEvent.js').StoredEventSource;
+    lookupUnavailable?: boolean;
 }> {
+    let lookedUp = false;
     try {
         const { db } = await import('./client.js');
         const { recordingArtifacts, sessions } = await import('./schema.js');
@@ -954,6 +957,7 @@ export async function uploadBytesToS3ForArtifact(
             .innerJoin(sessions, eq(recordingArtifacts.sessionId, sessions.id))
             .where(eq(recordingArtifacts.id, artifactId))
             .limit(1);
+        lookedUp = true;
 
         if (!row) {
             return {
@@ -992,6 +996,9 @@ export async function uploadBytesToS3ForArtifact(
             },
         };
     } catch (err) {
+        if (!lookedUp && isDatabaseUnavailable(err)) {
+            return { success: false, endpointId: 'unknown', lookupUnavailable: true, error: 'Upload lookup unavailable' };
+        }
         logger.error({ err, artifactId }, 'Failed to upload buffered artifact bytes to S3');
         return {
             success: false,
