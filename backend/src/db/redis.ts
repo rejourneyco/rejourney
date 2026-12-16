@@ -122,6 +122,32 @@ export async function setArtifactBuffer(artifactId: string, data: Buffer): Promi
     await getRedis().set(`artifact:buf:${artifactId}`, data, 'EX', ARTIFACT_BUF_TTL_SECONDS);
 }
 
+const MAX_CONCURRENT_RETRY_READ_BYTES = 32 * 1024 * 1024;
+let retryReadBytes = 0;
+
+// Only the first complete event body owns this artifact. A matching retry
+// can repair the DB/queue handoff after an interrupted acknowledgement.
+// Keep the existing expiry. GETRANGE has an inclusive end, so one extra
+// byte distinguishes a longer body that starts with the same bytes.
+export async function claimEventBuffer(
+    artifactId: string,
+    data: Buffer,
+    client: Pick<RedisClient, 'set' | 'getrangeBuffer'> = getRedis(),
+): Promise<boolean> {
+    if (data.length === 0) return false;
+    const key = `artifact:buf:${artifactId}`;
+    if (await client.set(key, data, 'EX', ARTIFACT_BUF_TTL_SECONDS, 'NX') === 'OK') return true;
+    const reserve = data.length + 1;
+    if (retryReadBytes + reserve > MAX_CONCURRENT_RETRY_READ_BYTES) return false;
+    retryReadBytes += reserve;
+    try {
+        const existing = await client.getrangeBuffer(key, 0, data.length);
+        return existing.equals(data);
+    } finally {
+        retryReadBytes -= reserve;
+    }
+}
+
 export async function getArtifactBuffer(artifactId: string): Promise<Buffer | null> {
     return getRedis().getBuffer(`artifact:buf:${artifactId}`);
 }

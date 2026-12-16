@@ -12,7 +12,7 @@ import {
 import {
     verifyArtifactUploadRelayTokenResult,
 } from '../services/ingestUploadRelay.js';
-import { deleteArtifactBuffer, getRedisDiagnosticsForLog, setArtifactBuffer } from '../db/redis.js';
+import { claimEventBuffer, deleteArtifactBuffer, getRedisDiagnosticsForLog, setArtifactBuffer } from '../db/redis.js';
 import { uploadToS3ForArtifact } from '../db/s3.js';
 import { acquireLock } from '../services/distributedLock.js';
 import { assertSessionAcceptsNewIngestWork } from '../services/sessionIngestImmutability.js';
@@ -242,11 +242,15 @@ router.put(
                 },
                 'ingest.relay_body_read_failed',
             );
-            await markArtifactUploadInterrupted({
-                artifactId: artifact.id,
-                reason: wasInterrupted ? 'relay_upload_aborted' : 'relay_upload_failed',
-                errorMsg: String(err),
-            });
+            // The attempt lost its stream, but a concurrent attempt may still
+            // finish. Keep the signed URL usable for a pending event retry.
+            if (artifact.status === 'pending' && artifact.kind !== 'events') {
+                await markArtifactUploadInterrupted({
+                    artifactId: artifact.id,
+                    reason: wasInterrupted ? 'relay_upload_aborted' : 'relay_upload_failed',
+                    errorMsg: String(err),
+                });
+            }
 
             if (!res.headersSent && !res.writableEnded && !res.destroyed) {
                 const statusCode = wasInterrupted ? 499 : 503;
@@ -341,9 +345,20 @@ router.put(
                 throw ApiError.serviceUnavailable('Event storage busy, retry upload');
             }
             try {
-                await setArtifactBuffer(artifact.id, body);
+                if (artifact.kind === 'events') {
+                    if (!await claimEventBuffer(artifact.id, body)) {
+                        throw ApiError.serviceUnavailable('Event buffer changed, retry upload');
+                    }
+                } else {
+                    await setArtifactBuffer(artifact.id, body);
+                }
                 const bufferState = await markArtifactBuffered(artifact.id);
-                if (!bufferState.buffered) {
+                if (bufferState.ignored) {
+                    throw ApiError.serviceUnavailable('Artifact stopped accepting uploads, retry upload');
+                }
+                // A late response must not unlink a concurrent event retry.
+                // The confirmed storage worker owns cleanup of event buffers.
+                if (!bufferState.buffered && artifact.kind !== 'events') {
                     deleteArtifactBuffer(artifact.id).catch((err) => {
                         log.warn({ err }, 'ingest.relay_buffer_cleanup_failed');
                     });
