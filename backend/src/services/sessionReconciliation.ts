@@ -59,6 +59,8 @@ type TouchSessionOptions = {
     durationSeconds?: number | null;
     backgroundTimeSeconds?: number | null;
     reopen?: boolean;
+    /** Activity read on the primary in this artifact operation, never from a cache. */
+    observedActivityAt?: Date | null;
 };
 
 async function ensureMetricsRow(sessionId: string) {
@@ -130,6 +132,15 @@ export function shouldWriteSessionTouch(
 
 export async function markSessionIngestActivity(sessionId: string, options: TouchSessionOptions = {}): Promise<void> {
     const at = options.at ?? new Date();
+    // Uploads have already read the session on the primary. When that read
+    // proves a plain touch is inside the existing interval, avoid another
+    // database round trip. Reopens and explicit timing must use live row state.
+    const observed = options.observedActivityAt;
+    if (!options.reopen && !hasExplicitSessionTiming(options)
+        && observed instanceof Date && observed.getTime() <= at.getTime()
+        && !shouldWriteSessionTouch({ lastIngestActivityAt: observed }, { at })) {
+        return;
+    }
     const updatedAt = options.updatedAt ?? new Date();
     const update: Record<string, unknown> = {
         lastIngestActivityAt: at,

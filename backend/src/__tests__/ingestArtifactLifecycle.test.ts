@@ -101,6 +101,7 @@ import {
     markArtifactBuffered,
     markArtifactUploadStored,
     markArtifactUploadInterrupted,
+    completeArtifactUpload,
     prepareReplayArtifactForUpload,
     registerPendingArtifact,
 } from '../services/ingestArtifactLifecycle.js';
@@ -788,6 +789,32 @@ describe('ingestArtifactLifecycle', () => {
                 expect(mocks.enqueueSessionEventRollupJob).not.toHaveBeenCalled();
             },
         );
+    });
+
+    it('uses the joined session activity on buffer, storage and completion without dropping work', async () => {
+        const artifact = {
+            id: 'event', sessionId: 's', status: 'buffered', kind: 'events',
+            clientUploadId: 'batch', s3ObjectKey: 'ev', endpointId: 'endpoint',
+        };
+        const session = { id: 's', projectId: 'project', status: 'processing' };
+        const times = [new Date(1000), new Date(2000), new Date(3000)];
+        for (const [i, lastIngestActivityAt] of times.entries()) {
+            queueJoinedSelectResult({
+                artifact: i === 2 ? { ...artifact, status: 'ready' } : artifact,
+                session: { ...session, lastIngestActivityAt },
+            });
+        }
+
+        expect(await markArtifactBuffered('event')).toMatchObject({ buffered: true, queued: true });
+        expect(await markArtifactUploadStored({ artifactId: 'event', sizeBytes: 100 }))
+            .toMatchObject({ ignored: false, queued: true });
+        expect(await completeArtifactUpload({ projectId: 'project', clientUploadId: 'batch' }))
+            .toMatchObject({ success: true, alreadyCompleted: true });
+
+        expect(mocks.ensureArtifactFlushJob).toHaveBeenCalledWith('event');
+        expect(mocks.enqueueArtifactJob).toHaveBeenCalledTimes(1);
+        expect(mocks.markSessionIngestActivity.mock.calls.map(([id, options]) => [id, options.observedActivityAt]))
+            .toEqual(times.map(time => ['s', time]));
     });
 
     it('marks pending artifacts buffered and enqueues a flush job', async () => {

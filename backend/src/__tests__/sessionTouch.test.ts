@@ -126,6 +126,38 @@ describe('session touch (markSessionIngestActivity)', () => {
         expect(SESSION_FINALIZE_IDLE_MS).toBe(SESSION_LIVE_INGEST_WINDOW_MS + SESSION_TOUCH_MIN_INTERVAL_MS);
     });
 
+    it('skips just the plain updates proven fresh by a primary read, including the exact cutoff', async () => {
+        const row = seed();
+        for (const offset of [0, 1, 14_999, 15_000]) {
+            await markSessionIngestActivity(row.id, { at: at(offset), observedActivityAt: row.lastIngestActivityAt });
+        }
+        expect(state.statements).toHaveLength(0);
+        await markSessionIngestActivity(row.id, { at: at(15_001), observedActivityAt: T0 });
+        expect(state.statements).toHaveLength(1);
+        expect(writes()).toBe(1);
+        expect(row.lastIngestActivityAt).toEqual(at(15_001));
+    });
+
+    it.each([null, undefined, new Date(NaN), at(30_001), at(-1)])(
+        'checks the database for a missing, invalid, future or stale observed activity %s',
+        async observedActivityAt => {
+            const row = seed({ lastIngestActivityAt: at(29_900) });
+            await markSessionIngestActivity(row.id, { at: at(30_000), observedActivityAt });
+            expect(state.statements).toHaveLength(1);
+            expect(writes()).toBe(0);
+            expect(row.lastIngestActivityAt).toEqual(at(29_900));
+        },
+    );
+
+    it.each([
+        { endedAt: at(1) }, { endedAt: null }, { durationSeconds: 0 },
+        { backgroundTimeSeconds: 0 }, { reopen: true },
+    ])('keeps timing and reopen writes even with a fresh primary read %j', async options => {
+        const row = seed({ status: 'completed', endedAt: T0, durationSeconds: 4 });
+        await markSessionIngestActivity(row.id, { ...options, at: at(1), observedActivityAt: T0 });
+        expect(writes()).toBe(1);
+    });
+
     it('sends a plain activity touch as one conditional autocommit UPDATE', async () => {
         seed();
         await markSessionIngestActivity('session_1', { at: at(30_000), updatedAt: at(30_001) });
