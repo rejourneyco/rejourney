@@ -1,10 +1,14 @@
 import { expect, it, vi } from 'vitest';
 import { createPgliteHarness, type PgliteHarness } from './helpers/pgliteHarness.js';
 
-const state = vi.hoisted(() => ({ harness: null as PgliteHarness | null }));
+const state = vi.hoisted(() => ({ harness: null as PgliteHarness | null, previousStart: null as string | null }));
 vi.mock('../db/client.js', () => ({ db: state.harness!.db, dbRead: state.harness!.db }));
 vi.mock('../db/redis.js', () => ({
-    getRedis: () => ({ set: async () => 'OK', eval: async () => 1, get: async () => null }),
+    getRedis: () => ({
+        set: async () => 'OK',
+        eval: async () => 1,
+        get: async (key: string) => key.startsWith('revenue:last-reconciled-start:') ? state.previousStart : null,
+    }),
 }));
 vi.mock('../services/clickhouseRevenueEventsSink.js', () => ({
     buildClickHouseRevenueEventRow: (row: unknown) => row,
@@ -126,6 +130,28 @@ it('refreshes changed sessions without dashboard traffic, double counting, or im
                    sum(net_amount_cents)::int AS net, sum(refund_count)::int AS refunds
               FROM project_revenue_daily WHERE project_id = $1`, [teamB.projectId]);
         expect(other.rows).toEqual([{ n: 3, net: 1200, refunds: 1 }]);
+
+        // A 22-minute gap between starts leaves this rollup outside the
+        // normal 15-minute overlap. Cover both the late indexed path and the
+        // deferred case-insensitive scan, then prove a retry is idempotent.
+        state.previousStart = String(Date.now() - 22 * 60_000);
+        for (const [session, age, name] of [
+            [teamA.sessionIds[1], 12, 'purchase'],
+            [teamB.sessionIds[1], 2, 'PuRcHaSe'],
+        ] as const) {
+            const changed = await pg.client.query(`UPDATE sessions SET started_at=now()-$1::int*interval '1 hour',
+                updated_at=now()-interval '19 minutes', events=events || $2::jsonb WHERE id=$3 RETURNING id`, [
+                age, JSON.stringify([{ name, properties: { transaction_id: 'gap', price: 2.25 } }]), session,
+            ]);
+            expect(changed.rows).toEqual([{ id: session }]);
+        }
+        await sweepRecentRevenue();
+        await sweepRecentRevenue();
+        expect(await balances()).toEqual([{ n: 7, daily: 2002150 }]);
+        const delayed = await pg.client.query(`
+            SELECT count(*)::int AS n, sum(net_cents)::int AS net
+            FROM revenue_provider_transactions WHERE project_id=$1`, [teamB.projectId]);
+        expect(delayed.rows).toEqual([{ n: 4, net: 1425 }]);
     } finally {
         await pg.close();
     }

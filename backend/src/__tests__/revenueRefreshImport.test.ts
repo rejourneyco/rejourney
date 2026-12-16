@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
     selectResults: [] as unknown[][],
     executed: [] as unknown[],
     deletes: 0,
+    failExecution: 0,
     set: vi.fn(async (..._args: unknown[]): Promise<string | null> => 'OK'),
     evalScript: vi.fn(async () => 1),
     refreshPending: vi.fn(async () => true),
@@ -28,6 +29,7 @@ vi.mock('../db/client.js', async () => {
         selectDistinct: vi.fn(() => chain()),
         execute: vi.fn(async (query: unknown) => {
             mocks.executed.push(query);
+            if (mocks.failExecution === mocks.executed.length) throw new Error('scan timed out');
             return [];
         }),
         delete: vi.fn(() => {
@@ -56,6 +58,8 @@ vi.mock('../services/revenueRefreshQueue.js', () => ({
 
 const { getRevenueOverview, refreshRecentCustomEventRevenue, sweepRecentRevenue, getConnectedGenericRevenueProvidersDueForSync } = await import('../services/revenueSources.js');
 const dialect = new PgDialect();
+const checkpoint = 'revenue:last-reconciled-start:project-1:connection-1';
+const checkpoints = () => mocks.set.mock.calls.filter(([key]) => String(key).startsWith('revenue:last-reconciled-start:'));
 
 function connection(status = 'connected') {
     return {
@@ -71,6 +75,7 @@ beforeEach(() => {
     mocks.selectResults.length = 0;
     mocks.executed.length = 0;
     mocks.deletes = 0;
+    mocks.failExecution = 0;
     mocks.set.mockReset();
     mocks.get.mockReset();
     mocks.get.mockResolvedValue(null);
@@ -85,6 +90,8 @@ describe('refreshRecentCustomEventRevenue', () => {
         expect(await refreshRecentCustomEventRevenue('project-1')).toBe(true);
 
         expect(mocks.set).toHaveBeenCalledWith('revenue:refresh-import:project-1', '1', 'EX', 60, 'NX');
+        expect(checkpoints()).toHaveLength(0);
+        expect(mocks.get).not.toHaveBeenCalledWith(checkpoint);
         // The import holds the per-project lock that full and scheduled syncs also take, then releases it.
         expect(mocks.set).toHaveBeenCalledWith('lock:revenue-custom-events:project-1', expect.any(String), 'PX', expect.any(Number), 'NX');
         expect(mocks.evalScript).toHaveBeenCalledTimes(1);
@@ -183,6 +190,63 @@ describe('the Rejourney Events revenue overview', () => {
 });
 
 describe('scheduled revenue freshness', () => {
+    it.each([
+        ['normal', 4, 15, 15],
+        ['delayed', 22, 24, 24],
+        ['extended', 55, 57, 30],
+        ['bounded', 359, 360, 30],
+    ] as const)('covers the %s interval from the previous successful start', async (_, age, indexed, wide) => {
+        const now = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+        mocks.get.mockImplementation(async key => key === checkpoint ? String(now - age * 60_000) : null);
+        mocks.selectResults.push([connection()], [connection()], [connection()], [{ activeProvider: 'custom_events' }]);
+        mocks.set.mockImplementation(async key => {
+            if (key === checkpoint) expect(mocks.executed).toHaveLength(2);
+            return 'OK';
+        });
+        try {
+            await sweepRecentRevenue();
+        } finally {
+            clock.mockRestore();
+        }
+        expect(mocks.executed.map(q => dialect.sqlToQuery(q as SQL).params
+            .filter((p): p is Date => p instanceof Date).map(d => (now - d.getTime()) / 60_000)))
+            .toEqual([[10080, indexed], [360, wide]]);
+        expect(checkpoints()).toEqual([[checkpoint, String(now), 'PX', 6 * 60 * 60_000]]);
+    });
+
+    it.each(['invalid', '0', 'NaN', '1e3', '9999999999999', null, undefined])(
+        'keeps the normal lookback with checkpoint %s', async value => {
+            mocks.get.mockImplementation(async key => {
+                if (key !== checkpoint) return null;
+                if (value === undefined) throw new Error('checkpoint read timed out');
+                return value;
+            });
+            mocks.selectResults.push([connection()]);
+            expect(await refreshRecentCustomEventRevenue('project-1', true)).toBe(true);
+            expect(mocks.executed.map(q => {
+                const dates = dialect.sqlToQuery(q as SQL).params.filter((p): p is Date => p instanceof Date);
+                return Math.round((Date.now() - dates[1].getTime()) / 60_000);
+            })).toEqual([15, 15]);
+            expect(checkpoints()).toHaveLength(value === undefined ? 0 : 1);
+        },
+    );
+
+    it('does not advance after a failed second scan, and tolerates checkpoint write errors', async () => {
+        mocks.selectResults.push([connection()], [connection()]);
+        mocks.failExecution = 2;
+        expect(await refreshRecentCustomEventRevenue('project-1', true)).toBe(false);
+        expect(checkpoints()).toHaveLength(0);
+        mocks.set.mockImplementation(async key => {
+            if (key === checkpoint) throw new Error('checkpoint write failed');
+            return 'OK';
+        });
+        expect(await refreshRecentCustomEventRevenue('project-1', true)).toBe(true);
+        expect(checkpoints()).toHaveLength(1);
+        expect(mocks.executed).toHaveLength(4);
+        expect(mocks.evalScript).toHaveBeenCalledTimes(2);
+    });
+
     it('checks every active project before scanning alternative spellings', async () => {
         const a = connection();
         const b = { ...connection(), id: 'connection-2', projectId: 'project-2' };
@@ -204,6 +268,10 @@ describe('scheduled revenue freshness', () => {
         expect(queries.map(q => [q.sql.includes('s.events @>'), q.params.includes(a.projectId)])).toEqual([
             [true, true], [true, false], [false, true], [false, false],
         ]);
+        expect(checkpoints()).toEqual([
+            [checkpoint, String(now), 'PX', 6 * 60 * 60_000],
+            ['revenue:last-reconciled-start:project-2:connection-2', String(now + 4 * 60_000), 'PX', 6 * 60 * 60_000],
+        ]);
         expect(queries[2].params.filter((p): p is Date => p instanceof Date)
             .map(p => (now - p.getTime()) / 60_000)).toEqual([360, 15]);
         expect(mocks.set.mock.calls.filter(([key]) => String(key).startsWith('revenue:scheduled-recent:'))).toHaveLength(2);
@@ -219,6 +287,7 @@ describe('scheduled revenue freshness', () => {
         mocks.selectResults.push([a, b], [a], [b], [changed], [b], [{ activeProvider: 'revenuecat' }]);
         await sweepRecentRevenue();
         expect(mocks.executed).toHaveLength(2);
+        expect(checkpoints()).toHaveLength(0);
         expect(mocks.executed.every(q => dialect.sqlToQuery(q as SQL).sql.includes('s.events @>'))).toBe(true);
         expect(mocks.evalScript).toHaveBeenCalledTimes(4);
         expect(mocks.deletes).toBe(0);
@@ -238,6 +307,7 @@ describe('scheduled revenue freshness', () => {
         const scan = dialect.sqlToQuery(mocks.executed[2] as SQL);
         expect(scan.sql).not.toContain('s.events @>');
         expect(scan.params).toContain(b.projectId);
+        expect(checkpoints().map(([key]) => key)).toEqual(['revenue:last-reconciled-start:project-2:connection-2']);
         expect(mocks.evalScript).toHaveBeenCalledTimes(3);
         expect(mocks.deletes).toBe(0);
     });
@@ -265,7 +335,7 @@ describe('scheduled revenue freshness', () => {
 
     it('still imports recent and late purchases during the slow scan cooldown', async () => {
         const config = connection().customEventConfig;
-        mocks.get.mockResolvedValueOnce(JSON.stringify({
+        mocks.get.mockResolvedValueOnce(null).mockResolvedValueOnce(JSON.stringify({
             revenueEventName: config.revenueEventName,
             revenueAmountProperty: config.revenueAmountProperty,
             revenueCurrencyProperty: config.revenueCurrencyProperty,
@@ -276,6 +346,7 @@ describe('scheduled revenue freshness', () => {
         mocks.selectResults.push([connection()]);
         expect(await refreshRecentCustomEventRevenue('project-1', true)).toBe(true);
         expect(mocks.get).toHaveBeenCalledWith('revenue:wide-refresh:changes:project-1');
+        expect(checkpoints()).toHaveLength(0);
         expect(mocks.executed).toHaveLength(1);
         expect(dialect.sqlToQuery(mocks.executed[0] as SQL).sql).toContain('s.events @>');
         expect(mocks.deletes).toBe(0);
