@@ -1276,6 +1276,37 @@ router.get(
     })
 );
 
+// The General dashboard can paint its activity charts before a cold all-time
+// query finishes. Serve only actual snapshot dates in the requested lens.
+// A gap or a stale rollup must never turn into a fabricated zero.
+router.get(
+    '/activity-snapshots',
+    sessionAuth,
+    asyncHandler(async (req, res) => {
+        const { projectId, platform } = req.query;
+        if (typeof projectId !== 'string' || !projectId || typeof platform !== 'string'
+            || !['mobile', 'web', 'ios', 'android'].includes(platform)) {
+            throw ApiError.badRequest('A project and platform are required');
+        }
+        if (!(await verifyProjectAccess(projectId, req.user!.id))) {
+            throw ApiError.forbidden('Access denied');
+        }
+        const through = await getLastRolledUpDate();
+        const snapshots = await readActivitySnapshots([projectId], platform, undefined, through);
+        const start = snapshotSuffix(new Set(snapshots.keys()), through);
+        const daily = start ? [...snapshots.entries()]
+            .filter(([date]) => date >= start && date <= through)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([date, day]) => ({
+                date, dau: day.dau, mau: day.mau,
+                appVersionDauBreakdown: day.appVersionDauBreakdown,
+                identityCountsComplete: day.dauComplete && day.mauComplete,
+            })) : [];
+        const firstActive = daily.findIndex(day => day.dau > 0 || day.mau > 0);
+        res.json({ daily: firstActive >= 0 ? daily.slice(firstActive) : [], dataCompleteThrough: through });
+    }),
+);
+
 /**
  * GET /api/insights/trends
  * 
@@ -1307,7 +1338,8 @@ router.get(
 
         const lastRolledUpDate = await getLastRolledUpDate();
         const allTime = normalizedTimeRange === 'all';
-        const cacheKey = `insights:trends:${productRollupSourceKey()}:${projectIds.sort().join(',')}:${normalizedTimeRange || '30d'}:${normalizedPlatform || 'all'}:v9-person:through:${lastRolledUpDate}`;
+        const generalView = allTime && !!normalizedPlatform && req.query.view === 'general';
+        const cacheKey = `insights:trends:${productRollupSourceKey()}:${projectIds.sort().join(',')}:${normalizedTimeRange || '30d'}:${normalizedPlatform || 'all'}:v9-person:through:${lastRolledUpDate}${generalView ? ':general' : ''}`;
         const created = allTime ? (await db.select({
             date: sql<string>`min(${projects.createdAt})::date::text`,
         }).from(projects).where(inArray(projects.id, projectIds)))[0]?.date : undefined;
@@ -1392,15 +1424,21 @@ router.get(
                 if (startStr) deviceUserScope.push(sql`dus.started_at >= ${startStr}::date`);
                 const deviceUserJoin = sql`(${deviceUserCteSql(and(...deviceUserScope)!)}) du`;
 
-                const rawDailyQuery = db
-                    .select({
-                        date: sessionDate,
-                        sessions: sql<number>`count(*)::int`,
+                // General reads duration and session counts here. Its reliability
+                // cards have a separate source. Skip the session_metrics join.
+                const volume = {
+                    date: sessionDate,
+                    sessions: sql<number>`count(*)::int`,
+                    avgDurationSeconds: sql<number>`avg(coalesce(${sessions.durationSeconds}, 0))`,
+                };
+                const rawDailyQuery = generalView
+                    ? db.select(volume).from(sessions).where(and(...rawConditions)).groupBy(sessionDate)
+                    : db.select({
+                        ...volume,
                         crashes: sql<number>`sum(coalesce(${sessionMetrics.crashCount}, 0))::int`,
                         rageTaps: sql<number>`sum(coalesce(${sessionMetrics.rageTapCount}, 0))::int`,
                         deadTaps: sql<number>`sum(coalesce(${sessionMetrics.deadTapCount}, 0))::int`,
                         avgUxScore: sql<number>`avg(coalesce(${sessionMetrics.uxScore}, 0))`,
-                        avgDurationSeconds: sql<number>`avg(coalesce(${sessions.durationSeconds}, 0))`,
                         errorCount: sql<number>`sum(coalesce(${sessionMetrics.errorCount}, 0))::int`,
                         totalApiCalls: sql<number>`sum(coalesce(${sessionMetrics.apiTotalCount}, 0))::int`,
                         apiErrors: sql<number>`sum(coalesce(${sessionMetrics.apiErrorCount}, 0))::int`,
@@ -1445,7 +1483,7 @@ router.get(
                     UNION ALL
                     SELECT day, 'person', person, 0, 0
                     FROM activity WHERE person IS NOT NULL GROUP BY day, person
-                    ${coveredFrom ? sql`
+                    ${coveredFrom && !generalView ? sql`
                         UNION ALL
                         SELECT ${sessionDate}, 'version', COALESCE(NULLIF(${sessions.appVersion}, ''), 'Unknown'),
                                count(*)::int, 0
@@ -1459,13 +1497,14 @@ router.get(
                 const dailyMap: Record<string, TrendDay> = {};
                 for (const row of rawDailyRows) {
                     const day = ensureDay(dailyMap, row.date);
-                    const totalApiCalls = Number(row.totalApiCalls || 0);
                     day.sessions = Number(row.sessions || 0);
+                    day.avgDurationSeconds = Number(row.avgDurationSeconds || 0);
+                    if (!('totalApiCalls' in row)) continue;
+                    const totalApiCalls = Number(row.totalApiCalls || 0);
                     day.crashes = Number(row.crashes || 0);
                     day.rageTaps = Number(row.rageTaps || 0);
                     day.deadTaps = Number(row.deadTaps || 0);
                     day.avgUxScore = Number(row.avgUxScore || 0);
-                    day.avgDurationSeconds = Number(row.avgDurationSeconds || 0);
                     day.errorCount = Number(row.errorCount || 0);
                     day.totalApiCalls = totalApiCalls;
                     day.avgApiResponseMs = totalApiCalls > 0
@@ -1529,8 +1568,14 @@ router.get(
                         };
                     });
 
-                const response = { daily, dataCompleteThrough: lastRolledUpDate };
-                return response;
+                if (generalView) {
+                    return {
+                        daily: daily.map(({ date, sessions, avgDurationSeconds, dau, mau, identityCountsComplete, appVersionDauBreakdown }) =>
+                            ({ date, sessions, avgDurationSeconds, dau, mau, identityCountsComplete, appVersionDauBreakdown })),
+                        dataCompleteThrough: lastRolledUpDate,
+                    };
+                }
+                return { daily, dataCompleteThrough: lastRolledUpDate };
             }
 
             const stats = await queryProductDailyStatsFromClickHouse({

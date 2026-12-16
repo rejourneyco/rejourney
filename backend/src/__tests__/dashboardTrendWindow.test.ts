@@ -30,8 +30,8 @@ it('keeps genuine pre-project dates and fallback MAU while using the snapshot su
             await pg.client.query('UPDATE sessions SET started_at=$1 WHERE id=$2', [date, teamA.sessionIds[i]]);
         }
         const handler = router.stack.find(layer => layer.route?.path === '/trends')!.route!.stack.at(-1)!.handle;
-        const load = () => new Promise<string>((resolve, reject) => {
-            const req = { user: userA, query: { projectId: teamA.projectId, timeRange: 'all', platform: 'mobile' }, get: () => undefined };
+        const load = (view?: string) => new Promise<string>((resolve, reject) => {
+            const req = { user: userA, query: { projectId: teamA.projectId, timeRange: 'all', platform: 'mobile', view }, get: () => undefined };
             const res = { setHeader: vi.fn(), json: (data: unknown) => resolve(JSON.stringify(data)) };
             Reflect.apply(handler, null, [req, res, reject]);
         });
@@ -46,5 +46,23 @@ it('keeps genuine pre-project dates and fallback MAU while using the snapshot su
         expect(daily[3]).toEqual(raw.daily[3]);
         expect(daily[4]).toMatchObject({ sessions: 1, dau: 8, mau: 20,
             appVersionBreakdown: { '1.0.0': 1 }, appVersionDauBreakdown: { v: 8 }, countryDauBreakdown: { US: 8 } });
+        const general = JSON.parse(await load('general'));
+        expect(general.daily).toEqual(daily.map((day: Record<string, unknown>) => ({
+            date: day.date, dau: day.dau, mau: day.mau, sessions: day.sessions,
+            avgDurationSeconds: day.avgDurationSeconds, appVersionDauBreakdown: day.appVersionDauBreakdown,
+            identityCountsComplete: day.identityCountsComplete,
+        })));
+
+        const snapshots = router.stack.find(layer => layer.route?.path === '/activity-snapshots')!.route!.stack.at(-1)!.handle;
+        const preview = (projectId: string, platform: string) => new Promise<unknown>((resolve, reject) => {
+            Reflect.apply(snapshots, null, [{ user: userA, query: { projectId, platform } }, { json: resolve }, reject]);
+        });
+        await expect(preview(pg.seed.teamB.projectId, 'mobile')).rejects.toMatchObject({ statusCode: 403 });
+        await expect(preview(teamA.projectId, 'any')).rejects.toMatchObject({ statusCode: 400 });
+        await expect(preview(teamA.projectId, 'mobile')).resolves.toMatchObject({
+            daily: [{ date: '2026-12-13', dau: 8, mau: 20, appVersionDauBreakdown: { v: 8 } }],
+        });
+        state.dates = ['2026-12-10'];
+        await expect(preview(teamA.projectId, 'mobile')).resolves.toMatchObject({ daily: [] });
     } finally { await pg.close(); }
 }, PGLITE_START_TIMEOUT_MS);

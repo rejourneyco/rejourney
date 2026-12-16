@@ -3087,6 +3087,19 @@ export interface InsightsTrends {
     dataCompleteThrough?: string;
 }
 
+type TrendDay = InsightsTrends['daily'][number];
+type ActivityDay = Pick<TrendDay, 'date' | 'dau' | 'mau' | 'appVersionDauBreakdown' | 'identityCountsComplete'>
+    & Partial<Pick<TrendDay, 'appVersionBreakdown'>>;
+export type GeneralTrends = {
+    daily: (ActivityDay & Pick<TrendDay, 'sessions' | 'avgDurationSeconds'>)[];
+    dataCompleteThrough?: string;
+};
+
+export type ActivityPreview = {
+    daily: ActivityDay[];
+    dataCompleteThrough: string;
+};
+
 export interface RetentionCohortRow {
     weekStartKey: string;
     users: number;
@@ -3667,6 +3680,21 @@ export async function getInsightsTrends(projectId?: string, timeRange?: string, 
     // 2 min cache - KPI cards depend on this, keep warm for snappy tab switching
     const cacheKey = `insights:trends:${projectId || 'all'}:${timeRange || 'all'}:${normalizedPlatform || 'all'}`;
     return fetchWithCache<InsightsTrends>(endpoint, {}, cacheKey, 120000);
+}
+
+export async function getGeneralTrends(projectId: string, timeRange: string, platform?: string): Promise<GeneralTrends> {
+    if (isDemoMode() || timeRange !== 'all' || !platform || platform === 'all') {
+        return getInsightsTrends(projectId, timeRange, platform);
+    }
+    const params = new URLSearchParams({ projectId, timeRange, platform, view: 'general' });
+    return fetchWithCache<GeneralTrends>(`/api/insights/trends?${params}`, {},
+        `insights:general-trends:${projectId}:all:${platform}`, 120000);
+}
+
+export function getActivityPreview(projectId: string, platform: string): Promise<ActivityPreview> {
+    const params = new URLSearchParams({ projectId, platform });
+    return fetchWithCache<ActivityPreview>(`/api/insights/activity-snapshots?${params}`, {},
+        `insights:activity-snapshots:${projectId}:${platform}`, 120000);
 }
 
 export async function getDashboardOverview(projectId?: string, timeRange?: string, platform?: string): Promise<DashboardOverviewResponse> {
