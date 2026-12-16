@@ -47,6 +47,7 @@ import {
     effectiveBonusSessions,
 } from '../utils/billing.js';
 import { logger } from '../logger.js';
+import { createCapturedSessionCounter } from './capturedSessionCounter.js';
 import { ApiError } from '../middleware/index.js';
 
 const REPLAY_USAGE_SPLIT_CUTOVER_NAME = 'replay_usage_split';
@@ -544,22 +545,7 @@ export async function checkUserFreeTier(userId: string): Promise<{
 // Session Counting
 // =============================================================================
 
-/**
- * Increment session count for a project
- * Called when a new session starts (first chunk upload)
- * 
- * Uses team's billing cycle anchor for period calculation
- * 
- * @param projectId - Project ID
- * @param teamId - Team ID
- * @param sessions - Number of sessions to add (default 1)
- */
-export async function incrementProjectSessionCount(
-    projectId: string,
-    teamId: string,
-    capturedSessions: number = 1
-): Promise<void> {
-    // Get team's billing cycle anchor to determine current period
+async function capturedSessionPeriod(teamId: string): Promise<string> {
     const [team] = await db
         .select({
             billingCycleAnchor: teams.billingCycleAnchor,
@@ -570,12 +556,16 @@ export async function incrementProjectSessionCount(
         .where(eq(teams.id, teamId))
         .limit(1);
 
-    const period = getEffectiveBillingPeriod(
+    return getEffectiveBillingPeriod(
         team?.billingCycleAnchor ?? null,
         team?.stripeCurrentPeriodStart ?? null,
         team?.stripeCurrentPeriodEnd ?? null,
     );
+}
 
+async function writeCapturedSessions(
+    projectId: string, teamId: string, period: string, capturedSessions: number,
+): Promise<void> {
     // Upsert project usage
     await db
         .insert(projectUsage)
@@ -600,6 +590,12 @@ export async function incrementProjectSessionCount(
 
     logger.debug({ projectId, teamId, capturedSessions, period }, 'Project captured session count incremented');
 }
+
+const capturedSessions = createCapturedSessionCounter(capturedSessionPeriod, writeCapturedSessions);
+
+/** Only counts new analytics sessions. Replay billing uses its own transaction. */
+export const incrementProjectSessionCount = capturedSessions.count;
+export const drainCapturedSessionCounts = capturedSessions.drain;
 
 export async function incrementProjectSessionReplayIfNeeded(sessionId: string): Promise<boolean> {
     const countedAt = new Date();

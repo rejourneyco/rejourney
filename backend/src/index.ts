@@ -26,6 +26,7 @@ import { pool } from './db/client.js';
 import { flushDeviceUsageDailyRollups } from './services/clickhouseProductRollupsSink.js';
 import { getRedis, getRedisDiagnosticsForLog, closeRedis, initRedis } from './db/redis.js';
 import routes from './routes/index.js';
+import { drainCapturedSessionCounts } from './services/quotaCheck.js';
 import { csrfProtection, originValidation, errorHandler, notFoundHandler } from './middleware/index.js';
 import { startStatsAggregationJob, stopStatsAggregationJob } from './jobs/statsAggregator.js';
 import stripeWebhooksRoutes from './routes/stripeWebhooks.js';
@@ -456,7 +457,7 @@ async function shutdown(signal: string) {
         if (server) {
             await closeHttpServer(server);
         }
-        await flushDeviceUsageDailyRollups();
+        await Promise.all([flushDeviceUsageDailyRollups(), drainCapturedSessionCounts()]);
         await closeRedis();
         await pool.end();
         clearTimeout(forceExitTimer);
