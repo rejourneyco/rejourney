@@ -7,7 +7,7 @@
 import { pendingRollupDates } from '../utils/rollupCalendar.js';
 import { snapshotActivityDay } from '../services/activitySnapshots.js';
 import { eq, gte, and, lte, sql } from 'drizzle-orm';
-import { db, sessions, sessionMetrics } from '../db/client.js';
+import { db, projects, sessions, sessionMetrics } from '../db/client.js';
 import { getRedis } from '../db/redis.js';
 import { logger } from '../logger.js';
 import { pingWorker } from '../services/monitoring.js';
@@ -481,16 +481,19 @@ async function runDailyRollupWhileLeaseHeld(
         const endOfDay = new Date(targetDate);
         endOfDay.setUTCHours(23, 59, 59, 999);
 
+        // Probe the project/time index once per project. Grouping the entire
+        // month of session rows could time out before processing a single day.
+        const firstDay = new Date(startOfDay.getTime() - 29 * 86_400_000);
         const projectsWithSessions = await db
-            .select({ projectId: sessions.projectId })
-            .from(sessions)
-            .where(
-                and(
-                    gte(sessions.startedAt, new Date(startOfDay.getTime() - 29 * 86_400_000)),
-                    lte(sessions.startedAt, endOfDay)
-                )
-            )
-            .groupBy(sessions.projectId);
+            .select({ projectId: projects.id })
+            .from(projects)
+            .where(sql`EXISTS (
+                SELECT 1 FROM ${sessions}
+                WHERE ${sessions.projectId} = ${projects.id}
+                  AND ${sessions.startedAt} >= ${firstDay}
+                  AND ${sessions.startedAt} <= ${endOfDay}
+            )`)
+            .orderBy(projects.id);
 
         const projectIds = projectsWithSessions.map(p => p.projectId);
         logger.info({ projectCount: projectIds.length, date: targetDate.toISOString() }, 'Projects for daily rollup');

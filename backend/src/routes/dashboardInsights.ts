@@ -1455,7 +1455,12 @@ router.get(
                 // Snapshot days already replace every distinct-person count. Only the
                 // contiguous tail can skip identity resolution without affecting gap MAU.
                 const coveredFrom = allTime ? snapshotSuffix(new Set(activitySnapshots.keys()), lastRolledUpDate) : undefined;
-                const dimensions = db.execute<{
+                // General already needs the per-day volume. If all its actual
+                // session dates are covered, the person join has no input. Avoid
+                // sorting the project's signed-in devices just to discover that.
+                const volumeRows = generalView && coveredFrom ? await rawDailyQuery : undefined;
+                const fullyCovered = volumeRows && coveredFrom && volumeRows.every(row => row.date >= coveredFrom);
+                const dimensions = fullyCovered ? { rows: [] } : db.execute<{
                     date: string;
                     dimension: 'version' | 'country' | 'person';
                     key: string;
@@ -1492,7 +1497,7 @@ router.get(
                         GROUP BY 1, 3
                     ` : sql``}
                 `);
-                const [rawDailyRows, dimensionResult] = await Promise.all([rawDailyQuery, dimensions]);
+                const [rawDailyRows, dimensionResult] = await Promise.all([volumeRows ?? rawDailyQuery, dimensions]);
 
                 const dailyMap: Record<string, TrendDay> = {};
                 for (const row of rawDailyRows) {

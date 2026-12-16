@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
     set: vi.fn(async (..._args: unknown[]): Promise<string | null> => 'OK'),
     evalScript: vi.fn(async () => 1),
     refreshPending: vi.fn(async () => true),
+    get: vi.fn(async (_key: string): Promise<string | null> => null),
 }));
 
 // A drizzle query chain that resolves to the next queued select result.
@@ -34,10 +35,14 @@ vi.mock('../db/client.js', async () => {
             return { where: vi.fn(async () => undefined) };
         }),
     };
-    return { ...schema, db: client, dbRead: client };
+    const db = {
+        ...client,
+        transaction: vi.fn(async (run: (tx: typeof client) => Promise<unknown>) => run(client)),
+    };
+    return { ...schema, db, dbRead: db };
 });
 vi.mock('../db/redis.js', () => ({
-    getRedis: () => ({ set: mocks.set, eval: mocks.evalScript, get: vi.fn(async () => null), del: vi.fn(async () => 1) }),
+    getRedis: () => ({ set: mocks.set, eval: mocks.evalScript, get: mocks.get, del: vi.fn(async () => 1) }),
 }));
 vi.mock('../services/clickhouseRevenueEventsSink.js', () => ({
     buildClickHouseRevenueEventRow: vi.fn((row: unknown) => row),
@@ -67,6 +72,8 @@ beforeEach(() => {
     mocks.executed.length = 0;
     mocks.deletes = 0;
     mocks.set.mockReset();
+    mocks.get.mockReset();
+    mocks.get.mockResolvedValue(null);
     mocks.set.mockResolvedValue('OK');
     mocks.evalScript.mockClear();
 });
@@ -84,13 +91,17 @@ describe('refreshRecentCustomEventRevenue', () => {
         expect(mocks.deletes).toBe(0);
         const { sql, params } = dialect.sqlToQuery(mocks.executed[0] as SQL);
         expect(sql).toContain('s.started_at >=');
-        // No change filter on the six-hour window. Earlier sessions must
-        // have both a recent update and a matching indexed event.
-        expect(sql).toMatch(/AND \(s\.started_at >= \$\d+\s+OR \(s\.started_at >= \$\d+\s+AND s\.updated_at >=/);
-        expect(sql).toContain('s.events @>');
+        expect(mocks.executed).toHaveLength(2);
+        expect(sql).toMatch(/AND \(s\.events @>[\s\S]+AND s\.started_at >= \$\d+\s+AND \(s\.started_at >= \$\d+ OR s\.updated_at >=/);
+        const broad = dialect.sqlToQuery(mocks.executed[1] as SQL);
+        expect(broad.sql).not.toContain('s.events @>');
+        expect(broad.sql).not.toContain('s.updated_at >=');
+        expect(broad.sql).toContain('lower(COALESCE(NULLIF');
+        expect(broad.sql).toContain('s.started_at >=');
         // Re-importing unchanged purchases writes nothing.
         expect(sql).toContain('IS DISTINCT FROM');
-        const since = params.find((param): param is Date => param instanceof Date);
+        expect(params).toContain('[{"name":"purchase_completed"}]');
+        const since = broad.params.find((param): param is Date => param instanceof Date);
         expect(Date.now() - (since?.getTime() ?? 0)).toBeGreaterThan(5.9 * 60 * 60 * 1000);
         expect(Date.now() - (since?.getTime() ?? 0)).toBeLessThan(6.1 * 60 * 60 * 1000);
     });
@@ -175,7 +186,7 @@ describe('scheduled revenue freshness', () => {
     it('coalesces simultaneous ticks and scans only recently changed sessions', async () => {
         mocks.selectResults.push([{ projectId: 'project-1' }], [connection()], []);
         await Promise.all([sweepRecentRevenue(), sweepRecentRevenue()]);
-        expect(mocks.executed).toHaveLength(1);
+        expect(mocks.executed).toHaveLength(2);
         expect(mocks.set).toHaveBeenCalledWith('revenue:scheduled-recent:project-1', '1', 'EX', 60, 'NX');
         const { sql, params } = dialect.sqlToQuery(mocks.executed[0] as SQL);
         expect(sql).toContain('s.started_at >=');
@@ -184,7 +195,30 @@ describe('scheduled revenue freshness', () => {
         expect(sql).toContain('s.events @>');
         expect(params).toContain('[{"name":"purchase_completed"}]');
         expect(params).toContain('[{"type":"purchase_completed"}]');
-        expect(dates.map(d => Math.round((Date.now() - d.getTime()) / 60000))).toEqual([15, 360, 10080]);
+        expect(dates.map(d => Math.round((Date.now() - d.getTime()) / 60000))).toEqual([10080, 15]);
+        const broad = dialect.sqlToQuery(mocks.executed[1] as SQL);
+        expect(broad.sql).not.toContain('s.events @>');
+        expect(broad.sql).toContain('s.updated_at >=');
+        expect(broad.params.filter((p): p is Date => p instanceof Date)
+            .map(d => Math.round((Date.now() - d.getTime()) / 60000))).toEqual([360, 15]);
+        expect(mocks.deletes).toBe(0);
+    });
+
+    it('still imports recent and late purchases during the slow scan cooldown', async () => {
+        const config = connection().customEventConfig;
+        mocks.get.mockResolvedValueOnce(JSON.stringify({
+            revenueEventName: config.revenueEventName,
+            revenueAmountProperty: config.revenueAmountProperty,
+            revenueCurrencyProperty: config.revenueCurrencyProperty,
+            defaultCurrency: 'usd', amountUnit: 'major',
+            refundEventName: null, subscriberEventName: null, trialStartedEventName: null,
+            subscriptionStartedEventName: null, cancellationEventName: null, conversionEventName: null,
+        }));
+        mocks.selectResults.push([connection()]);
+        expect(await refreshRecentCustomEventRevenue('project-1', true)).toBe(true);
+        expect(mocks.get).toHaveBeenCalledWith('revenue:wide-refresh:changes:project-1');
+        expect(mocks.executed).toHaveLength(1);
+        expect(dialect.sqlToQuery(mocks.executed[0] as SQL).sql).toContain('s.events @>');
         expect(mocks.deletes).toBe(0);
     });
 

@@ -91,10 +91,15 @@ interface GradingRange {
  * user per active day in the range, graded over the trailing window. Reads sessions
  * from 27 days before `fromDate` so the first day is graded with full history.
  */
-function gradedUserDaysSql(params: GradingRange): SQL {
+function gradedUserDaysSql(params: GradingRange, includeCountry = false): SQL {
     const historyStart = sql`(${params.fromDate}::date - ${sql.raw(String(ENGAGEMENT_WINDOW_DAYS - 1))})`;
     const rangeEnd = params.toDate ? sql`AND sessions.started_at < (${params.toDate}::date + 1)` : sql``;
     const identity = sql.raw(VISITOR_IDENTITY_SQL);
+    // Only the geographic breakdown needs the latest country for each user-day.
+    // Keep the daily query eligible for hash aggregation without a per-user sort.
+    const country = includeCountry
+        ? sql`(array_agg(sessions.geo_country ORDER BY sessions.started_at DESC) FILTER (WHERE sessions.geo_country IS NOT NULL))[1]`
+        : sql`NULL::text`;
     const projectList = sql.join(params.projectIds.map((id) => sql`${id}`), sql`, `);
     return sql`
         WITH user_day AS (
@@ -107,9 +112,10 @@ function gradedUserDaysSql(params: GradingRange): SQL {
                     OR coalesce(cardinality(m.screens_visited), 0) >= ${ENGAGED_SESSION_MIN_SCREENS}
                 ) AS engaged,
                 sum(coalesce(sessions.duration_seconds, 0)) AS day_seconds,
-                (array_agg(sessions.geo_country ORDER BY sessions.started_at DESC) FILTER (WHERE sessions.geo_country IS NOT NULL))[1] AS country
+                ${country} AS country
             FROM sessions
             LEFT JOIN session_metrics m ON m.session_id = sessions.id
+              AND coalesce(sessions.duration_seconds, 0) < ${ENGAGED_SESSION_MIN_SECONDS}
             WHERE sessions.project_id IN (${projectList})
               AND sessions.started_at >= ${historyStart}
               ${rangeEnd}
@@ -188,7 +194,7 @@ export async function gradeEngagementByDay(params: GradingRange): Promise<Engage
 export async function gradeEngagementByCountry(params: GradingRange): Promise<Map<string, EngagementSegmentCounts>> {
     if (params.projectIds.length === 0) return new Map();
     const result = await db.execute(sql`
-        ${gradedUserDaysSql(params)},
+        ${gradedUserDaysSql(params, true)},
         latest AS (
             SELECT DISTINCT ON (project_id, user_key) country, segment
             FROM graded

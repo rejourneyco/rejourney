@@ -4,6 +4,7 @@ import { listenEphemeral, type TestServer } from './helpers/httpTestServer.js';
 
 const mocks = vi.hoisted(() => ({
     read: vi.fn(),
+    bodyEnded: vi.fn(),
     select: vi.fn(),
     upload: vi.fn(),
     acquire: vi.fn(),
@@ -68,6 +69,10 @@ describe('relay storage routing', () => {
         mocks.markBuffered.mockResolvedValue({ buffered: true });
         server = await listenEphemeral();
         const app = express();
+        app.use((req, _res, next) => {
+            req.once('end', mocks.bodyEnded);
+            next();
+        });
         app.use(router);
         app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
             res.sendStatus(err.statusCode ?? 500);
@@ -81,6 +86,38 @@ describe('relay storage routing', () => {
 
     const put = async (baseUrl: string, value: string) =>
         fetch(`${baseUrl}/artifacts/artifact-1?token=test`, { method: 'PUT', body: value });
+
+    it('collects a signed small body while metadata is blocked but never stores before authorization', async () => {
+        let release!: () => void;
+        const delayed = new Promise<void>((resolve) => { release = resolve; });
+        mocks.read.mockReset().mockImplementationOnce(async () => {
+            await delayed;
+            return [{
+                artifact: { id: 'artifact-1', status: 'pending', kind: 'events', endpointId: 'primary', s3ObjectKey: 'e.gz' },
+                session: { id: 'session-1', projectId: 'wrong-project' },
+            }];
+        });
+        const response = put(server.baseUrl, 'before-lookup');
+        try {
+            await vi.waitFor(() => expect(mocks.bodyEnded).toHaveBeenCalledOnce());
+            expect(mocks.upload).not.toHaveBeenCalled();
+            expect(mocks.buffer).not.toHaveBeenCalled();
+        } finally {
+            release();
+        }
+        expect((await response).status).toBe(403);
+        expect(mocks.acquire).not.toHaveBeenCalled();
+        expect(mocks.upload).not.toHaveBeenCalled();
+        expect(mocks.buffer).not.toHaveBeenCalled();
+    });
+
+    it('rejects a body above the configured limit without uploading it', async () => {
+        const response = await put(server.baseUrl, 'x'.repeat(4097));
+        expect(response.status).toBe(400);
+        expect(mocks.acquire).not.toHaveBeenCalled();
+        expect(mocks.buffer).not.toHaveBeenCalled();
+        expect(mocks.upload).not.toHaveBeenCalled();
+    });
 
     it('reads only upload, scope and retention columns', async () => {
         const { sessions, recordingArtifacts } = await import('../db/schema.js');

@@ -8,12 +8,17 @@ const once = createSingleFlight<string>();
 const CACHE_SECONDS = 1800;
 const FRESH_SECONDS = 300;
 
-// Call only after project authorization. The key includes the exact project set,
-// platform, response mode, window and rollup date. Never fall back across scopes.
-export async function dashboardSeries(key: string, refresh: boolean, build: () => Promise<unknown>): Promise<string> {
+// All callers must authorize first and include the project, filters and response
+// mode in the key. A refresh joins any identical calculation already in progress.
+function fillDashboardRead(
+    key: string,
+    build: () => Promise<unknown>,
+    ttlSeconds: number,
+    cached: string | null,
+    forceRefresh = false,
+) {
     const redis = getRedis();
-    const cached = await redis.get(key).catch(() => null);
-    const fill = () => once(key, async () => {
+    return once(key, async () => {
         const lock = 'building:' + key;
         const token = randomUUID();
         let owned = false;
@@ -32,12 +37,12 @@ export async function dashboardSeries(key: string, refresh: boolean, build: () =
                 const result = await redis.get(key).catch(() => null);
                 if (result) return result;
             }
-            if (!cached) {
+            if (!cached && !forceRefresh) {
                 const raced = await redis.get(key).catch(() => null);
                 if (raced) return raced;
             }
             const result = JSON.stringify(await build());
-            await redis.set(key, result, 'EX', CACHE_SECONDS).catch(() => null);
+            await redis.set(key, result, 'EX', ttlSeconds).catch(() => null);
             return result;
         } finally {
             if (owned) {
@@ -46,6 +51,12 @@ export async function dashboardSeries(key: string, refresh: boolean, build: () =
             }
         }
     });
+}
+
+export async function dashboardSeries(key: string, refresh: boolean, build: () => Promise<unknown>): Promise<string> {
+    const redis = getRedis();
+    const cached = await redis.get(key).catch(() => null);
+    const fill = () => fillDashboardRead(key, build, CACHE_SECONDS, cached);
     if (!cached) return fill();
     const ttl = await redis.ttl(key).catch(() => -1);
     const age = CACHE_SECONDS - ttl;
@@ -59,7 +70,15 @@ export async function readSeries(req: import('express').Request, key: string, al
     if (allTime) return dashboardSeries(key, isDashboardRefresh(req), build);
     const cached = await readRefreshableCache(req, key);
     if (cached) return cached;
-    const result = JSON.stringify(await build());
-    await getRedis().set(key, result, 'EX', FRESH_SECONDS).catch(() => null);
-    return result;
+    // A refresh-slot winner has to bypass the old value even after taking
+    // the build lock. Normal misses recheck for a result written in the gap.
+    return fillDashboardRead(key, build, FRESH_SECONDS, null, isDashboardRefresh(req));
+}
+
+export async function cachedDashboardValue<T>(key: string, ttlSeconds: number, build: () => Promise<T>): Promise<T> {
+    const cached = await getRedis().get(key).catch(() => null);
+    if (cached) {
+        try { return JSON.parse(cached) as T; } catch { /* Rebuild a malformed cache entry. */ }
+    }
+    return JSON.parse(await fillDashboardRead(key, build, ttlSeconds, null, !!cached)) as T;
 }

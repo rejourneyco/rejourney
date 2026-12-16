@@ -53,6 +53,20 @@ it('keeps genuine pre-project dates and fallback MAU while using the snapshot su
             identityCountsComplete: day.identityCountsComplete,
         })));
 
+        // With no pre-coverage sessions the general view must not build a
+        // device history. The full view still needs raw version counts.
+        await pg.client.query('UPDATE sessions SET started_at=$1 WHERE id=$2', ['2026-12-10', teamA.sessionIds[0]]);
+        state.dates = ['2026-12-10', '2026-12-11', '2026-12-12', '2026-12-13'];
+        const execute = vi.spyOn(pg.db, 'execute');
+        const covered = JSON.parse(await load('general'));
+        expect(covered.daily).toHaveLength(4);
+        expect(covered.daily[0]).toMatchObject({ sessions: 2, dau: 8, mau: 20 });
+        expect(execute).not.toHaveBeenCalled();
+        await load();
+        expect(execute).toHaveBeenCalledOnce();
+        execute.mockRestore();
+        state.dates = ['2026-12-10', '2026-12-13'];
+
         const snapshots = router.stack.find(layer => layer.route?.path === '/activity-snapshots')!.route!.stack.at(-1)!.handle;
         const preview = (projectId: string, platform: string) => new Promise<unknown>((resolve, reject) => {
             Reflect.apply(snapshots, null, [{ user: userA, query: { projectId, platform } }, { json: resolve }, reject]);

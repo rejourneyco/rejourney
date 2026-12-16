@@ -12,6 +12,7 @@ import {
 } from '../db/client.js';
 import { getRedis } from '../db/redis.js';
 import { asyncHandler, ApiError, sessionAuth } from '../middleware/index.js';
+import { cachedDashboardValue } from '../services/dashboardSeries.js';
 import { resolveAnrStackTrace } from '../services/anrStack.js';
 import {
     buildStabilityIssues,
@@ -376,7 +377,14 @@ async function loadIssuesForRequest(
     }
 }
 
-async function loadSessionHealth(
+function loadSessionHealth(projectId: string, query: Record<string, unknown>) {
+    // The denominator is independent of issue filters and pagination.
+    const scope = JSON.stringify([projectId, query.timeRange ?? '30d', query.platform ?? 'all']);
+    const key = 'stability:health:v1:' + createHash('sha256').update(scope).digest('hex');
+    return cachedDashboardValue(key, STABILITY_CACHE_TTL_SECONDS, () => querySessionHealth(projectId, query));
+}
+
+async function querySessionHealth(
     projectId: string,
     query: Record<string, unknown>,
 ): Promise<{
@@ -396,7 +404,8 @@ async function loadSessionHealth(
 
     const [row] = await dbRead
         .select({
-            totalSessions: sql<number>`count(distinct ${sessions.id})`,
+            // deviceUserCteSql returns at most one row per project and trimmed device.
+            totalSessions: sql<number>`count(*)`,
             totalUsers: sql<number>`count(distinct ${personKeySql(personColumns, sql`du.user_id`)})`,
         })
         .from(sessions)

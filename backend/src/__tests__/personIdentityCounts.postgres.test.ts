@@ -33,6 +33,7 @@ vi.mock('../db/redis.js', () => ({
     getRedis: () => ({
         get: async (key: string) => (key === 'stats:daily_rollup:last_rolled_up_date' ? new Date().toISOString().slice(0, 10) : null),
         set: async () => 'OK',
+        eval: async () => 1,
         del: async () => 1,
     }),
 }));

@@ -24,6 +24,8 @@ const directUploads = { active: 0, limit: 4 };
 // per process can be in this lane. Large replays keep their original cap.
 const smallEventUploads = { active: 0, limit: 32 };
 const SMALL_EVENT_MAX_BYTES = 64 * 1024;
+const MAX_EARLY_READS = 128;
+let earlyReads = 0;
 
 function parseContentLength(value: string | undefined): number | null {
     if (!value) return null;
@@ -51,6 +53,27 @@ async function collectRequestBody(req: Request, maxBytes: number, contentLength:
     return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
 }
 
+// The client may disconnect while the artifact lookup waits for a connection.
+// Read a small, signed request in parallel so a complete body survives that
+// wait. Keep at most 8 MiB of payloads here, including completed reads whose
+// lookup is still pending. Storage and acknowledgements still require all guards.
+function readSmallBodyDuringLookup(
+    req: Request,
+    contentLength: number | null,
+    lookup: Promise<unknown>,
+): Promise<Buffer> | null {
+    if (contentLength === null || contentLength < 1 ||
+        contentLength > Math.min(SMALL_EVENT_MAX_BYTES, config.INGEST_MAX_OBJECT_BYTES) ||
+        earlyReads >= MAX_EARLY_READS) return null;
+
+    earlyReads++;
+    const body = collectRequestBody(req, contentLength, contentLength);
+    // Attach both rejection handlers immediately. Invalid or already completed
+    // artifacts can return without awaiting the stream.
+    void Promise.allSettled([lookup, body]).then(() => { earlyReads--; });
+    return body;
+}
+
 router.put(
     '/artifacts/:artifactId',
     asyncHandler(async (req, res) => {
@@ -73,7 +96,7 @@ router.put(
         }
         const payload = tokenResult.payload;
 
-        const [artifactResult] = await db.select({
+        const lookup = Promise.resolve(db.select({
             // Avoid transferring and decoding the session event history on every PUT.
             artifact: {
                 id: recordingArtifacts.id,
@@ -93,7 +116,10 @@ router.put(
             .from(recordingArtifacts)
             .innerJoin(sessions, eq(recordingArtifacts.sessionId, sessions.id))
             .where(eq(recordingArtifacts.id, artifactId))
-            .limit(1);
+            .limit(1));
+        const contentLength = parseContentLength(req.header('content-length') || undefined);
+        const earlyBody = readSmallBodyDuringLookup(req, contentLength, lookup);
+        const [artifactResult] = await lookup;
 
         if (!artifactResult) {
             logger.warn(
@@ -141,7 +167,6 @@ router.put(
             throw err;
         }
 
-        const contentLength = parseContentLength(req.header('content-length') || undefined);
         if (contentLength && contentLength > config.INGEST_MAX_OBJECT_BYTES) {
             logger.warn(
                 {
@@ -200,7 +225,7 @@ router.put(
 
         let body: Buffer;
         try {
-            body = await collectRequestBody(req, config.INGEST_MAX_OBJECT_BYTES, contentLength);
+            body = await (earlyBody ?? collectRequestBody(req, config.INGEST_MAX_OBJECT_BYTES, contentLength));
         } catch (err) {
             if (err instanceof ApiError) {
                 throw err;

@@ -14,8 +14,7 @@
  *   time() - worker_last_heartbeat_unix{job="ingestWorker"} > 240
  */
 
-import { sql } from 'drizzle-orm';
-import { db } from '../db/client.js';
+import { readStaleReplaySample } from './staleReplaySample.js';
 import { logger } from '../logger.js';
 import { ABANDONED_ARTIFACT_TTL_MS } from './ingestUploadRelay.js';
 import { resolveQueueHealthStatus } from './queueHealthStatus.js';
@@ -61,7 +60,8 @@ export interface QueueHealth {
         hierarchy: number;
         rrweb: number;
     };
-    stalePendingReplayArtifacts: number;
+    stalePendingReplayArtifacts: number | null;
+    staleReplaySampledAt: number | null;
     oldestStalePendingReplayArtifactAge: number | null;
     status: 'healthy' | 'degraded' | 'critical';
 }
@@ -170,10 +170,15 @@ export function buildQueueHealthWorkerMetrics(queueHealth: QueueHealth): WorkerM
             value: queueHealth.sessionEffectsFailed,
         },
         {
+            help: 'Unix time of the last replay backlog sample, or zero if unavailable',
+            name: 'rejourney_queue_health_stale_replay_sample_timestamp_seconds',
+            value: (queueHealth.staleReplaySampledAt ?? 0) / 1000,
+        },
+        ...(queueHealth.stalePendingReplayArtifacts == null ? [] : [{
             help: 'Stale pending replay artifacts detected by lifecycle monitoring',
             name: 'rejourney_queue_health_stale_pending_replay_artifacts',
             value: queueHealth.stalePendingReplayArtifacts,
-        },
+        }]),
     ];
 }
 
@@ -295,9 +300,8 @@ export async function pingWorker(
 }
 
 // Cache key and TTL for checkQueueHealth results.
-// Three artifact workers call this every ~60s each; caching means the
-// expensive DB query runs at most once per 30s regardless of caller count.
-const QUEUE_HEALTH_CACHE_KEY = 'monitoring:queue_health';
+// Worker heartbeats and API checks share live queue counts.
+const QUEUE_HEALTH_CACHE_KEY = 'monitoring:queue_health:v2';
 const QUEUE_HEALTH_TTL_S = 30;
 
 /**
@@ -305,10 +309,8 @@ const QUEUE_HEALTH_TTL_S = 30;
  *
  * Performance notes:
  *   - Accepted work is counted in BullMQ rather than the retired ingest_jobs table.
- *   - Results are cached in Redis for 30s so concurrent worker heartbeats
- *     (3 workers × every 60s) share a single DB hit.
- *   - The two recording_artifacts subqueries use recording_artifacts_pending_stalled_idx
- *     (kind, created_at WHERE status='pending' AND upload_completed_at IS NULL).
+ *   - Sample historical replay counts separately under one cluster-wide
+ *     reservation. Never wait on the database in the heartbeat path.
  */
 export async function checkQueueHealth(): Promise<QueueHealth> {
     try {
@@ -362,23 +364,9 @@ export async function checkQueueHealth(): Promise<QueueHealth> {
         const oldestPendingAge: number | null = null;
         const oldestReplayPendingAge: number | null = null;
 
-        // Stale replay artifacts: uses recording_artifacts_pending_stalled_idx
-        const staleResult = await db.execute(sql`
-            SELECT
-                COUNT(*)::int                                          AS stale_count,
-                EXTRACT(EPOCH FROM (NOW() - MIN(created_at)))::float  AS oldest_age_seconds
-            FROM recording_artifacts
-            WHERE status = 'pending'
-              AND upload_completed_at IS NULL
-              AND kind IN ('screenshots', 'hierarchy', 'rrweb')
-              AND created_at <= NOW() - (${staleReplayArtifactCutoffSeconds} * interval '1 second')
-        `);
-
-        const staleRow = (staleResult as any).rows?.[0];
-        const stalePendingReplayArtifacts = Number(staleRow?.stale_count ?? 0);
-        const oldestStalePendingReplayArtifactAge = staleRow?.oldest_age_seconds
-            ? Number(staleRow.oldest_age_seconds)
-            : null;
+        const replaySample = await readStaleReplaySample(redis, staleReplayArtifactCutoffSeconds);
+        const stalePendingReplayArtifacts = replaySample?.count ?? null;
+        const oldestStalePendingReplayArtifactAge = replaySample?.oldestAge ?? null;
 
         const status = resolveQueueHealthStatus({
             dlqJobs,
@@ -405,12 +393,14 @@ export async function checkQueueHealth(): Promise<QueueHealth> {
             oldestReplayPendingAge,
             stalePendingReplayArtifacts,
             oldestStalePendingReplayArtifactAge,
+            staleReplaySampledAt: replaySample?.sampledAt ?? null,
             replayPendingByKind,
             status,
         };
 
         // Cache for 30s — safe for health checks and worker heartbeats
-        await redis.set(QUEUE_HEALTH_CACHE_KEY, JSON.stringify(health), 'EX', QUEUE_HEALTH_TTL_S);
+        await redis.set(QUEUE_HEALTH_CACHE_KEY, JSON.stringify(health), 'EX', replaySample ? QUEUE_HEALTH_TTL_S : 5)
+            .catch((err: unknown) => logger.debug({ err }, 'queue_health.cache_failed'));
 
         return health;
     } catch (error) {
@@ -428,7 +418,8 @@ export async function checkQueueHealth(): Promise<QueueHealth> {
             sessionEventRollupFailed: 0,
             oldestPendingAge: null,
             oldestReplayPendingAge: null,
-            stalePendingReplayArtifacts: 0,
+            stalePendingReplayArtifacts: null,
+            staleReplaySampledAt: null,
             oldestStalePendingReplayArtifactAge: null,
             replayPendingByKind: {
                 screenshots: 0,
