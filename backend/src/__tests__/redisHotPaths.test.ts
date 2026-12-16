@@ -2,12 +2,45 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     checkRateLimit,
     checkRateLimitStrict,
+    claimEventBuffer,
     checkRateLimitWithClient,
     deleteRedisKeyWithoutBlocking,
     getRedis,
 } from '../db/redis.js';
 
 describe('Redis hot-path helpers', () => {
+    it('bounds simultaneous duplicate comparisons and releases capacity after a read error', async () => {
+        const data = Buffer.alloc(17 * 1024 * 1024);
+        let fail!: (err: Error) => void;
+        const client = {
+            set: vi.fn(async () => null),
+            getrangeBuffer: vi.fn().mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }))
+                .mockResolvedValueOnce(data),
+        };
+        const first = claimEventBuffer('a', data, client as never);
+        expect(await claimEventBuffer('b', data, client as never)).toBe(false);
+        expect(client.getrangeBuffer).toHaveBeenCalledOnce();
+        fail(new Error('timeout'));
+        await expect(first).rejects.toThrow('timeout');
+        expect(await claimEventBuffer('b', data, client as never)).toBe(true);
+    });
+
+    it('only writes a missing event buffer and does not reset an existing TTL', async () => {
+        const bytes = Buffer.from([0, 0xff, 1]);
+        const client = { set: vi.fn().mockResolvedValueOnce('OK').mockResolvedValue(null), getrangeBuffer: vi.fn() };
+        expect(await claimEventBuffer('event', bytes, client as never)).toBe(true);
+        expect(client.set).toHaveBeenCalledWith('artifact:buf:event', bytes, 'EX', 1800, 'NX');
+        expect(client.getrangeBuffer).not.toHaveBeenCalled();
+        client.getrangeBuffer.mockResolvedValueOnce(Buffer.from(bytes));
+        expect(await claimEventBuffer('event', bytes, client as never)).toBe(true);
+        expect(client.getrangeBuffer).toHaveBeenCalledWith('artifact:buf:event', 0, bytes.length);
+        for (const conflict of [Buffer.alloc(0), Buffer.from([0, 0xff, 2]), Buffer.concat([bytes, bytes])]) {
+            client.getrangeBuffer.mockResolvedValueOnce(conflict);
+            expect(await claimEventBuffer('event', bytes, client as never)).toBe(false);
+        }
+        expect(client.set.mock.calls.every(call => call.at(-1) === 'NX')).toBe(true);
+    });
+
     // Vitest 4 reuses an existing spy on re-spy, so restore to keep call counts per test.
     afterEach(() => {
         vi.restoreAllMocks();

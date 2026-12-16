@@ -1,3 +1,4 @@
+import { request } from 'node:http';
 import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listenEphemeral, type TestServer } from './helpers/httpTestServer.js';
@@ -5,12 +6,15 @@ import { listenEphemeral, type TestServer } from './helpers/httpTestServer.js';
 const mocks = vi.hoisted(() => ({
     read: vi.fn(),
     bodyEnded: vi.fn(),
+    interrupt: vi.fn(),
+    relayError: vi.fn(),
     select: vi.fn(),
     upload: vi.fn(),
     acquire: vi.fn(),
     release: vi.fn(async () => undefined),
     store: vi.fn(),
     buffer: vi.fn(),
+    claimEventBuffer: vi.fn(),
     markBuffered: vi.fn(),
     deleteBuffer: vi.fn(),
 }));
@@ -24,7 +28,7 @@ vi.mock('../db/client.js', async () => {
     } } };
 });
 vi.mock('../logger.js', () => ({
-    logger: { warn: vi.fn(), child: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) },
+    logger: { warn: vi.fn(), child: () => ({ info: vi.fn(), warn: vi.fn(), error: mocks.relayError }) },
 }));
 vi.mock('../config.js', () => ({
     config: { INGEST_MAX_OBJECT_BYTES: 4096, INGEST_RELAY_DIRECT_STORAGE_MIN_BYTES: 128 },
@@ -39,12 +43,13 @@ vi.mock('../services/ingestUploadRelay.js', () => ({
 vi.mock('../services/ingestArtifactLifecycle.js', () => ({
     markArtifactBuffered: mocks.markBuffered,
     markArtifactUploadStored: mocks.store,
-    markArtifactUploadInterrupted: vi.fn(),
+    markArtifactUploadInterrupted: mocks.interrupt,
 }));
 vi.mock('../db/redis.js', () => ({
     deleteArtifactBuffer: mocks.deleteBuffer,
     getRedisDiagnosticsForLog: () => ({}),
     setArtifactBuffer: mocks.buffer,
+    claimEventBuffer: mocks.claimEventBuffer,
 }));
 vi.mock('../db/s3.js', () => ({ uploadToS3ForArtifact: mocks.upload }));
 vi.mock('../services/distributedLock.js', () => ({ acquireLock: mocks.acquire }));
@@ -173,6 +178,30 @@ describe('relay storage routing', () => {
         }]).mockResolvedValue([{ status: 'pending' }]);
     }
 
+    it('accepts a retry after the first event PUT disconnects halfway through its body', async () => {
+        pendingEvent();
+        const req = request(server.baseUrl + '/artifacts/artifact-1?token=test',
+            { method: 'PUT', headers: { 'Content-Length': body.length } });
+        req.on('error', () => { /* connection deliberately interrupted */ });
+        try {
+            req.write(body.slice(0, body.length / 2));
+            await vi.waitFor(() => expect(mocks.read).toHaveBeenCalledOnce());
+        } finally {
+            req.destroy();
+        }
+        await vi.waitFor(() => expect(mocks.relayError).toHaveBeenCalledWith(
+            expect.objectContaining({ event: 'ingest.relay_body_read_failed' }),
+            'ingest.relay_body_read_failed',
+        ));
+        expect(mocks.interrupt).not.toHaveBeenCalled();
+        expect(mocks.upload).not.toHaveBeenCalled();
+        expect(mocks.markBuffered).not.toHaveBeenCalled();
+        pendingEvent();
+        expect((await put(server.baseUrl, body)).status).toBe(204);
+        expect(mocks.store).toHaveBeenCalledOnce();
+        expect(mocks.upload).toHaveBeenCalledOnce();
+    });
+
     it('writes even a small purchase batch durably before acknowledgement', async () => {
         pendingEvent();
         expect((await put(server.baseUrl, 'tiny')).status).toBe(204);
@@ -214,6 +243,37 @@ describe('relay storage routing', () => {
         expect(mocks.upload).not.toHaveBeenCalled();
         expect(mocks.buffer).not.toHaveBeenCalled();
         expect(mocks.release).toHaveBeenCalledOnce();
+    });
+
+    it('does not acknowledge or discard an event if its row stopped accepting uploads', async () => {
+        pendingEvent();
+        mocks.upload.mockResolvedValue({ success: false, error: 'timeout' });
+        mocks.claimEventBuffer.mockResolvedValue(true);
+        mocks.markBuffered.mockResolvedValue({ ignored: true, buffered: false });
+        expect((await put(server.baseUrl, body)).status).toBe(503);
+        expect(mocks.deleteBuffer).not.toHaveBeenCalled();
+        expect(mocks.release).toHaveBeenCalledOnce();
+    });
+
+    it('leaves a different buffered body alone and asks the client to retry', async () => {
+        pendingEvent();
+        mocks.upload.mockResolvedValue({ success: false, error: 'timeout' });
+        mocks.claimEventBuffer.mockResolvedValue(false);
+        expect((await put(server.baseUrl, body)).status).toBe(503);
+        expect(mocks.claimEventBuffer).toHaveBeenCalledWith('artifact-1', Buffer.from(body));
+        expect(mocks.markBuffered).not.toHaveBeenCalled();
+        expect(mocks.deleteBuffer).not.toHaveBeenCalled();
+        expect(mocks.buffer).not.toHaveBeenCalled();
+    });
+
+    it('repairs an interrupted queue handoff for a matching event retry', async () => {
+        pendingEvent();
+        mocks.upload.mockResolvedValue({ success: false, error: 'timeout' });
+        mocks.claimEventBuffer.mockResolvedValue(true);
+        expect((await put(server.baseUrl, body)).status).toBe(204);
+        expect(mocks.claimEventBuffer).toHaveBeenCalledWith('artifact-1', Buffer.from(body));
+        expect(mocks.markBuffered).toHaveBeenCalledWith('artifact-1');
+        expect(mocks.deleteBuffer).not.toHaveBeenCalled();
     });
 
     it('buffers the original bytes when the direct object write fails', async () => {

@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
     },
     recordingArtifacts: {
         id: 'recording_artifacts.id',
+        uploadCompletedAt: 'recording_artifacts.upload_completed_at',
         sessionId: 'recording_artifacts.session_id',
         clientUploadId: 'recording_artifacts.client_upload_id',
         status: 'recording_artifacts.status',
@@ -482,13 +483,56 @@ describe('ingestArtifactLifecycle', () => {
         expect(mocks.markSessionIngestActivity.mock.calls[0]?.[1]).toMatchObject({ reopen: true });
     });
 
-    it('marks interrupted uploads abandoned immediately and fails any active job', async () => {
+    it.each([
+        ['events', 'pending'], ['events', 'buffered'], ['events', 'uploaded'], ['events', 'ready'],
+        ['screenshots', 'buffered'], ['rrweb', 'uploaded'], ['hierarchy', 'ready'], ['events', 'failed'],
+    ])('keeps %s %s intact when another upload disconnects', async (kind, status) => {
+        queueJoinedSelectResult({
+            artifact: { id: 'a', status, kind, uploadCompletedAt: ['ready', 'uploaded'].includes(status) ? new Date() : null },
+            session: { id: 's', projectId: 'p' },
+        });
+        expect(await markArtifactUploadInterrupted({ artifactId: 'a', reason: 'relay_upload_aborted' }))
+            .toMatchObject({ ignored: true });
+        expect(mocks.db.update).not.toHaveBeenCalled();
+        expect(mocks.removeArtifactJobIfQueued).not.toHaveBeenCalled();
+        expect(mocks.markSessionIngestActivity).not.toHaveBeenCalled();
+    });
+
+    it('cannot abandon or cancel a replay that finished during the abort check', async () => {
+        queueJoinedSelectResult({
+            artifact: { id: 'a', status: 'pending', kind: 'screenshots', uploadCompletedAt: null },
+            session: { id: 's', projectId: 'p' },
+        });
+        mockAbandonedIds([]);
+        expect(await markArtifactUploadInterrupted({ artifactId: 'a', reason: 'relay_upload_aborted' }))
+            .toMatchObject({ ignored: true });
+        expect(mocks.eq).toHaveBeenCalledWith(mocks.recordingArtifacts.status, 'pending');
+        expect(mocks.isNull).toHaveBeenCalledWith(mocks.recordingArtifacts.uploadCompletedAt);
+        expect(mocks.removeArtifactJobIfQueued).not.toHaveBeenCalled();
+        expect(mocks.markSessionIngestActivity).not.toHaveBeenCalled();
+    });
+
+    it.each(['failed', 'abandoned', 'uploaded', 'ready', 'buffered'])(
+        'rechecks a lost claim before acknowledging a buffer that became %s', async status => {
+            const session = { id: 's', status: 'processing', projectId: 'p' };
+            const artifact = { id: 'a', status: 'pending', kind: 'events', sessionId: 's' };
+            queueJoinedSelectResult({ artifact, session });
+            queueJoinedSelectResult({ artifact: { ...artifact, status }, session });
+            mockAbandonedIds([]);
+            const result = await markArtifactBuffered('a');
+            expect(result.ignored).toBe(['failed', 'abandoned'].includes(status));
+            expect(result.buffered).toBe(status === 'buffered');
+            expect(mocks.ensureArtifactFlushJob).toHaveBeenCalledTimes(status === 'buffered' ? 1 : 0);
+        },
+    );
+
+    it('abandons a pending interrupted replay without removing a job', async () => {
         const updateCalls: Array<{ table: unknown; payload: any }> = [];
         mocks.db.update.mockImplementation((table: unknown) => ({
             set: vi.fn((payload) => {
                 updateCalls.push({ table, payload });
                 return {
-                    where: vi.fn(async () => ({ table, payload })),
+                    where: vi.fn(() => ({ returning: async () => [{ id: 'artifact_pending' }] })),
                 };
             }),
         }));
@@ -531,6 +575,7 @@ describe('ingestArtifactLifecycle', () => {
     });
 
     it('does not logically reopen a closed session when a delayed upload is interrupted', async () => {
+        mockAbandonedIds(['artifact_pending']);
         queueJoinedSelectResult({
             artifact: {
                 id: 'artifact_pending',
@@ -697,7 +742,7 @@ describe('ingestArtifactLifecycle', () => {
             set: vi.fn((payload) => {
                 updateCalls.push({ table, payload });
                 return {
-                    where: vi.fn(async () => ({ table, payload })),
+                    where: vi.fn(() => ({ returning: async () => [{ id: 'artifact_pending' }] })),
                 };
             }),
         }));

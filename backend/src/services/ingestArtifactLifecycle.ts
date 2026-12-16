@@ -411,9 +411,26 @@ export async function markArtifactBuffered(artifactId: string) {
 
     const bufferedAt = new Date();
     if (artifact.status === 'pending') {
-        await db.update(recordingArtifacts)
+        const [claimed] = await db.update(recordingArtifacts)
             .set({ status: 'buffered' })
-            .where(and(eq(recordingArtifacts.id, artifact.id), eq(recordingArtifacts.status, 'pending')));
+            .where(and(
+                eq(recordingArtifacts.id, artifact.id),
+                eq(recordingArtifacts.status, 'pending'),
+                isNull(recordingArtifacts.uploadCompletedAt),
+            ))
+            .returning({ id: recordingArtifacts.id });
+        if (!claimed) {
+            const latest = await getArtifactWithSessionById(artifact.id);
+            const sameArtifact = latest && latest.session.id === session.id
+                && latest.session.projectId === session.projectId
+                && latest.artifact.s3ObjectKey === artifact.s3ObjectKey
+                && latest.artifact.endpointId === artifact.endpointId
+                && latest.artifact.kind === artifact.kind;
+            if (!sameArtifact || latest.artifact.status !== 'buffered') {
+                const stored = sameArtifact && ['ready', 'uploaded'].includes(latest.artifact.status);
+                return { ignored: !stored, buffered: false, queued: false };
+            }
+        }
     }
 
     if (!isSessionIngestImmutable(session)) {
@@ -660,15 +677,24 @@ export async function markArtifactUploadInterrupted(params: {
     }
 
     const { artifact, session } = artifactResult;
+    // A disconnect describes one request, never a completed or buffered
+    // artifact. The pending-event sweeper checks storage before abandonment.
+    if (artifact.status !== 'pending' || artifact.uploadCompletedAt || artifact.kind === 'events') {
+        return { ignored: true };
+    }
     const now = new Date();
-    const nextStatus = artifact.uploadCompletedAt ? 'failed' : 'abandoned';
+    const nextStatus = 'abandoned';
+    const [changed] = await db.update(recordingArtifacts)
+        .set({ status: nextStatus })
+        .where(and(
+            eq(recordingArtifacts.id, artifact.id),
+            eq(recordingArtifacts.status, 'pending'),
+            isNull(recordingArtifacts.uploadCompletedAt),
+        ))
+        .returning({ id: recordingArtifacts.id });
 
-    await db.update(recordingArtifacts)
-        .set({ status: nextStatus, readyAt: null, verifiedAt: null })
-        .where(eq(recordingArtifacts.id, artifact.id));
-
-    // Remove the BullMQ job if it's still waiting (not yet active)
-    await removeArtifactJobIfQueued(artifact.id, artifact.kind);
+    // A new upload could already have queued work. Never cancel it here.
+    if (!changed) return { ignored: true };
 
     if (!isSessionIngestImmutable(session)) {
         await touchSessionForArtifactMutation(session, undefined, now);
