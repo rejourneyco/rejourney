@@ -7,7 +7,7 @@
  * never send email.
  */
 
-import { and, eq, gte, lte, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import {
     alertSettings,
     db,
@@ -30,6 +30,8 @@ import {
     qualifiesAsRisingIssue,
     STABILITY_BASELINE_WINDOW_HOURS,
     STABILITY_CURRENT_WINDOW_HOURS,
+    STABILITY_MIN_API_LATENCY_MS,
+    STABILITY_MIN_API_SESSIONS,
     type StabilityTrend,
 } from '../services/stabilityTrends.js';
 import {
@@ -78,12 +80,10 @@ function topAffectedVersion(value: Record<string, number> | null): string | null
 }
 
 async function getProjectMetrics(
-    windowHours: number,
-    offsetHours = 0,
+    windowStart: Date,
+    windowEnd: Date,
+    projectIds?: string[],
 ): Promise<ProjectMetrics[]> {
-    const windowEnd = new Date(Date.now() - offsetHours * 60 * 60 * 1000);
-    const windowStart = new Date(windowEnd.getTime() - windowHours * 60 * 60 * 1000);
-
     const results = await db
         .select({
             projectId: sessions.projectId,
@@ -110,6 +110,7 @@ async function getProjectMetrics(
         .where(and(
             gte(sessions.startedAt, windowStart),
             lte(sessions.startedAt, windowEnd),
+            projectIds ? inArray(sessions.projectId, projectIds) : undefined,
         ))
         .groupBy(sessions.projectId);
 
@@ -268,29 +269,21 @@ async function collectRisingIssueTrends(
     }
 }
 
-async function collectApiTrends(
+export async function collectApiTrends(
     trendsByProject: Map<string, StabilityTrend[]>,
+    windowEnd = new Date(),
 ): Promise<void> {
-    const [currentMetrics, baselineMetrics] = await Promise.all([
-        getProjectMetrics(STABILITY_CURRENT_WINDOW_HOURS),
-        getProjectMetrics(
-            STABILITY_BASELINE_WINDOW_HOURS,
-            STABILITY_CURRENT_WINDOW_HOURS,
-        ),
-    ]);
-    const baselineByProject = new Map(
-        baselineMetrics.map((metrics) => [metrics.projectId, metrics]),
-    );
+    const windowStart = new Date(windowEnd.getTime() - STABILITY_CURRENT_WINDOW_HOURS * 3_600_000);
+    const baselineStart = new Date(windowStart.getTime() - STABILITY_BASELINE_WINDOW_HOURS * 3_600_000);
+    const currentMetrics = await getProjectMetrics(windowStart, windowEnd);
 
+    // Avoid joining 42 hours of session metrics for projects that could not
+    // possibly alert. A zero error baseline permits the lowest qualifying
+    // error rate. Endpoint exclusions can raise that rate, so always keep
+    // filtered candidates until the ClickHouse reads have run.
+    const candidates = [];
     for (const current of currentMetrics) {
-        const baseline = baselineByProject.get(current.projectId);
-        if (!baseline) continue;
-
-        let currentErrorRate = current.errorRatePercent;
-        let baselineErrorRate = baseline.errorRatePercent;
-        let currentErrorCount = current.apiErrorCount;
-        let canEvaluateErrorTrend = true;
-
+        if (current.sessionCount < STABILITY_MIN_API_SESSIONS) continue;
         const [settings] = await db
             .select({ ignoredApiEndpoints: alertSettings.ignoredApiEndpoints })
             .from(alertSettings)
@@ -299,6 +292,32 @@ async function collectApiTrends(
         const ignoredApiEndpoints = normalizeIgnoredApiEndpointPatterns(
             settings?.ignoredApiEndpoints ?? [],
         );
+        if (current.avgLatencyMs < STABILITY_MIN_API_LATENCY_MS &&
+            ignoredApiEndpoints.length === 0 && !qualifiesAsApiErrorTrend({
+                currentRatePercent: current.errorRatePercent,
+                baselineRatePercent: 0,
+                currentSessions: current.sessionCount,
+                currentErrors: current.apiErrorCount,
+            })) continue;
+        candidates.push({ current, ignoredApiEndpoints });
+    }
+    if (candidates.length === 0) return;
+
+    const baselineMetrics = await getProjectMetrics(
+        baselineStart, windowStart, candidates.map(({ current }) => current.projectId),
+    );
+    const baselineByProject = new Map(
+        baselineMetrics.map((metrics) => [metrics.projectId, metrics]),
+    );
+
+    for (const { current, ignoredApiEndpoints } of candidates) {
+        const baseline = baselineByProject.get(current.projectId);
+        if (!baseline) continue;
+
+        let currentErrorRate = current.errorRatePercent;
+        let baselineErrorRate = baseline.errorRatePercent;
+        let currentErrorCount = current.apiErrorCount;
+        let canEvaluateErrorTrend = true;
 
         if (ignoredApiEndpoints.length > 0) {
             try {
