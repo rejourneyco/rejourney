@@ -69,6 +69,15 @@ it('resolves repeated event presigns to one row without merging a second purchas
         });
         const second = await registerPendingArtifact(retry('02cf4ad4-cec6-46fb-a724-63c238db5582', 18));
         expect(second.id).not.toEqual(original.id);
+        expect(Object.keys(second).sort()).toEqual(['clientUploadId', 'endpointId', 'id', 's3ObjectKey', 'status']);
+        const stored = await pg.client.query(
+            'SELECT status, client_upload_id, endpoint_id, s3_object_key, declared_size_bytes FROM recording_artifacts WHERE id=$1',
+            [second.id],
+        );
+        expect(stored.rows).toEqual([{
+            status: 'pending', client_upload_id: second.clientUploadId, endpoint_id: second.endpointId,
+            s3_object_key: second.s3ObjectKey, declared_size_bytes: payload.length,
+        }]);
         const other = pg.seed.teamB;
         await expect(registerPendingArtifact({
             ...retry(nonce, 19), sessionId: other.sessionIds[0], projectId: other.projectId,

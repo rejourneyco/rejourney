@@ -23,6 +23,8 @@ const mocks = vi.hoisted(() => ({
     recordingArtifacts: {
         id: 'recording_artifacts.id',
         uploadCompletedAt: 'recording_artifacts.upload_completed_at',
+        endpointId: 'recording_artifacts.endpoint_id',
+        s3ObjectKey: 'recording_artifacts.s3_object_key',
         sessionId: 'recording_artifacts.session_id',
         clientUploadId: 'recording_artifacts.client_upload_id',
         status: 'recording_artifacts.status',
@@ -171,6 +173,33 @@ describe('ingestArtifactLifecycle', () => {
         mocks.getObjectSizeBytesForArtifact.mockReset();
         mocks.inspectArtifactObject.mockReset();
     });
+
+    it.each(['events', 'crashes', 'anrs', 'screenshots', 'hierarchy', 'rrweb'])(
+        'returns only the upload fields for a new %s presign',
+        async kind => {
+            const row = {
+                id: 'artifact', clientUploadId: 'client', s3ObjectKey: 'bucket/object', endpointId: 'store', status: 'pending',
+            };
+            const returning = vi.fn(async () => [row]);
+            const values = vi.fn(() => ({ returning }));
+            mocks.db.insert.mockReturnValueOnce({ values });
+            const result = await registerPendingArtifact({
+                kind, sessionId: 's', clientUploadId: row.clientUploadId,
+                endpointId: row.endpointId, s3ObjectKey: row.s3ObjectKey, declaredSizeBytes: 42,
+                prefetchedSession: { id: 's', projectId: 'p', status: 'processing' },
+            });
+            expect(values).toHaveBeenCalledWith(expect.objectContaining({
+                kind, sessionId: 's', declaredSizeBytes: 42, status: 'pending',
+            }));
+            expect(returning).toHaveBeenCalledExactlyOnceWith({
+                id: mocks.recordingArtifacts.id, clientUploadId: mocks.recordingArtifacts.clientUploadId,
+                s3ObjectKey: mocks.recordingArtifacts.s3ObjectKey, endpointId: mocks.recordingArtifacts.endpointId,
+                status: mocks.recordingArtifacts.status,
+            });
+            expect(result).toEqual(row);
+            expect(mocks.db.select).not.toHaveBeenCalled();
+        },
+    );
 
     describe('native event upload retry', () => {
         const session = { id: 'session_1', projectId: 'project_1', status: 'processing' };
