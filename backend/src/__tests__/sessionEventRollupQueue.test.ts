@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+const returningMetricsMock = vi.hoisted(() => vi.fn(async (): Promise<unknown[]> => []));
+
 const {
     addMock,
     closeMock,
@@ -30,7 +32,7 @@ const {
     existsMock: vi.fn(async () => 0),
     getJobMock: vi.fn(async (): Promise<any> => null),
     waitingCount: vi.fn(async () => 1_200),
-    insertValuesMock: vi.fn(() => ({ onConflictDoNothing: vi.fn(async () => undefined) })),
+    insertValuesMock: vi.fn(() => ({ onConflictDoNothing: () => ({ returning: returningMetricsMock }) })),
     processEventsArtifactMock: vi.fn(async () => ({ sessionChanges: {}, timing: {} })),
     selectProjectionArgs: [] as any[],
     selectResults: [] as (any[] | Error)[],
@@ -89,6 +91,20 @@ vi.mock('../db/client.js', () => ({
     },
     sessionMetrics: {
         sessionId: 'session_metrics.session_id',
+        eventsSizeBytes: 'session_metrics.events_size_bytes',
+        apiAvgResponseMs: 'session_metrics.api_avg_response_ms',
+        apiErrorCount: 'session_metrics.api_error_count',
+        apiSuccessCount: 'session_metrics.api_success_count',
+        apiTotalCount: 'session_metrics.api_total_count',
+        customEventCount: 'session_metrics.custom_event_count',
+        deadTapCount: 'session_metrics.dead_tap_count',
+        errorCount: 'session_metrics.error_count',
+        gestureCount: 'session_metrics.gesture_count',
+        inputCount: 'session_metrics.input_count',
+        rageTapCount: 'session_metrics.rage_tap_count',
+        screensVisited: 'session_metrics.screens_visited',
+        scrollCount: 'session_metrics.scroll_count',
+        touchCount: 'session_metrics.touch_count',
     },
     sessions: {
         anonymousHash: 'sessions.anonymous_hash',
@@ -335,7 +351,64 @@ describe('sessionEventRollupQueue', () => {
         });
     });
 
-    it('creates session metrics once while refreshing mutable context for every artifact', async () => {
+    const artifact = { endpointId: 'ep', id: 'artifact-first', s3ObjectKey: 'first.json.gz' };
+    const session = { id: 'session-1', projectId: 'project-1', status: 'processing' };
+
+    it('uses database defaults returned on first insert and the same narrow projection for each read', async () => {
+        selectResults.push([artifact], [{ session, metrics: null }]);
+        const created = { sessionId: session.id, eventsSizeBytes: 0, apiTotalCount: 0 };
+        returningMetricsMock.mockResolvedValueOnce([created]);
+        expect(await processSessionEventRollupBatch(session.id)).toEqual({ processed: 1, hasMore: false });
+        expect(insertValuesMock).toHaveBeenCalledWith({ sessionId: session.id });
+        expect(selectProjectionArgs).toHaveLength(2);
+        expect(returningMetricsMock).toHaveBeenCalledWith(selectProjectionArgs[1].metrics);
+        expect(Object.keys(selectProjectionArgs[1].metrics).sort()).toEqual([
+            'apiAvgResponseMs', 'apiErrorCount', 'apiSuccessCount', 'apiTotalCount', 'customEventCount',
+            'deadTapCount', 'errorCount', 'eventsSizeBytes', 'gestureCount', 'inputCount', 'rageTapCount',
+            'screensVisited', 'scrollCount', 'sessionId', 'touchCount',
+        ]);
+        expect(processEventsArtifactMock).toHaveBeenCalledWith(
+            expect.anything(), session, created, session.projectId,
+            expect.any(Buffer), expect.anything(), expect.anything(),
+        );
+    });
+
+    it('reads the winning metrics and session after losing a concurrent insert', async () => {
+        const winner = { ...session, userDisplayId: 'another-writer' };
+        const metrics = { sessionId: session.id, eventsSizeBytes: 928, touchCount: 7 };
+        selectResults.push([artifact], [{ session, metrics: null }], [{ session: winner, metrics }]);
+        returningMetricsMock.mockResolvedValueOnce([]);
+        await processSessionEventRollupBatch(session.id);
+        expect(insertValuesMock).toHaveBeenCalledTimes(1);
+        expect(processEventsArtifactMock).toHaveBeenCalledWith(
+            expect.anything(), winner, metrics, session.projectId,
+            expect.any(Buffer), expect.anything(), expect.anything(),
+        );
+    });
+
+    it('retries before download or commit if no metrics are visible after a conflict', async () => {
+        selectResults.push([artifact], [{ session, metrics: null }], [{ session, metrics: null }]);
+        returningMetricsMock.mockResolvedValueOnce([]);
+        await expect(processSessionEventRollupBatch(session.id)).rejects.toThrow('Session metrics missing');
+        expect(downloadFromS3ForArtifactMock).not.toHaveBeenCalled();
+        expect(updateSetMock).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('honors immutability during recovery, including a concurrent close (%s)', async closedDuringInsert => {
+        const closed = { session: { ...session, status: 'deleted' }, metrics: null };
+        selectResults.push([artifact]);
+        if (closedDuringInsert) {
+            selectResults.push([{ session, metrics: null }]);
+            returningMetricsMock.mockResolvedValueOnce([]);
+        }
+        selectResults.push([closed]);
+        expect(await processSessionEventRollupBatch(session.id, 1, true)).toEqual({ processed: 0, hasMore: false });
+        expect(insertValuesMock).toHaveBeenCalledTimes(closedDuringInsert ? 1 : 0);
+        expect(processEventsArtifactMock).not.toHaveBeenCalled();
+        expect(downloadFromS3ForArtifactMock).not.toHaveBeenCalled();
+    });
+
+    it('avoids redundant metrics inserts while refreshing mutable context for every artifact', async () => {
         selectResults.push([
             { endpointId: 'endpoint-1', id: 'artifact-1', s3ObjectKey: 'artifact-1.json.gz' },
             { endpointId: 'endpoint-1', id: 'artifact-2', s3ObjectKey: 'artifact-2.json.gz' },
@@ -352,7 +425,7 @@ describe('sessionEventRollupQueue', () => {
         const result = await processSessionEventRollupBatch('session-1', 2);
 
         expect(result).toEqual({ hasMore: false, processed: 2 });
-        expect(insertValuesMock).toHaveBeenCalledTimes(1);
+        expect(insertValuesMock).not.toHaveBeenCalled();
         expect(processEventsArtifactMock).toHaveBeenCalledTimes(2);
         const processCalls = processEventsArtifactMock.mock.calls as unknown as any[][];
         expect(processCalls[1]?.[1]).toEqual(
