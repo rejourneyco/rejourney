@@ -82,7 +82,7 @@ const RELATIVE_TIME_FIELD_RE = /(duration|elapsed|offset|latency|timeout|interva
 const EPOCH_MS_FIELD_RE = /(?:^|[_-])(?:timestamp|time|date)s?(?:ms)?$|(?:^|[_-])(?:started|ended|created|updated|saved|captured|observed|reported|occurred|detected|received|sent|firstseen|lastseen|lastoccurred)at(?:ms)?$/i;
 const MIN_EPOCH_MS = 10_000_000_000;
 const NATIVE_CLOCK_SCAN_MIN_BYTES = 32 * 1024;
-const NATIVE_COMPRESSED_EVENT_VERIFY_MIN_BYTES = 1024;
+const NATIVE_COMPRESSED_VERIFY_MIN_BYTES = 1024;
 const NATIVE_JSON_OUTPUT_LIMIT = 256 * 1024 * 1024;
 const gunzipAsync = promisify(gunzip);
 const gzipAsync = promisify(gzip);
@@ -299,12 +299,11 @@ async function normalizeStoredPayload(params: ClockNormalizationInput, inspectFo
     let raw: Buffer | undefined;
     let mayHaveFutureTimestamp = true;
     const largeArtifact = Math.max(data.length, expandedSizeHint) >= NATIVE_CLOCK_SCAN_MIN_BYTES;
-    // Compressed event batches benefit from a single native task even when
-    // the expanded JSON is small. Noncanonical events still use the JS parser.
-    const smallCompressedEvents = compressed && inspectFor === 'events'
-        && expandedSizeHint >= NATIVE_COMPRESSED_EVENT_VERIFY_MIN_BYTES
-        && process.env.RJ_NATIVE_SMALL_COMPRESSED_EVENT_VERIFY !== 'false';
-    if (largeArtifact || smallCompressedEvents) {
+    // A single native task can inflate and verify small canonical batches.
+    const smallCompressedBatch = compressed && expandedSizeHint >= NATIVE_COMPRESSED_VERIFY_MIN_BYTES
+        && ((inspectFor === 'events' && process.env.RJ_NATIVE_SMALL_COMPRESSED_EVENT_VERIFY !== 'false')
+            || (inspectFor === 'rrweb' && process.env.RJ_NATIVE_SMALL_COMPRESSED_RRWEB_VERIFY !== 'false'));
+    if (largeArtifact || smallCompressedBatch) {
         const threshold = serverNow.getTime() + MAX_FUTURE_CLIENT_CLOCK_SKEW_MS;
         const safeToSkipCorrection = Boolean(inspectFor)
             && !extractSessionClockMetadata(params.session)?.clamped
