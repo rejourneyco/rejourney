@@ -14,11 +14,10 @@ import {
 import { generateS3Key, getEndpointForSession } from '../db/s3.js';
 import { apiKeyAuth, requireScope, asyncHandler, ApiError } from '../middleware/index.js';
 import {
-    ingestBatchDeviceRateLimiter,
+    ingestBatchPresignRateLimiter,
     ingestBatchCompleteProjectRateLimiter,
-    ingestBatchProjectRateLimiter,
     ingestSegmentProjectRateLimiter,
-    ingestSegmentDeviceRateLimiter,
+    ingestSegmentPresignRateLimiter,
 } from '../middleware/rateLimit.js';
 import { updateDeviceUsage } from '../services/recording.js';
 import {
@@ -212,8 +211,7 @@ router.post(
     '/presign',
     apiKeyAuth,
     requireScope('ingest'),
-    ingestBatchProjectRateLimiter,
-    ingestBatchDeviceRateLimiter,
+    ingestBatchPresignRateLimiter,
     asyncHandler(async (req, res) => {
         const data = req.body;
         const projectId = req.project!.id;
@@ -522,8 +520,7 @@ router.post(
     '/rrweb/presign',
     apiKeyAuth,
     requireScope('ingest'),
-    ingestSegmentProjectRateLimiter,
-    ingestSegmentDeviceRateLimiter,
+    ingestSegmentPresignRateLimiter,
     asyncHandler(async (req, res) => {
         const data = req.body;
         const projectId = req.project!.id;
@@ -660,7 +657,7 @@ router.post(
             return;
         }
 
-        let { session, created: isNewSession } = await ensureIngestSession(projectId, data.sessionId, req, {
+        const { session: initialSession, created: isNewSession } = await ensureIngestSession(projectId, data.sessionId, req, {
             platform: 'web',
             deviceModel: data.deviceModel || 'browser',
             appVersion: data.appVersion,
@@ -678,10 +675,9 @@ router.post(
         const rawStartTimeInt = Math.floor(Number(data.startTime));
         const rawEndTimeInt = data.endTime ? Math.floor(Number(data.endTime)) : rawStartTimeInt;
         const serverNow = new Date();
-        const backfilledSession = await maybeBackfillSessionStartedAt(session.id, rawStartTimeInt, session, serverNow);
-        if (backfilledSession) {
-            session = backfilledSession;
-        }
+        const session = await maybeBackfillSessionStartedAt(
+            initialSession.id, rawStartTimeInt, initialSession, serverNow,
+        ) ?? initialSession;
         const normalizedTiming = normalizeArtifactTimeRangeForSession({
             session,
             serverNow,
@@ -921,8 +917,7 @@ router.post(
     '/segment/presign',
     apiKeyAuth,
     requireScope('ingest'),
-    ingestSegmentProjectRateLimiter,
-    ingestSegmentDeviceRateLimiter,
+    ingestSegmentPresignRateLimiter,
     asyncHandler(async (req, res) => {
         const data = req.body;
         const projectId = req.project!.id;
@@ -1041,7 +1036,7 @@ router.post(
             : await resolveReplayBillingGate(teamId);
 
         // Pass the already-fetched session so ensureIngestSession skips its own SELECT.
-        let { session, created: isNewSession } = await ensureIngestSession(projectId, data.sessionId, req, {
+        const { session: initialSession, created: isNewSession } = await ensureIngestSession(projectId, data.sessionId, req, {
             platform: data.platform,
             deviceModel: data.deviceModel,
             appVersion: data.appVersion,
@@ -1056,10 +1051,9 @@ router.post(
         const serverNow = new Date();
         // Pass the session we already have so maybeBackfillSessionStartedAt skips its SELECT
         // when the timestamp is already correct (the common case).
-        const backfilledSession = await maybeBackfillSessionStartedAt(session.id, rawStartTimeInt, session, serverNow);
-        if (backfilledSession) {
-            session = backfilledSession;
-        }
+        const session = await maybeBackfillSessionStartedAt(
+            initialSession.id, rawStartTimeInt, initialSession, serverNow,
+        ) ?? initialSession;
         const normalizedTiming = normalizeArtifactTimeRangeForSession({
             session,
             serverNow,

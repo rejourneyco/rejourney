@@ -6,7 +6,7 @@
 
 import { Request, Response, NextFunction } from 'express';
 import { createHash } from 'crypto';
-import { checkRateLimitStrict, isRedisConnected, getRedis, getRedisDiagnosticsForLog } from '../db/redis.js';
+import { checkPresignLimitsWithClient, checkRateLimitStrict, isRedisConnected, getRedis, getRedisDiagnosticsForLog } from '../db/redis.js';
 import { rateLimits } from '../config.js';
 import { logger } from '../logger.js';
 import {
@@ -92,7 +92,11 @@ export function resetInMemoryRateLimitFallbacksForTests(): void {
 /**
  * Create a rate limiter middleware
  */
-export function rateLimit(options: RateLimitOptions) {
+type PresignDeviceLimit = Pick<RateLimitOptions, 'windowMs' | 'max' | 'message'> & {
+    keyGenerator: (req: Request) => string;
+};
+
+export function rateLimit(options: RateLimitOptions, device?: PresignDeviceLimit) {
     const { windowMs, max, keyGenerator, failOpen = false, redisUnavailableFallback = false, message } = options;
 
     return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -183,27 +187,38 @@ export function rateLimit(options: RateLimitOptions) {
         }
 
         try {
-            const result = options.countAdmissionsOnly
-                ? await checkRateLimitStrict(key, windowMs, max, 'admissions')
-                : await checkRateLimitStrict(key, windowMs, max);
+            const secondary = device ? { ...device, key: device.keyGenerator(req) } : undefined;
+            if (secondary && !secondary.key) throw new Error('Missing device rate limit key');
+            const result = secondary
+                ? await checkPresignLimitsWithClient(redisClient,
+                    { key, windowMs, max, countAdmissionsOnly: options.countAdmissionsOnly },
+                    secondary)
+                : options.countAdmissionsOnly
+                    ? await checkRateLimitStrict(key, windowMs, max, 'admissions')
+                    : await checkRateLimitStrict(key, windowMs, max);
 
-            // Set rate limit headers
-            res.set('X-RateLimit-Limit', String(max));
+            // A successful project check used to pass control to the device
+            // middleware, which supplied the final headers and denial reason.
+            const applied = secondary && 'projectDenied' in result && !result.projectDenied
+                ? secondary : { key, max, windowMs, message };
+            const appliedKey = applied.key;
+
+            res.set('X-RateLimit-Limit', String(applied.max));
             res.set('X-RateLimit-Remaining', String(result.remaining));
             res.set('X-RateLimit-Reset', String(Math.ceil(result.resetAt / 1000)));
 
             if (!result.allowed) {
                 const signedOrIngestKey =
-                    key.startsWith('rate:ingest:') || key.startsWith('rate:signed:');
+                    appliedKey.startsWith('rate:ingest:') || appliedKey.startsWith('rate:signed:');
                 if (signedOrIngestKey) {
                     logger.warn(
                         {
                             event: 'ingest.rate_limit_429',
-                            rateLimitKey: key,
+                            rateLimitKey: appliedKey,
                             path: req.path,
                             projectId: req.project?.id,
-                            max,
-                            windowMs,
+                            max: applied.max,
+                            windowMs: applied.windowMs,
                             retryAfterSec: Math.ceil((result.resetAt - Date.now()) / 1000),
                             ...getRedisDiagnosticsForLog(),
                         },
@@ -212,7 +227,7 @@ export function rateLimit(options: RateLimitOptions) {
                 }
                 res.status(429).json({
                     error: 'Too Many Requests',
-                    message: message || 'Rate limit exceeded. Please try again later.',
+                    message: applied.message || 'Rate limit exceeded. Please try again later.',
                     retryAfter: Math.ceil((result.resetAt - Date.now()) / 1000),
                 });
                 return;
@@ -316,13 +331,14 @@ export const ingestAuthProjectRateLimiter = rateLimit({
     message: 'Device ingest auth rate limit exceeded for this project.',
 });
 
-export const ingestBatchProjectRateLimiter = rateLimit({
+const batchProjectLimit = {
     ...rateLimits.ingest.perProjectBatch,
     countAdmissionsOnly: true,
     keyGenerator: scopeRateLimitKey('batch-ingest', buildIngestProjectRateLimitKey),
     failOpen: false,
     message: 'Batch ingest rate limit exceeded for this project.',
-});
+};
+export const ingestBatchProjectRateLimiter = rateLimit(batchProjectLimit);
 
 // A successful batch requires both a presign and a completion. A burst of
 // presigns must not block acknowledgements and cause clients to upload again.
@@ -334,12 +350,13 @@ export const ingestBatchCompleteProjectRateLimiter = rateLimit({
     message: 'Batch completion rate limit exceeded for this project.',
 });
 
-export const ingestSegmentProjectRateLimiter = rateLimit({
+const segmentProjectLimit = {
     ...rateLimits.ingest.perProjectSegment,
     keyGenerator: scopeRateLimitKey('segment-ingest', buildIngestProjectRateLimitKey),
     failOpen: false,
     message: 'Replay ingest rate limit exceeded for this project.',
-});
+};
+export const ingestSegmentProjectRateLimiter = rateLimit(segmentProjectLimit);
 
 export const ingestLifecycleProjectRateLimiter = rateLimit({
     ...rateLimits.ingest.perProjectLifecycle,
@@ -364,17 +381,15 @@ export const ingestDeviceAuthRateLimiter = rateLimit({
     message: 'Device ingest auth rate limit exceeded.',
 });
 
-export const ingestBatchDeviceRateLimiter = rateLimit({
+export const ingestBatchPresignRateLimiter = rateLimit(batchProjectLimit, {
     ...rateLimits.ingest.perDeviceBatch,
     keyGenerator: scopeRateLimitKey('batch-presign', buildIngestDeviceRateLimitKey),
-    failOpen: false,
     message: 'Ingest batch rate limit exceeded for this device.',
 });
 
-export const ingestSegmentDeviceRateLimiter = rateLimit({
+export const ingestSegmentPresignRateLimiter = rateLimit(segmentProjectLimit, {
     ...rateLimits.ingest.perDeviceSegment,
     keyGenerator: scopeRateLimitKey('segment-presign', buildIngestDeviceRateLimitKey),
-    failOpen: false,
     message: 'Ingest segment rate limit exceeded for this device.',
 });
 
