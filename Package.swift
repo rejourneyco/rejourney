@@ -14,9 +14,13 @@ let package = Package(
         )
     ],
     targets: [
+        .binaryTarget(
+            name: "RejourneyRustGzip",
+            path: "packages/ios/Native/RejourneyRustGzip.xcframework"
+        ),
         .target(
             name: "Rejourney",
-            dependencies: ["RejourneySignalSupport"],
+            dependencies: ["RejourneySignalSupport", "RejourneyRustGzip"],
             path: "packages/ios/Sources/Rejourney",
             resources: [
                 .process("Resources/PrivacyInfo.xcprivacy")
@@ -32,7 +36,7 @@ let package = Package(
         ),
         .testTarget(
             name: "RejourneyTests",
-            dependencies: ["Rejourney"],
+            dependencies: ["Rejourney", "RejourneyRustGzip"],
             path: "packages/ios/Tests/RejourneyTests"
         )
     ],

@@ -1,0 +1,4 @@
+module RejourneyRustGzip {
+    header "RejourneyRustGzip.h"
+    export *
+}

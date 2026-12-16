@@ -16,10 +16,22 @@
 
 import Foundation
 import zlib
+import RejourneyRustGzip
 
 extension Data {
     /// Compress data using gzip
     func gzipCompress() -> Data? {
+        // On small payloads, the platform compressor has comparable cost.
+        if count >= 8 * 1024 {
+            let encoded = withUnsafeBytes { bytes in
+                rejourney_rust_gzip(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+            }
+            if let address = encoded.data {
+                return Data(bytesNoCopy: address, count: encoded.len, deallocator: .custom { address, length in
+                    rejourney_rust_gzip_free(address.assumingMemoryBound(to: UInt8.self), length)
+                })
+            }
+        }
         return self.withUnsafeBytes { (sourceBytes: UnsafeRawBufferPointer) -> Data? in
             var stream = z_stream()
             stream.next_in = UnsafeMutablePointer<Bytef>(mutating: sourceBytes.bindMemory(to: Bytef.self).baseAddress)
