@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db, projects, recordingArtifacts, sessionMetrics, sessions } from '../db/client.js';
 import { logger } from '../logger.js';
 import { updateDeviceUsage } from './recording.js';
@@ -437,7 +437,7 @@ export async function reconcileSessionState(sessionId: string, now = new Date())
     };
 }
 
-export async function reconcileDueSessions(batchSize = 500, maxBatches = 20): Promise<number> {
+export async function reconcileDueSessions(batchSize = 500, maxBatches = 20, signal?: AbortSignal): Promise<number> {
     const now = new Date();
     // Activity idleness absorbs the throttled touch writes; the ready-artifact
     // age below is unrelated to them and keeps the plain live-ingest window.
@@ -445,12 +445,17 @@ export async function reconcileDueSessions(batchSize = 500, maxBatches = 20): Pr
     const readyArtifactCutoff = new Date(now.getTime() - SESSION_LIVE_INGEST_WINDOW_MS);
     let processed = 0;
 
-    for (let batch = 0; batch < maxBatches; batch += 1) {
+    // The worker takes two batches. Sorting the whole backlog for each one
+    // can read gigabytes twice. Keep only the first two batches of IDs, then
+    // re-run every predicate against those IDs under a fresh statement snapshot.
+    const canPrefetch = maxBatches === 2 && batchSize > 0 && batchSize <= 500;
+    const findDue = async (limit: number, candidates?: string[]) => {
         const result = await db.execute(sql`
             select s.id
             from ${sessions} s
             left join ${projects} p on p.id = s.project_id
             where s.status in ('processing', 'pending')
+            ${candidates ? sql`and ${inArray(sql`s.id`, candidates)}` : sql.empty()}
             and (
                 (
                     s.last_ingest_activity_at <= ${cutoff}
@@ -540,17 +545,32 @@ export async function reconcileDueSessions(batchSize = 500, maxBatches = 20): Pr
                 )
             )
             order by coalesce(s.last_ingest_activity_at, s.started_at) asc, s.id asc
-            limit ${batchSize}
+            limit ${limit}
         `);
-        const rows = (result as any).rows as Array<{ id: string }> | undefined;
-        const list = rows ?? [];
+        return result.rows as Array<{ id: string }>;
+    };
+
+    let candidates: string[] | undefined;
+    for (let batch = 0; batch < maxBatches; batch += 1) {
+        if (signal?.aborted) break;
+        const prefetch = canPrefetch && batch === 0;
+        const limit = prefetch ? 2 * batchSize : batchSize;
+        let rows = await findDue(limit, candidates);
+        // A concurrent change can leave fewer than a batch eligible. Fill
+        // from a fresh search, without processing any stale IDs.
+        if (candidates && rows.length < batchSize && !signal?.aborted) {
+            rows = await findDue(batchSize);
+        }
+        // Include the first batch too. Unfinished sessions still take priority.
+        if (prefetch && rows.length === limit) candidates = rows.map(row => row.id);
+        const list = rows.slice(0, batchSize);
         if (list.length === 0) break;
 
         for (const row of list) {
+            if (signal?.aborted) return processed;
             await reconcileSessionState(row.id);
+            processed++;
         }
-
-        processed += list.length;
         if (list.length < batchSize) break;
     }
 
@@ -668,7 +688,7 @@ export async function backfillArtifactDrivenLifecycleState(): Promise<void> {
     `);
 
     let processed = 0;
-    while (true) {
+    for (;;) {
         const batchCount = await reconcileDueSessions(5000);
         processed += batchCount;
         if (batchCount < 5000) break;
@@ -679,7 +699,7 @@ export async function backfillArtifactDrivenLifecycleState(): Promise<void> {
 
 export async function backfillSessionReconciliationState(): Promise<void> {
     let processed = 0;
-    while (true) {
+    for (;;) {
         const batchCount = await reconcileDueSessions(500, 20);
         processed += batchCount;
         if (batchCount === 0) break;
