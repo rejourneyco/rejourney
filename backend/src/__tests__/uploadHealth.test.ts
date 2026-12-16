@@ -25,7 +25,7 @@ describe('upload health dependencies', () => {
         pingMock.mockResolvedValue('PONG');
     });
 
-    it('checks Postgres through the self-releasing pool query path and then Redis', async () => {
+    it('checks Postgres through the self-releasing pool query path alongside Redis', async () => {
         await expect(checkUploadDependencies()).resolves.toBeUndefined();
 
         expect(poolQueryMock).toHaveBeenCalledWith('SELECT 1');
@@ -36,7 +36,49 @@ describe('upload health dependencies', () => {
         poolQueryMock.mockRejectedValue(new Error('database unavailable'));
 
         await expect(checkUploadDependencies()).rejects.toThrow('database unavailable');
-        expect(pingMock).not.toHaveBeenCalled();
+        expect(pingMock).toHaveBeenCalledOnce();
+    });
+
+    it('requires a Redis acknowledgement for upload readiness', async () => {
+        pingMock.mockResolvedValueOnce('unexpected');
+        await expect(checkUploadDependencies()).rejects.toThrow('Redis');
+        pingMock.mockRejectedValueOnce(new Error('offline'));
+        await expect(checkUploadDependencies()).rejects.toThrow('offline');
+    });
+
+    it('fits two slow healthy reads into a four-second Kubernetes probe', async () => {
+        vi.useFakeTimers();
+        try {
+            poolQueryMock.mockImplementationOnce(() => new Promise(resolve =>
+                setTimeout(() => resolve({ rows: [] }), 2600)));
+            pingMock.mockImplementationOnce(() => new Promise(resolve =>
+                setTimeout(() => resolve('PONG'), 2000)));
+            const probes = Promise.all(Array.from({ length: 12 }, () => checkUploadDependencies()));
+            await vi.advanceTimersByTimeAsync(2600);
+            await probes;
+            expect(poolQueryMock).toHaveBeenCalledOnce();
+            expect(pingMock).toHaveBeenCalledOnce();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('bounds a stuck pool checkout and rechecks on recovery', async () => {
+        vi.useFakeTimers();
+        try {
+            poolQueryMock.mockImplementationOnce(() => new Promise(resolve =>
+                setTimeout(() => resolve({ rows: [] }), 15000)));
+            const timeout = expect(checkUploadDependencies()).rejects.toThrow('database readiness probe timed out');
+            await vi.advanceTimersByTimeAsync(3500);
+            await timeout;
+            await expect(checkUploadDependencies()).rejects.toThrow('timed out');
+            expect(poolQueryMock).toHaveBeenCalledOnce();
+            await vi.advanceTimersByTimeAsync(11500);
+            await expect(checkUploadDependencies()).resolves.toBeUndefined();
+            expect(poolQueryMock).toHaveBeenCalledTimes(2);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('keeps local probes role-correct and never probes one-shot schema jobs', () => {

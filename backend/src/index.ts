@@ -21,6 +21,7 @@ import { config, isDevelopment } from './config.js';
 import { logger } from './logger.js';
 import { getSafeRequestLogPath, serializeRequestForLogs } from './utils/httpLogging.js';
 import pg from 'pg';
+import { createApiReadiness } from './services/apiReadiness.js';
 import { pool } from './db/client.js';
 import { flushDeviceUsageDailyRollups } from './services/clickhouseProductRollupsSink.js';
 import { getRedis, getRedisDiagnosticsForLog, closeRedis, initRedis } from './db/redis.js';
@@ -245,76 +246,57 @@ app.get('/health/queue', async (_req, res) => {
     }
 });
 
-/**
- * Readiness probe - indicates the service can handle requests
- * Kubernetes uses this to know when to route traffic to the container
- * Checks all critical dependencies: database, Redis, and S3
- */
+const checkApiReadiness = createApiReadiness({
+    async database() {
+        // A dedicated, time-bounded connection keeps probe traffic out of
+        // the application pool even when callers are waiting for a slot.
+        const client = new pg.Client({
+            connectionString: config.DATABASE_URL,
+            connectionTimeoutMillis: 2000,
+            query_timeout: 3000,
+        });
+        try {
+            await client.connect();
+            await client.query('SELECT 1');
+            return true;
+        } finally {
+            await client.end().catch(() => {});
+        }
+    },
+    async redis() {
+        return await getRedis().ping() === 'PONG';
+    },
+    async s3() {
+        const { checkS3Connection } = await import('./db/s3.js');
+        const healthy = await checkS3Connection();
+        if (!healthy) logger.warn('S3 health check returned unhealthy');
+        return healthy;
+    },
+}, (dependency, error) => {
+    if (dependency === 'redis') {
+        logger.warn({ error, event: 'api.health_ready_redis_failed', ...getRedisDiagnosticsForLog() },
+            'Redis health check failed');
+    } else if (dependency === 'database') {
+        logger.warn({ error }, 'Database health check failed');
+    } else {
+        logger.warn({ error }, 'S3 health check failed (non-critical)');
+    }
+});
+
 app.get('/health/ready', async (_req, res) => {
-    if (isShuttingDown) {
+    const checks = isShuttingDown ? undefined : await checkApiReadiness();
+    // A termination signal can arrive during the network round trips.
+    if (!checks || isShuttingDown) {
         res.status(503).json({
             status: 'draining',
-            checks: {
-                shutdown: true,
-            },
+            checks: { shutdown: true },
             timestamp: new Date().toISOString(),
         });
         return;
     }
-
-    const checks: Record<string, boolean | string> = {};
-    let allHealthy = true;
-
-    // Check database using a fresh Client (NOT the main pool) so a hung connect
-    // can never exhaust pool slots. connectionTimeoutMillis kills it at the TCP
-    // level so there is no leaked background promise.
-    try {
-        const healthClient = new pg.Client({
-            connectionString: config.DATABASE_URL,
-            connectionTimeoutMillis: 2000,
-        });
-        await healthClient.connect();
-        try { await healthClient.query('SELECT 1'); } finally { await healthClient.end().catch(() => {}); }
-        checks.database = true;
-    } catch (error) {
-        checks.database = false;
-        allHealthy = false;
-        logger.warn({ error }, 'Database health check failed');
-    }
-
-    // Check Redis — ioredis call_timeout cuts it at the client level, no leaked promise
-    try {
-        await getRedis().ping();
-        checks.redis = true;
-    } catch (error) {
-        checks.redis = false;
-        allHealthy = false;
-        logger.warn(
-            {
-                error,
-                event: 'api.health_ready_redis_failed',
-                ...getRedisDiagnosticsForLog(),
-            },
-            'api.health_ready_redis_failed',
-        );
-    }
-
-    // Check S3 (optional, don't fail readiness if S3 check fails)
-    try {
-        const { checkS3Connection } = await import('./db/s3.js');
-        const s3Healthy = await checkS3Connection();
-        checks.s3 = s3Healthy;
-        if (!s3Healthy) {
-            logger.warn('S3 health check returned unhealthy');
-        }
-    } catch (error) {
-        checks.s3 = 'unknown';
-        logger.warn({ error }, 'S3 health check failed (non-critical)');
-    }
-
-    const status = allHealthy ? 'ready' : 'degraded';
+    const allHealthy = checks.database && checks.redis;
     res.status(allHealthy ? 200 : 503).json({
-        status,
+        status: allHealthy ? 'ready' : 'degraded',
         checks,
         timestamp: new Date().toISOString(),
     });
