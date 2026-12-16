@@ -8,6 +8,7 @@
 import { readSeries } from '../services/dashboardSeries.js';
 import { calendarDateKeys, trendCalendarStart, snapshotSuffix } from '../utils/rollupCalendar.js';
 import { readActivitySnapshots } from '../services/activitySnapshots.js';
+import { projectActivityThrough } from '../services/projectActivityThrough.js';
 import { Router } from 'express';
 import { createSingleFlight } from '../utils/asyncWork.js';
 import { mapWithConcurrency } from '../utils/mapWithConcurrency.js';
@@ -348,26 +349,16 @@ function getHeatmapMinVisits(sessionCount: number, isRealtime = false): number {
     return 1;
 }
 
-// Helper to verify project access
-async function verifyProjectAccess(projectId: string, userId: string): Promise<boolean> {
+// Keep the membership check ahead of any project or cache read. The same
+// lookup provides the lower calendar bound for a single project's trends.
+async function readAccessibleProject(projectId: string, userId: string) {
     const [project] = await db
-        .select({ teamId: projects.teamId })
+        .select({ createdDate: sql<string>`${projects.createdAt}::date::text` })
         .from(projects)
-        .where(eq(projects.id, projectId))
+        .innerJoin(teamMembers, eq(teamMembers.teamId, projects.teamId))
+        .where(and(eq(projects.id, projectId), eq(teamMembers.userId, userId)))
         .limit(1);
-
-    if (!project) return false;
-
-    const [membership] = await db
-        .select({ id: teamMembers.id })
-        .from(teamMembers)
-        .where(and(
-            eq(teamMembers.teamId, project.teamId),
-            eq(teamMembers.userId, userId)
-        ))
-        .limit(1);
-
-    return !!membership;
+    return project;
 }
 
 // Helper to get accessible project IDs
@@ -412,7 +403,7 @@ router.get(
             return;
         }
 
-        if (projectId && !(await verifyProjectAccess(projectId as string, req.user!.id))) {
+        if (projectId && !(await readAccessibleProject(projectId as string, req.user!.id))) {
             throw ApiError.forbidden('Access denied');
         }
 
@@ -860,7 +851,7 @@ router.get(
             return;
         }
 
-        if (projectId && !(await verifyProjectAccess(projectId as string, req.user!.id))) {
+        if (projectId && !(await readAccessibleProject(projectId as string, req.user!.id))) {
             throw ApiError.forbidden('Access denied');
         }
 
@@ -1174,7 +1165,7 @@ router.get(
             return;
         }
 
-        if (projectId && !(await verifyProjectAccess(projectId as string, req.user!.id))) {
+        if (projectId && !(await readAccessibleProject(projectId as string, req.user!.id))) {
             throw ApiError.forbidden('Access denied');
         }
 
@@ -1288,10 +1279,10 @@ router.get(
             || !['mobile', 'web', 'ios', 'android'].includes(platform)) {
             throw ApiError.badRequest('A project and platform are required');
         }
-        if (!(await verifyProjectAccess(projectId, req.user!.id))) {
+        if (!(await readAccessibleProject(projectId, req.user!.id))) {
             throw ApiError.forbidden('Access denied');
         }
-        const through = await getLastRolledUpDate();
+        const through = await projectActivityThrough(projectId, platform, await getLastRolledUpDate());
         const snapshots = await readActivitySnapshots([projectId], platform, undefined, through);
         const start = snapshotSuffix(new Set(snapshots.keys()), through);
         const daily = start ? [...snapshots.entries()]
@@ -1327,7 +1318,8 @@ router.get(
             return;
         }
 
-        if (projectId && !(await verifyProjectAccess(projectId as string, req.user!.id))) {
+        const project = projectId ? await readAccessibleProject(projectId as string, req.user!.id) : undefined;
+        if (projectId && !project) {
             throw ApiError.forbidden('Access denied');
         }
 
@@ -1336,11 +1328,14 @@ router.get(
             ? req.query.platform
             : undefined;
 
-        const lastRolledUpDate = await getLastRolledUpDate();
+        const sharedThrough = await getLastRolledUpDate();
         const allTime = normalizedTimeRange === 'all';
         const generalView = allTime && !!normalizedPlatform && req.query.view === 'general';
-        const cacheKey = `insights:trends:${productRollupSourceKey()}:${projectIds.sort().join(',')}:${normalizedTimeRange || '30d'}:${normalizedPlatform || 'all'}:v9-person:through:${lastRolledUpDate}${generalView ? ':general' : ''}`;
-        const created = allTime ? (await db.select({
+        const lastRolledUpDate = generalView && normalizedPlatform && typeof projectId === 'string' && projectId
+            ? await projectActivityThrough(projectId, normalizedPlatform, sharedThrough)
+            : sharedThrough;
+        const cacheKey = `insights:trends:${productRollupSourceKey()}:${projectIds.sort().join(',')}:${normalizedTimeRange || '30d'}:${normalizedPlatform || 'all'}:v9-person:through:${lastRolledUpDate}${generalView ? ':general' : ''}${lastRolledUpDate !== sharedThrough ? ':snapshot' : ''}`;
+        const created = allTime ? project?.createdDate ?? (await db.select({
             date: sql<string>`min(${projects.createdAt})::date::text`,
         }).from(projects).where(inArray(projects.id, projectIds)))[0]?.date : undefined;
         const payload = await readSeries(req, cacheKey, allTime, async () => {
