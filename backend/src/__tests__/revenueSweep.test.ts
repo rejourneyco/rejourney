@@ -18,7 +18,7 @@ it('refreshes changed sessions without dashboard traffic, double counting, or im
     const pg = await createPgliteHarness({ tables: 'all' });
     state.harness = pg;
     try {
-        const { sweepRecentRevenue } = await import('../services/revenueSources.js');
+        const { sweepRecentRevenue, refreshRecentCustomEventRevenue } = await import('../services/revenueSources.js');
         const { teamA, teamB } = pg.seed;
         for (const team of [teamA, teamB]) {
             await pg.client.query('INSERT INTO project_revenue_source_settings(project_id,active_provider) VALUES ($1,$2)',
@@ -34,12 +34,32 @@ it('refreshes changed sessions without dashboard traffic, double counting, or im
                 { name: 'refund', properties: { transaction_id: 'refund1', price: 2 } },
             ]), team.sessionIds[0]]);
         }
+        // Delayed files can land long after the session began. Test both
+        // supported event representations, plus a session outside the window.
+        await pg.client.query(`UPDATE sessions SET started_at=now()-interval '12 hours', updated_at=now(),
+            events=$1::jsonb WHERE id=$2`, [JSON.stringify([
+            { type: 'purchase', properties: { transaction_id: 'late', price: 4.25 } },
+        ]), teamA.sessionIds[1]]);
+        await pg.client.query(`UPDATE sessions SET started_at=now()-interval '8 days', updated_at=now(),
+            events=$1::jsonb WHERE id=$2`, [JSON.stringify([
+            { name: 'purchase', properties: { transaction_id: 'historical', price: 8 } },
+        ]), teamA.sessionIds[2]]);
         await sweepRecentRevenue();
         await sweepRecentRevenue();
-        const totals = await pg.client.query('SELECT project_id, net_amount_cents, transaction_count, refund_count FROM project_revenue_daily');
-        expect(totals.rows).toEqual([{ project_id: teamA.projectId, net_amount_cents: 1050, transaction_count: 1, refund_count: 1 }]);
+        const totals = await pg.client.query('SELECT project_id, sum(net_amount_cents)::int AS net_amount_cents, sum(transaction_count)::int AS transaction_count, sum(refund_count)::int AS refund_count FROM project_revenue_daily GROUP BY project_id');
+        expect(totals.rows).toEqual([{ project_id: teamA.projectId, net_amount_cents: 1475, transaction_count: 2, refund_count: 1 }]);
         const payments = await pg.client.query('SELECT id FROM revenue_provider_transactions');
-        expect(payments.rows).toHaveLength(2);
+        expect(payments.rows).toHaveLength(3);
+
+        await pg.client.query(`UPDATE sessions SET started_at=now()-interval '9 hours', updated_at=now()-interval '1 hour',
+            events=$1::jsonb WHERE id=$2`, [JSON.stringify([
+            { name: 'purchase', properties: { transaction_id: 'recovered', price: 3 } },
+        ]), teamA.sessionIds[2]]);
+        await sweepRecentRevenue();
+        expect((await pg.client.query('SELECT id FROM revenue_provider_transactions')).rows).toHaveLength(3);
+        expect(await refreshRecentCustomEventRevenue(teamA.projectId)).toBe(true);
+        expect(await refreshRecentCustomEventRevenue(teamA.projectId)).toBe(true);
+        expect((await pg.client.query('SELECT id FROM revenue_provider_transactions')).rows).toHaveLength(4);
     } finally {
         await pg.close();
     }

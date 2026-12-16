@@ -324,6 +324,16 @@ export const ingestBatchProjectRateLimiter = rateLimit({
     message: 'Batch ingest rate limit exceeded for this project.',
 });
 
+// A successful batch requires both a presign and a completion. A burst of
+// presigns must not block acknowledgements and cause clients to upload again.
+export const ingestBatchCompleteProjectRateLimiter = rateLimit({
+    ...rateLimits.ingest.perProjectBatch,
+    countAdmissionsOnly: true,
+    keyGenerator: scopeRateLimitKey('batch-complete', buildIngestProjectRateLimitKey),
+    failOpen: false,
+    message: 'Batch completion rate limit exceeded for this project.',
+});
+
 export const ingestSegmentProjectRateLimiter = rateLimit({
     ...rateLimits.ingest.perProjectSegment,
     keyGenerator: scopeRateLimitKey('segment-ingest', buildIngestProjectRateLimitKey),

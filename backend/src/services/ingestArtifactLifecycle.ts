@@ -139,7 +139,17 @@ async function ensureArtifactProcessingJob(artifact: any, projectId: string): Pr
         return { queued: false, alreadyCompleted: true };
     }
 
-    const enqueued = await enqueueArtifactJob(buildArtifactJobData(artifact, projectId));
+    let enqueued: boolean;
+    try {
+        enqueued = await enqueueArtifactJob(buildArtifactJobData(artifact, projectId));
+    } catch (err) {
+        // This event is already in object storage, with a committed 'uploaded'
+        // row for queueRecoverableArtifacts. Do not retry the PUT or exhaust the
+        // flush worker just because Redis temporarily cannot enqueue processing.
+        if (artifact.kind !== 'events' || artifact.status !== 'uploaded') throw err;
+        logger.warn({ err, artifactId: artifact.id, projectId }, 'artifact.stored_event_enqueue_deferred');
+        return { queued: false, alreadyCompleted: false };
+    }
 
     const isReplay = isReplayArtifactKind(artifact.kind);
     if (enqueued && isReplay) {
@@ -427,6 +437,8 @@ export async function markArtifactUploadStored(params: {
     contentType?: string | null;
     endpointId?: string | null;
     onlyIfPending?: boolean;
+    expectedObjectKey?: string;
+    expectedEndpointId?: string | null;
 }) {
     const artifactResult = await getArtifactWithSessionById(params.artifactId);
     if (!artifactResult) {
@@ -439,6 +451,13 @@ export async function markArtifactUploadStored(params: {
     }
 
     const { artifact, session } = artifactResult;
+    if (params.expectedObjectKey && (
+        params.expectedObjectKey !== artifact.s3ObjectKey
+        || (params.expectedEndpointId !== undefined && params.expectedEndpointId !== artifact.endpointId)
+        || isSessionIngestImmutable(session)
+    )) {
+        return { ignored: true, queued: false, alreadyCompleted: false };
+    }
     const uploadedAt = new Date();
     const nextStatus = artifact.status === 'ready' ? 'ready' : 'uploaded';
     const resolvedSizeBytes = params.sizeBytes ?? artifact.sizeBytes ?? artifact.declaredSizeBytes ?? null;
@@ -452,7 +471,14 @@ export async function markArtifactUploadStored(params: {
             uploadCompletedAt: artifact.uploadCompletedAt ?? uploadedAt,
         })
         .where(params.onlyIfPending
-            ? and(eq(recordingArtifacts.id, artifact.id), eq(recordingArtifacts.status, 'pending'))
+            ? and(
+                eq(recordingArtifacts.id, artifact.id),
+                eq(recordingArtifacts.status, 'pending'),
+                eq(recordingArtifacts.s3ObjectKey, artifact.s3ObjectKey),
+                artifact.endpointId == null
+                    ? isNull(recordingArtifacts.endpointId)
+                    : eq(recordingArtifacts.endpointId, artifact.endpointId),
+            )
             : eq(recordingArtifacts.id, artifact.id));
     if (params.onlyIfPending) {
         const [stored] = await update.returning({ id: recordingArtifacts.id });
@@ -684,16 +710,27 @@ export async function completeArtifactUpload(params: CompleteArtifactParams) {
     };
 }
 
+// Walk the partial uploaded index instead of checking the same first page
+// of live jobs throughout a backlog. Use database precision at the boundary.
+// Each worker can restart from the beginning, as the job ID is idempotent.
+let uploadedCursor: { createdAt: string; id: string } | null = null;
+
 export async function queueRecoverableArtifacts(limit = 100): Promise<number> {
     // Find uploaded/buffered artifacts with no active BullMQ job.
     // BullMQ's jobId deduplication makes this safe to call even when a job exists.
     const uploadedRows = await db.select({
         artifact: recordingArtifacts,
         projectId: sessions.projectId,
+        cursorTime: sql<string>`${recordingArtifacts.createdAt}::text`,
     })
         .from(recordingArtifacts)
         .innerJoin(sessions, eq(recordingArtifacts.sessionId, sessions.id))
-        .where(eq(recordingArtifacts.status, 'uploaded'))
+        .where(and(
+            sql`${recordingArtifacts.status} = 'uploaded'`,
+            uploadedCursor ? sql`(${recordingArtifacts.createdAt}, ${recordingArtifacts.id}) >
+                (${uploadedCursor.createdAt}::timestamp, ${uploadedCursor.id}::uuid)` : undefined,
+        ))
+        .orderBy(recordingArtifacts.createdAt, recordingArtifacts.id)
         .limit(limit);
 
     let queued = 0;
@@ -710,6 +747,11 @@ export async function queueRecoverableArtifacts(limit = 100): Promise<number> {
             }, 'artifact.queued');
         }
     }
+
+    const last = uploadedRows.at(-1);
+    uploadedCursor = last && uploadedRows.length === limit
+        ? { createdAt: last.cursorTime, id: last.artifact.id }
+        : null;
 
     const bufferedRows = await db.select({
         artifact: recordingArtifacts,
@@ -873,14 +915,25 @@ export async function abandonExpiredPendingArtifacts(limit = 100): Promise<numbe
     for (let offset = 0; offset < rows.length; offset += 4) {
         const batch = rows.slice(offset, offset + 4);
         const inspections = await Promise.all(batch.map(async (row) => {
-            if (!isReplayArtifactKind(row.kind)) return null;
+            if (row.kind !== 'events' && !isReplayArtifactKind(row.kind)) return null;
             return inspectArtifactObject(row.projectId, row.s3ObjectKey, row.endpointId);
         }));
         for (const [index, row] of batch.entries()) {
-            // Preserve existing objects for recovery and unknown results for retry.
-            if (!isReplayArtifactKind(row.kind) || inspections[index]?.status === 'missing') {
-                candidates.push(row);
+            const inspection = inspections[index];
+            // A relay can finish its PUT just before a database or worker
+            // failure. Rescue the event before considering abandonment.
+            if (row.kind === 'events' && inspection?.status === 'present' && inspection.sizeBytes > 0) {
+                await markArtifactUploadStored({
+                    artifactId: row.id,
+                    sizeBytes: inspection.sizeBytes,
+                    expectedObjectKey: row.s3ObjectKey,
+                    endpointId: row.endpointId,
+                    expectedEndpointId: row.endpointId,
+                    onlyIfPending: true,
+                });
             }
+            // Unknown storage results are retried by the next sweep.
+            if (!inspection || inspection.status === 'missing') candidates.push(row);
         }
     }
     if (candidates.length === 0) return 0;

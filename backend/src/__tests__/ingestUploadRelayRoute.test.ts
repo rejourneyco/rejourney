@@ -118,12 +118,58 @@ describe('relay storage routing', () => {
 
         expect(response.status).toBe(204);
         expect(mocks.upload).toHaveBeenCalledWith('project-1', 'object', Buffer.from(body), 'application/octet-stream',
-            { artifact_id: 'artifact-1', session_id: 'session-1', kind: 'screenshots' }, 'original');
+            { artifact_id: 'artifact-1', session_id: 'session-1', kind: 'screenshots' }, 'original', undefined);
         expect(mocks.store).toHaveBeenCalledWith(expect.objectContaining({
             artifactId: 'artifact-1', endpointId: 'stored', sizeBytes: 128, onlyIfPending: true,
         }));
         expect(mocks.buffer).not.toHaveBeenCalled();
         expect(mocks.markBuffered).not.toHaveBeenCalled();
+        expect(mocks.release).toHaveBeenCalledOnce();
+    });
+
+    function pendingEvent() {
+        mocks.read.mockReset().mockResolvedValueOnce([{
+            artifact: {
+                id: 'artifact-1', status: 'pending', kind: 'events', endpointId: 'primary', s3ObjectKey: 'events.gz',
+            },
+            session: { id: 'session-1', projectId: 'project-1' },
+        }]).mockResolvedValue([{ status: 'pending' }]);
+    }
+
+    it('writes even a small purchase batch durably before acknowledgement', async () => {
+        pendingEvent();
+        expect((await put(server.baseUrl, 'tiny')).status).toBe(204);
+        expect(mocks.upload).toHaveBeenCalledOnce();
+        expect(mocks.store).toHaveBeenCalledWith(expect.objectContaining({ sizeBytes: 4, onlyIfPending: true }));
+        expect(mocks.buffer).not.toHaveBeenCalled();
+        expect(mocks.release).toHaveBeenCalledOnce();
+    });
+
+    it('uses a create-only object write for events when Redis cannot grant a lease', async () => {
+        pendingEvent();
+        mocks.acquire.mockResolvedValue({ outcome: 'unavailable' });
+        expect((await put(server.baseUrl, 'tiny')).status).toBe(204);
+        expect(mocks.upload.mock.calls[0].at(-1)).toEqual({ createOnly: true });
+        expect(mocks.store).toHaveBeenCalledOnce();
+        expect(mocks.buffer).not.toHaveBeenCalled();
+        expect(mocks.release).not.toHaveBeenCalled();
+    });
+
+    it('does not overwrite, queue a flush or acknowledge a failed conditional write', async () => {
+        pendingEvent();
+        mocks.acquire.mockResolvedValue({ outcome: 'unavailable' });
+        mocks.upload.mockResolvedValue({ success: false, error: 'precondition failed' });
+        expect((await put(server.baseUrl, 'tiny')).status).toBe(503);
+        expect(mocks.store).not.toHaveBeenCalled();
+        expect(mocks.buffer).not.toHaveBeenCalled();
+    });
+
+    it('keeps the existing durable write if another request already finished', async () => {
+        pendingEvent();
+        mocks.read.mockResolvedValue([{ status: 'uploaded' }]);
+        expect((await put(server.baseUrl, 'tiny')).status).toBe(204);
+        expect(mocks.upload).not.toHaveBeenCalled();
+        expect(mocks.buffer).not.toHaveBeenCalled();
         expect(mocks.release).toHaveBeenCalledOnce();
     });
 

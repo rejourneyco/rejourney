@@ -80,6 +80,7 @@ vi.mock('../middleware/rateLimit.js', () => {
     return {
         ingestBatchDeviceRateLimiter: pass,
         ingestBatchProjectRateLimiter: pass,
+        ingestBatchCompleteProjectRateLimiter: pass,
         ingestSegmentDeviceRateLimiter: pass,
         ingestSegmentProjectRateLimiter: pass,
     };

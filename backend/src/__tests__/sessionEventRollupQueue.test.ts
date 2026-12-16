@@ -29,7 +29,7 @@ const {
     existsMock: vi.fn(async () => 0),
     getJobMock: vi.fn(async (): Promise<any> => null),
     insertValuesMock: vi.fn(() => ({ onConflictDoNothing: vi.fn(async () => undefined) })),
-    processEventsArtifactMock: vi.fn(async () => undefined),
+    processEventsArtifactMock: vi.fn(async () => ({ sessionChanges: {}, timing: {} })),
     selectProjectionArgs: [] as any[],
     selectResults: [] as (any[] | Error)[],
     setMock: vi.fn(async () => 'OK'),
@@ -278,7 +278,7 @@ describe('sessionEventRollupQueue', () => {
             'project-1',
             expect.any(Buffer),
             expect.any(Object),
-            { recomputeMobileFrustrationCounts: false },
+            { recomputeMobileFrustrationCounts: false, deferRollupCommit: true },
         );
         expect(updateSetMock).toHaveBeenCalledWith({
             eventRollupProcessedAt: expect.any(Date),
@@ -316,7 +316,35 @@ describe('sessionEventRollupQueue', () => {
         }));
     });
 
+    it('recovers old files once per session without touching live jobs or their diagnostics', async () => {
+        const old = new Date(Date.now() - 10 * 60_000);
+        selectResults.push([
+            { id: 'f1', sessionId: 's1', createdAt: old },
+            { id: 'f2', sessionId: 's1', createdAt: old },
+            { id: 'f3', sessionId: 's2', createdAt: old },
+            { id: 'f4', sessionId: 's3', createdAt: new Date() },
+            { id: 'f5', sessionId: 's4', createdAt: old },
+        ]);
+        const failed = { getState: vi.fn(async () => 'failed'), remove: vi.fn() };
+        getJobMock.mockResolvedValueOnce(failed).mockResolvedValueOnce(null)
+            .mockResolvedValueOnce({ getState: async () => 'active' })
+            .mockResolvedValueOnce(null).mockResolvedValueOnce({});
+        expect(await queuePendingSessionEventRollups(100)).toBe(1);
+        expect(executeMock).toHaveBeenCalledWith("SET LOCAL statement_timeout = '2s'");
+        expect(failed.remove).not.toHaveBeenCalled();
+        expect(addMock).toHaveBeenCalledOnce();
+        expect(addMock).toHaveBeenCalledWith('session-event-rollup', { sessionId: 's1' },
+            { jobId: 'session-event-recovery-f1' });
+    });
+
+    it('allows a recovery timeout without failing the rest of reconciliation', async () => {
+        selectResults.push(new Error('statement timeout'));
+        expect(await queuePendingSessionEventRollups(100)).toBe(0);
+        expect(addMock).not.toHaveBeenCalled();
+    });
+
     it('leaves the broad pending rollup sweep disabled unless explicitly enabled', async () => {
+        process.env.RJ_SESSION_EVENT_ROLLUP_SWEEP_ENABLED = 'off';
         selectResults.push([{ sessionId: 'session-1' }]);
         expect(await queuePendingSessionEventRollups(100)).toBe(0);
         expect(addMock).not.toHaveBeenCalled();

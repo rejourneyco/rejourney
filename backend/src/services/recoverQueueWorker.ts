@@ -2,7 +2,7 @@ import type { Worker } from 'bullmq';
 import { logger } from '../logger.js';
 
 // A worker can still run its stalled-job timer after Redis rejects its fetch loop.
-// Only probe after an OOM. Normal idle queues incur no polling or extra writes.
+// Only probe Redis after an OOM or when BullMQ has stopped its main loop.
 export function recoverQueueWorker<T>(worker: Worker<T>, restart: () => void = () => process.kill(process.pid, 'SIGTERM')) {
     let timer: NodeJS.Timeout | undefined;
     let generation = 0;
@@ -44,10 +44,20 @@ export function recoverQueueWorker<T>(worker: Worker<T>, restart: () => void = (
         }, 120_000);
         timer.unref();
     }
+    // A final in-flight "active" event can clear an OOM timer after run()
+    // has already exited. Check the local loop flag without polling Redis.
+    const checkLoop = setInterval(() => {
+        if (!worker.closing && !worker.isPaused() && !worker.isRunning()) schedule();
+    }, 120_000);
+    checkLoop.unref();
+    const stop = () => {
+        clearInterval(checkLoop);
+        clear();
+    };
     worker.on('error', err => {
         if (/\bOOM\b/.test(err.message)) schedule();
     });
     worker.on('active', clear);
-    worker.on('closing', clear);
-    worker.on('closed', clear);
+    worker.on('closing', stop);
+    worker.on('closed', stop);
 }

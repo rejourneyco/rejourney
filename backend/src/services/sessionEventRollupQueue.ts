@@ -11,6 +11,8 @@ import {
     type SessionEventRollupJobData,
 } from './artifactBullQueue.js';
 import type { ArtifactJobContext } from './artifactJobProcessor.js';
+import { isSessionIngestImmutable } from './sessionIngestImmutability.js';
+import { commitEventRollup } from './commitEventRollup.js';
 import { processEventsArtifact } from './ingestEventArtifactProcessor.js';
 import { enqueueSessionEffectsJob } from './sessionEffectsQueue.js';
 
@@ -215,6 +217,7 @@ async function loadSessionRollupContext(sessionId: string) {
 export async function processSessionEventRollupBatch(
     sessionId: string,
     batchSize = resolveSessionEventRollupBatchSize(),
+    recovery = false,
 ): Promise<{ hasMore: boolean; processed: number }> {
     // Only hold the transaction for the database lookup, never for S3 processing.
     // A bad plan must fail into BullMQ retry instead of monopolizing disk for minutes.
@@ -249,6 +252,11 @@ export async function processSessionEventRollupBatch(
             break;
         }
 
+        if (recovery && isSessionIngestImmutable(context.session)) {
+            logger.debug({ sessionId }, 'session.event_rollup_recovery_immutable');
+            return { processed, hasMore: false };
+        }
+
         const data = await downloadFromS3ForArtifact(
             context.session.projectId,
             artifact.s3ObjectKey,
@@ -273,19 +281,18 @@ export async function processSessionEventRollupBatch(
             sessionId,
         });
 
-        await processEventsArtifact(
+        const changes = await processEventsArtifact(
             jobContext,
             context.session,
             context.metrics,
             context.session.projectId,
             data,
             log,
-            { recomputeMobileFrustrationCounts: false },
+            { recomputeMobileFrustrationCounts: false, deferRollupCommit: true },
         );
 
-        await db.update(recordingArtifacts)
-            .set({ eventRollupProcessedAt: new Date() })
-            .where(eq(recordingArtifacts.id, artifact.id));
+        if (!changes) throw new Error('Event processor returned no rollup changes');
+        await commitEventRollup(artifact.id, sessionId, changes);
         processed += 1;
     }
 
@@ -320,7 +327,9 @@ export async function processSessionEventRollupJobFromBullMQ(
 
     try {
         await clearRollupDirty(sessionId);
-        const result = await processSessionEventRollupBatch(sessionId);
+        const result = await processSessionEventRollupBatch(
+            sessionId, resolveSessionEventRollupBatchSize(), job.id?.startsWith('session-event-recovery-'),
+        );
         const dirty = await hasRollupDirty(sessionId);
         if (result.processed > 0) {
             await enqueueSessionEffectsJob(sessionId);
@@ -338,9 +347,64 @@ export async function processSessionEventRollupJobFromBullMQ(
     }
 }
 
+let pendingCursor: string | null = null;
+
+// During a Redis outage the ready marker can commit without a job. Page
+// through the existing partial index, without grouping the entire backlog.
+// Each rollup processes a session, so advancing past the last session is safe.
+async function rescuePendingPage(limit: number): Promise<number> {
+    const pageSize = Math.min(500, limit * 4);
+    const rows = await db.transaction(async tx => {
+        await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+        return tx.select({
+            id: recordingArtifacts.id,
+            sessionId: recordingArtifacts.sessionId,
+            createdAt: recordingArtifacts.createdAt,
+        })
+            .from(recordingArtifacts)
+            .where(and(
+                pendingEventRollupPredicate(),
+                pendingCursor ? sql`${recordingArtifacts.sessionId} > ${pendingCursor}` : undefined,
+            ))
+            .orderBy(recordingArtifacts.sessionId, recordingArtifacts.createdAt, recordingArtifacts.id)
+            .limit(pageSize);
+    });
+    const candidates = new Map<string, string>();
+    const cutoff = Date.now() - 5 * 60_000;
+    for (const row of rows) {
+        pendingCursor = row.sessionId;
+        if (row.createdAt.getTime() < cutoff && !candidates.has(row.sessionId)) {
+            candidates.set(row.sessionId, row.id);
+        }
+        if (candidates.size >= limit) break;
+    }
+    if (rows.length < pageSize && candidates.size < limit) pendingCursor = null;
+    if (!candidates.size) return 0;
+
+    const queue = getSessionEventRollupQueue();
+    let queued = 0;
+    for (const [sessionId, artifactId] of candidates) {
+        const existing = await queue.getJob(buildSessionEventRollupJobId(sessionId));
+        if (existing && !['completed', 'failed', 'unknown'].includes(await existing.getState())) continue;
+        // Preserve earlier diagnostics. The same file always has the same
+        // recovery ID and the worker still takes its normal session lock.
+        const jobId = `session-event-recovery-${artifactId}`;
+        if (await queue.getJob(jobId)) continue;
+        await queue.add('session-event-rollup', { sessionId }, { jobId });
+        queued++;
+    }
+    return queued;
+}
+
 export async function queuePendingSessionEventRollups(limit = 100): Promise<number> {
+    if (limit < 1) return 0;
     if (!shouldSweepPendingSessionEventRollups()) {
-        return 0;
+        if (process.env.RJ_SESSION_EVENT_ROLLUP_SWEEP_ENABLED) return 0;
+        return rescuePendingPage(limit).catch(err => {
+            // A cold index must not block session reconciliation.
+            logger.warn({ err }, 'session.event_rollup_rescue_deferred');
+            return 0;
+        });
     }
 
     const rows = await db.transaction(async (tx) => {
