@@ -78,10 +78,10 @@ vi.mock('../middleware/index.js', () => {
 vi.mock('../middleware/rateLimit.js', () => {
     const pass = (_req: unknown, _res: unknown, next: () => void) => next();
     return {
-        ingestBatchDeviceRateLimiter: pass,
+        ingestBatchPresignRateLimiter: pass,
         ingestBatchProjectRateLimiter: pass,
         ingestBatchCompleteProjectRateLimiter: pass,
-        ingestSegmentDeviceRateLimiter: pass,
+        ingestSegmentPresignRateLimiter: pass,
         ingestSegmentProjectRateLimiter: pass,
     };
 });

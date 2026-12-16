@@ -176,21 +176,61 @@ export async function deleteRedisKeyWithoutBlocking(
 /**
  * Rate limit helpers
  */
-const CHECK_RATE_LIMIT_SCRIPT = `
-redis.call('zremrangebyscore', KEYS[1], 0, ARGV[1])
--- A project batch quota protects admitted work. Once full, retries should
--- neither add members nor extend the TTL. Other policies count all attempts.
-if ARGV[5] then
-    local count = redis.call('zcard', KEYS[1])
-    if count >= tonumber(ARGV[5]) then return count + 1 end
+const SLIDING_WINDOW = `
+local function record(key, start, now, member, window, admissions)
+    redis.call('zremrangebyscore', key, 0, start)
+    -- Denied admissions must not add members or extend the TTL.
+    if admissions then
+        local count = redis.call('zcard', key)
+        if count >= admissions then return count + 1 end
+    end
+    redis.call('zadd', key, now, member)
+    local count = redis.call('zcard', key)
+    redis.call('pexpire', key, window)
+    return count
 end
-redis.call('zadd', KEYS[1], ARGV[2], ARGV[3])
-local count = redis.call('zcard', KEYS[1])
-redis.call('pexpire', KEYS[1], ARGV[4])
-return count
+`;
+
+const CHECK_RATE_LIMIT_SCRIPT = `${SLIDING_WINDOW}
+return record(KEYS[1], ARGV[1], ARGV[2], ARGV[3], ARGV[4], tonumber(ARGV[5]))
+`;
+
+// Run the same ordered checks as the project then device middleware. A
+// rejected project never touches the device. A rejected device still uses
+// the project's slot. A pipeline alone would charge both unconditionally.
+const CHECK_PRESIGN_SCRIPT = `${SLIDING_WINDOW}
+local max = tonumber(ARGV[5])
+local admissions = ARGV[6] == 'admissions' and max or nil
+local project = record(KEYS[1], ARGV[1], ARGV[2], ARGV[3], ARGV[4], admissions)
+if project > max then return {project} end
+local device = record(KEYS[2], ARGV[7], ARGV[2], ARGV[8], ARGV[9], nil)
+return {project, device}
 `;
 
 type RedisRateLimitClient = Pick<RedisClient, 'eval'>;
+type PresignBucket = { key: string; windowMs: number; max: number };
+
+export async function checkPresignLimitsWithClient(
+    client: RedisRateLimitClient,
+    project: PresignBucket & { countAdmissionsOnly?: boolean },
+    device: PresignBucket,
+    now = Date.now(),
+) {
+    const counts = await client.eval(
+        CHECK_PRESIGN_SCRIPT, 2, project.key, device.key,
+        String(now - project.windowMs), String(now), `${now}-${Math.random()}`,
+        String(project.windowMs), String(project.max), project.countAdmissionsOnly ? 'admissions' : 'attempts',
+        String(now - device.windowMs), `${now}-${Math.random()}`, String(device.windowMs),
+    );
+    if (!Array.isArray(counts) || !counts.every(n => Number.isSafeInteger(n) && n > 0)
+        || counts.length !== (counts[0] > project.max ? 1 : 2)) {
+        throw new Error('Unexpected Redis presign rate limit result');
+    }
+    const projectDenied = counts.length === 1;
+    const { max, windowMs } = projectDenied ? project : device;
+    const count: number = projectDenied ? counts[0] : counts[1];
+    return { projectDenied, allowed: count <= max, remaining: Math.max(0, max - count), resetAt: now + windowMs };
+}
 
 export async function checkRateLimitWithClient(
     redisClient: RedisRateLimitClient,
