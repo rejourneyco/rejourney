@@ -22,6 +22,18 @@ const DEVICE_USER_CTE = `device_user AS MATERIALIZED (
 const PERSON_KEY_SQL = `coalesce(w.user_id, du.user_id, w.anonymous_id, w.device,
             CASE WHEN w.identity_scrubbed_at IS NULL THEN w.id::text END)`;
 
+// One bit for each reporting scope in the scopes CTE. A single person may
+// use multiple devices and platforms. Union their bits before counting so
+// they contribute at most once per scope. Unknown platforms count in all.
+function activityScopes(platform: 'w.platform' | 'a.platform'): string {
+    return `CASE ${platform}
+        WHEN 'ios' THEN 1 | 2 | 4
+        WHEN 'android' THEN 1 | 2 | 8
+        WHEN 'mobile' THEN 1 | 2
+        WHEN 'web' THEN 1 | 16
+        ELSE 1 END`;
+}
+
 // A 30-day window includes the target day and the preceding 29 UTC days.
 // Completeness is independent for DAU and MAU: a recent day can have intact
 // identities even when part of its monthly window has already expired.
@@ -38,46 +50,54 @@ WITH window_sessions AS MATERIALIZED (
     WHERE s.project_id = $1 AND s.started_at >= $2::date - interval '29 days'
       AND s.started_at < $2::date + interval '1 day'
 ), ${DEVICE_USER_CTE}, base AS MATERIALIZED (
-    SELECT w.started_at::date AS day, w.platform, pv.id AS visitor_id,
+    SELECT w.started_at::date AS day,
+        ${activityScopes('w.platform')} AS mask,
         ${PERSON_KEY_SQL} AS user_key,
         w.identity_scrubbed_at IS NOT NULL AS scrubbed,
-        CASE WHEN w.started_at >= $2::date THEN coalesce(nullif(w.app_version, ''), 'Unknown') END AS version,
-        w.geo_country AS country
+        w.visitor_key, w.app_version, w.geo_country
     FROM window_sessions w
     LEFT JOIN device_user du ON du.device = w.device
-    LEFT JOIN project_visitors pv ON w.visitor_key IS NOT NULL AND pv.project_id = $1
-        AND pv.visitor_key = w.visitor_key AND pv.expires_at > now()
+), scopes(platform, flag) AS (
+    VALUES ('all', 1), ('mobile', 2), ('ios', 4), ('android', 8), ('web', 16)
 ), historical_days AS MATERIALIZED (
-    SELECT DISTINCT day, platform FROM base WHERE day < $2::date
+    SELECT day, bit_or(mask) AS mask FROM base WHERE day < $2::date GROUP BY day
 ), people AS (
-    -- Preserve every version and country on the target day. Earlier days
-    -- contribute one monthly presence per person/platform and a scrub flag.
-    SELECT * FROM base WHERE day = $2::date
-    UNION ALL
-    SELECT NULL::date, platform, NULL::uuid, user_key, bool_or(scrubbed), NULL, NULL
-    FROM base WHERE day < $2::date GROUP BY platform, user_key
-), scopes AS (
-    SELECT unnest(ARRAY['all', 'mobile', 'ios', 'android', 'web']) AS platform
+    -- Keep a NULL user group for completeness flags. COUNT(user_key)
+    -- below excludes it, just like COUNT(DISTINCT user_key).
+    SELECT user_key, bit_or(mask) AS seen,
+        bit_or(mask) FILTER (WHERE day = $2::date) AS active,
+        bit_or(mask) FILTER (WHERE scrubbed) AS missing,
+        bit_or(mask) FILTER (WHERE day = $2::date AND scrubbed) AS missing_today
+    FROM base GROUP BY user_key
+), daily AS MATERIALIZED (
+    -- Only the target day needs visitor membership and breakdowns.
+    SELECT b.mask, b.user_key, b.scrubbed OR pv.id IS NULL AS missing,
+        coalesce(nullif(b.app_version, ''), 'Unknown') AS version, b.geo_country AS country
+    FROM base b
+    LEFT JOIN project_visitors pv ON pv.project_id = $1 AND pv.visitor_key = b.visitor_key AND pv.expires_at > now()
+    WHERE b.day = $2::date
 ), scoped AS MATERIALIZED (
-    SELECT scopes.platform AS scope, people.* FROM people JOIN scopes ON
-        scopes.platform = 'all' OR scopes.platform = people.platform OR
-        (scopes.platform = 'mobile' AND people.platform IN ('ios', 'android'))
+    SELECT scopes.platform AS scope, d.* FROM daily d JOIN scopes ON (d.mask & scopes.flag) <> 0
 ), counts AS (
-    SELECT scopes.platform,
-        count(DISTINCT user_key) FILTER (WHERE day = $2::date)::int AS dau,
-        count(DISTINCT user_key)::int AS mau,
-        count(*) FILTER (WHERE scrubbed AND day = $2::date) = 0 AS dau_complete,
-        count(*) FILTER (WHERE scrubbed) = 0 AS mau_complete,
-        count(*) FILTER (WHERE day = $2::date AND (scrubbed OR visitor_id IS NULL)) = 0 AS membership_complete
-    FROM scopes LEFT JOIN scoped ON scoped.scope = scopes.platform GROUP BY scopes.platform
+    SELECT scopes.platform, scopes.flag,
+        count(p.user_key) FILTER (WHERE (p.active & scopes.flag) <> 0)::int AS dau,
+        count(p.user_key)::int AS mau,
+        count(*) FILTER (WHERE (p.missing_today & scopes.flag) <> 0) = 0 AS dau_complete,
+        count(*) FILTER (WHERE (p.missing & scopes.flag) <> 0) = 0 AS mau_complete,
+        NOT EXISTS (SELECT 1 FROM scoped d WHERE d.scope = scopes.platform AND d.missing) AS membership_complete
+    FROM scopes LEFT JOIN people p ON (p.seen & scopes.flag) <> 0 GROUP BY scopes.platform, scopes.flag
+), membership_people AS (
+    -- Only projects missing raw identities need the limited visitor ledger.
+    SELECT a.identity_key,
+        bit_or(${activityScopes('a.platform')}) AS seen
+    FROM visitor_activity_days a
+    WHERE a.project_id = $1 AND a.date BETWEEN $2::date - 29 AND $2::date
+        AND EXISTS (SELECT 1 FROM counts WHERE NOT mau_complete)
+    GROUP BY a.identity_key
 ), membership AS (
-    SELECT counts.platform, count(DISTINCT a.identity_key)::int AS mau FROM counts
-    JOIN visitor_activity_days a ON a.project_id = $1
-      AND a.date BETWEEN $2::date - 29 AND $2::date
-      AND (counts.platform = 'all' OR counts.platform = a.platform OR
-        (counts.platform = 'mobile' AND a.platform IN ('ios', 'android')))
-    WHERE NOT counts.mau_complete
-    GROUP BY counts.platform
+    SELECT counts.platform, count(*)::int AS mau
+    FROM counts JOIN membership_people p ON (p.seen & counts.flag) <> 0
+    WHERE NOT counts.mau_complete GROUP BY counts.platform
 ), covered AS (
     SELECT counts.*, coalesce(membership.mau, 0) AS membership_mau,
         -- Temporary participation covers current windows only. An old rerun
@@ -85,18 +105,17 @@ WITH window_sessions AS MATERIALIZED (
         ($2::date >= (now() AT TIME ZONE 'UTC')::date - 2
          AND counts.membership_complete AND NOT EXISTS (
             SELECT 1 FROM historical_days b
-            WHERE (counts.platform = 'all' OR counts.platform = b.platform
-                   OR (counts.platform = 'mobile' AND b.platform IN ('ios', 'android')))
+            WHERE (b.mask & counts.flag) <> 0
               AND NOT EXISTS (SELECT 1 FROM activity_snapshots a WHERE a.project_id = $1
                 AND a.platform = counts.platform AND a.date = b.day AND a.membership_complete)
          )) AS membership_window_complete
     FROM counts LEFT JOIN membership USING (platform)
 ), versions AS (
     SELECT scope, version, count(DISTINCT user_key)::int AS n FROM scoped
-    WHERE day = $2::date GROUP BY scope, version
+    GROUP BY scope, version
 ), countries AS (
     SELECT scope, country, count(DISTINCT user_key)::int AS n FROM scoped
-    WHERE day = $2::date AND country IS NOT NULL GROUP BY scope, country
+    WHERE country IS NOT NULL GROUP BY scope, country
 )
 INSERT INTO activity_snapshots AS existing
     (project_id, date, platform, dau, mau, dau_complete, mau_complete, membership_complete, version_dau, country_dau)
