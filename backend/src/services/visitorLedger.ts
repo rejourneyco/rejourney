@@ -202,7 +202,9 @@ export async function assignSessionVisitor(
                   AND s.project_id = $2
                   AND s.visitor_session_ordinal IS NULL
                   AND s.identity_scrubbed_at IS NULL
-                FOR UPDATE OF s
+                -- Serialize assignments and identity scrubs, but let artifact and
+                -- metrics inserts check the session foreign key while we wait.
+                FOR NO KEY UPDATE OF s
             ),
             ledger AS (
                 INSERT INTO project_visitors (project_id, visitor_key, first_seen_at, last_seen_at, session_count, expires_at)
