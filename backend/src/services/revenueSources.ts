@@ -1508,13 +1508,26 @@ async function releaseCustomEventImportLock(lease: RedisLease | null): Promise<v
     });
 }
 
+// Use the start of the previous successful scan. A transaction can commit
+// while the scan is still running, so using its finish would skip changes.
+// Leave one tick of overlap and never shorten the normal 15-minute lookback.
+function scheduledChangeStart(startMs: number, prior: string | null | undefined): Date {
+    const normal = startMs - RECENT_CHANGE_OVERLAP_MS;
+    const previousMs = Number(prior);
+    if (!prior || !/^\d{13}$/.test(prior) || previousMs >= startMs) {
+        return new Date(normal);
+    }
+    return new Date(Math.max(startMs - REFRESH_IMPORT_WINDOW_MS, Math.min(normal, previousMs - RECENT_SWEEP_MS)));
+}
+
 type PendingRevenueScan = {
     kind: 'reconcile';
     projectId: string;
     connectionId: string;
     configFingerprint: string;
-    since: Date;
+    startedAtMs: number;
     changedSince: Date;
+    canCheckpoint: boolean;
 };
 
 type RecentRevenueImport =
@@ -1554,9 +1567,14 @@ async function runRecentRevenueImport(request: RecentRevenueImport): Promise<boo
             const config = normalizeCustomEventConfig(connection.customEventConfig);
             if (!config) return false;
             const fingerprint = JSON.stringify(config);
-            const since = request.kind === 'reconcile' ? request.since : new Date(Date.now() - REFRESH_IMPORT_WINDOW_MS);
+            const startedAtMs = request.kind === 'reconcile' ? request.startedAtMs : Date.now();
+            const since = new Date(startedAtMs - REFRESH_IMPORT_WINDOW_MS);
+            const checkpoint = `revenue:last-reconciled-start:${projectId}:${connection.id}`;
+            const previousStart = request.kind === 'scheduled'
+                ? await getRedis().get(checkpoint).catch(() => undefined) : undefined;
+            const canCheckpoint = request.kind === 'reconcile' ? request.canCheckpoint : previousStart !== undefined;
             const changedSince = request.kind === 'reconcile' ? request.changedSince
-                : background ? new Date(Date.now() - RECENT_CHANGE_OVERLAP_MS) : undefined;
+                : background ? scheduledChangeStart(startedAtMs, previousStart) : undefined;
 
             if (request.kind === 'reconcile') {
                 // The lease was released while other projects ran. Check the
@@ -1579,15 +1597,26 @@ async function runRecentRevenueImport(request: RecentRevenueImport): Promise<boo
                 // intervening project must not age a mixed-case purchase out.
                 request.pending.push({
                     kind: 'reconcile', projectId, connectionId: connection.id,
-                    configFingerprint: fingerprint, since, changedSince,
+                    configFingerprint: fingerprint, startedAtMs, changedSince, canCheckpoint,
                 });
                 return true;
             }
 
+            // The JSON index can cover longer delays cheaply. Cap the
+            // case-insensitive fallback at two normal windows under load.
+            const wideChanges = changedSince
+                ? new Date(Math.max(changedSince.getTime(), startedAtMs - 2 * RECENT_CHANGE_OVERLAP_MS))
+                : undefined;
             const start = Date.now();
-            await rebuildCustomEventRevenueTransactions(connection, config, since, { changedSince });
+            await rebuildCustomEventRevenueTransactions(connection, config, since, { changedSince: wideChanges });
             renewal.signal.throwIfAborted();
-            if (Date.now() - start >= 30_000) {
+            const slow = Date.now() - start >= 30_000;
+            if (canCheckpoint) {
+                // Both passes committed under their leases. A failed read, a
+                // cooldown, a skipped project or a viewer refresh cannot advance this.
+                await getRedis().set(checkpoint, String(startedAtMs), 'PX', REFRESH_IMPORT_WINDOW_MS).catch(() => null);
+            }
+            if (slow) {
                 await getRedis().set(key, fingerprint, 'EX', 240).catch(() => null);
             }
             return true;
