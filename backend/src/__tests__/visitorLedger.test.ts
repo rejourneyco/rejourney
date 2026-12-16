@@ -91,7 +91,7 @@ describe('visitor ledger', () => {
         expect(resolveEffectiveVisitorRetentionDays(-5, -5)).toBe(1);
     });
 
-    it('assigns the ordinal with a single atomic upsert guarded by the session row lock', async () => {
+    it('serializes ordinal assignment without blocking upload foreign-key checks', async () => {
         mocks.query.mockResolvedValueOnce({ rows: [{ ordinal: '3', first_seen_ms: '1780000000000' }], rowCount: 1 });
 
         const result = await assignSessionVisitor({
@@ -108,7 +108,8 @@ describe('visitor ledger', () => {
         const [sqlText, params] = mocks.query.mock.calls[0] as [string, unknown[]];
         expect(sqlText).toContain('visitor_session_ordinal IS NULL');
         expect(sqlText).toContain('identity_scrubbed_at IS NULL');
-        expect(sqlText).toContain('FOR UPDATE OF s');
+        expect(sqlText).toContain('FOR NO KEY UPDATE OF s');
+        expect(sqlText).not.toContain('FOR UPDATE OF s');
         expect(sqlText).toContain('INSERT INTO project_visitors');
         expect(sqlText).toContain('ON CONFLICT (project_id, visitor_key) DO UPDATE');
         expect(sqlText).toContain('session_count = project_visitors.session_count + 1');
