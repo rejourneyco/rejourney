@@ -56,6 +56,12 @@ function row(extra: Record<string, unknown> = {}) {
     return fields.map(key => values[key] ?? null);
 }
 
+function insertedMetadata() {
+    const [, params] = state.query.mock.calls.find(([q]) => q.text.startsWith('insert into "sessions"'))!;
+    const json = params.find((p: unknown) => typeof p === 'string' && p.startsWith('{'));
+    return json ? JSON.parse(json) : undefined;
+}
+
 let reads: unknown[][][];
 let inserts: unknown[][];
 let queries: string[];
@@ -96,6 +102,62 @@ describe('session creation', () => {
         expect(returning).not.toContain('"events"');
         expect(metricsWrites()).toHaveLength(1);
         expect(state.visitor).toHaveBeenCalledWith(result.session);
+        expect(state.cache).toHaveBeenCalledWith(project, result.session);
+    });
+
+    it('initializes the allowed upload fields without a second write on a new session', async () => {
+        reads = [[]];
+        const stored = {
+            networkType: 'wifi', connectionSaveData: false, sdkVersion: '1.5.1', appVersion: '1.2.3',
+        };
+        inserts = [row({ metadata: stored, deviceId: 'device', sdkVersion: '1.5.1', appVersion: '1.2.3' })];
+        const result = await ensureIngestSession(project, id, undefined, {
+            ...stored, sdkVersion: ' 1.5.1 ', networkType: ' wifi ', deviceId: 'device',
+        });
+
+        expect(result.created).toBe(true);
+        expect(insertedMetadata()).toEqual(stored);
+        expect(queries.some(sql => sql.startsWith('update "sessions"'))).toBe(false);
+        expect(state.cache).toHaveBeenCalledWith(project, expect.objectContaining({ metadata: stored }));
+        expect(metricsWrites()).toHaveLength(1);
+        expect(state.visitor).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the corrected clock alongside normalized web metadata and omits duplicate versions', async () => {
+        const raw = Date.now() + 3_600_000;
+        const future = `session_${raw}_future`;
+        reads = [[]];
+        const metadata = { browser: 'x'.repeat(128), sdkVersion: '2.0.1' };
+        inserts = [row({ id: future, platform: 'web', metadata, sdkVersion: '2.0.1' })];
+        await ensureIngestSession(project, future, undefined, {
+            platform: 'web', sdkVersion: '2.0.1', appVersion: '2.0.1', browser: 'x'.repeat(140),
+        });
+
+        expect(insertedMetadata()).toEqual({
+            ...metadata,
+            ingestClock: expect.objectContaining({ clamped: true, rawSessionStartedAtMs: raw }),
+        });
+        expect(queries.some(sql => sql.startsWith('update "sessions"'))).toBe(false);
+    });
+
+    it('merges metadata on the winning row when a concurrent insert wins', async () => {
+        reads = [[], [row({ visitorSessionOrdinal: 8, metadata: { custom: 'preserved' } })]];
+        const merged = { custom: 'preserved', networkType: 'wifi' };
+        const original = state.query.getMockImplementation()!;
+        state.query.mockImplementation(async (q: { text: string }, params: unknown[]) => {
+            if (q.text.startsWith('update "sessions"')) {
+                expect(q.text).toContain('"metadata" ||');
+                expect(params[0]).toBe(JSON.stringify({ networkType: 'wifi' }));
+                return { rows: [row({ visitorSessionOrdinal: 8, metadata: merged })] };
+            }
+            return original(q, params);
+        });
+
+        const result = await ensureIngestSession(project, id, undefined, { networkType: 'wifi' });
+        expect(result.created).toBe(false);
+        expect(result.session.metadata).toEqual(merged);
+        expect(metricsWrites()).toHaveLength(0);
+        expect(state.visitor).not.toHaveBeenCalled();
         expect(state.cache).toHaveBeenCalledWith(project, result.session);
     });
 
