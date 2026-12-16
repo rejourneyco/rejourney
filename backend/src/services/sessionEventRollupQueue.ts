@@ -192,16 +192,31 @@ function pendingEventRollupPredicate(sessionId?: string) {
     return and(...predicates);
 }
 
-async function ensureSessionRollupMetrics(sessionId: string): Promise<void> {
-    await db.insert(sessionMetrics)
-        .values({ sessionId })
-        .onConflictDoNothing();
-}
+// Keep the join and the first-insert result identical. Include every input
+// used to merge counters and derive scores, without reading unrelated device
+// and replay fields for every file.
+const rollupMetrics = {
+    sessionId: sessionMetrics.sessionId,
+    eventsSizeBytes: sessionMetrics.eventsSizeBytes,
+    apiAvgResponseMs: sessionMetrics.apiAvgResponseMs,
+    apiErrorCount: sessionMetrics.apiErrorCount,
+    apiSuccessCount: sessionMetrics.apiSuccessCount,
+    apiTotalCount: sessionMetrics.apiTotalCount,
+    customEventCount: sessionMetrics.customEventCount,
+    deadTapCount: sessionMetrics.deadTapCount,
+    errorCount: sessionMetrics.errorCount,
+    gestureCount: sessionMetrics.gestureCount,
+    inputCount: sessionMetrics.inputCount,
+    rageTapCount: sessionMetrics.rageTapCount,
+    screensVisited: sessionMetrics.screensVisited,
+    scrollCount: sessionMetrics.scrollCount,
+    touchCount: sessionMetrics.touchCount,
+};
 
 async function loadSessionRollupContext(sessionId: string) {
     const [row] = await db
         .select({
-            metrics: sessionMetrics,
+            metrics: rollupMetrics,
             session: {
                 anonymousHash: sessions.anonymousHash,
                 appVersion: sessions.appVersion,
@@ -254,16 +269,19 @@ export async function processSessionEventRollupBatch(
     const batch = artifacts.slice(0, batchSize);
     let processed = 0;
 
-    if (batch.length > 0) {
-        // The row is invariant for this session and the per-session lease prevents
-        // concurrent rollups. Creating it once avoids one redundant INSERT for
-        // every artifact while the context SELECT below still refreshes mutable
-        // session and metrics fields between artifacts.
-        await ensureSessionRollupMetrics(sessionId);
-    }
-
     for (const artifact of batch) {
-        const context = await loadSessionRollupContext(sessionId);
+        // Refresh mutable state for each file. Most sessions already have
+        // metrics, so only the missing side of the join needs an INSERT.
+        let context = await loadSessionRollupContext(sessionId);
+        if (context && !context.metrics && !(recovery && isSessionIngestImmutable(context.session))) {
+            const [created] = await db.insert(sessionMetrics)
+                .values({ sessionId })
+                .onConflictDoNothing()
+                .returning(rollupMetrics);
+            // A concurrent writer may have created and populated the row.
+            // Read its counters instead of falling back to empty defaults.
+            context = created ? { ...context, metrics: created } : await loadSessionRollupContext(sessionId);
+        }
         if (!context) {
             logger.warn({ sessionId }, 'session.event_rollup_session_missing');
             break;
@@ -273,6 +291,8 @@ export async function processSessionEventRollupBatch(
             logger.debug({ sessionId }, 'session.event_rollup_recovery_immutable');
             return { processed, hasMore: false };
         }
+
+        if (!context.metrics) throw new Error('Session metrics missing after rollup initialization');
 
         const data = await downloadFromS3ForArtifact(
             context.session.projectId,
