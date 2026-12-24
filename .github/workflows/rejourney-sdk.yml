@@ -1,0 +1,344 @@
+name: Rejourney SDK CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The install-smoke and optional-peers jobs scaffold a fresh React Native app.
+# Pinned instead of 'latest': on 2026-08-26 Meta published react-native 0.87.1
+# whose community template was not yet resolvable, breaking every scaffold for
+# hours. Bump deliberately when validating a new RN release.
+env:
+  RN_SCAFFOLD_VERSION: 0.87.0
+
+jobs:
+  # ------------------------------------------------------------------
+  # SDK JOBS
+  # ------------------------------------------------------------------
+  sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      # The recording core is one source in packages/core, vendored into each
+      # SDK because npm and pub archives cannot reach outside their own package
+      # root. This is what stops the copies forking again.
+      - name: Verify the shared SDK core has not drifted
+        run: node scripts/sync-sdk-core.mjs --check
+
+      - name: TypeScript check
+        working-directory: ./packages/react-native
+        run: npm run typescript
+
+      - name: Lint
+        working-directory: ./packages/react-native
+        run: npm run lint --if-present
+
+      - name: Dependency Audit
+        working-directory: ./packages/react-native
+        run: npm run audit:deps
+
+      - name: Run unit tests
+        working-directory: ./packages/react-native
+        run: npm test
+
+      - name: Build SDK
+        working-directory: ./packages/react-native
+        run: npm run prepack
+
+      - name: Verify optional peer safety (built artifacts)
+        working-directory: ./packages/react-native
+        run: npm run verify:optional-peers
+
+      - name: Verify package content
+        working-directory: ./packages/react-native
+        run: npm run verify:package
+
+      - name: Verify package structure
+        working-directory: ./packages/react-native
+        run: |
+           if [ ! -f "src/index.ts" ]; then echo "❌ Src missing"; exit 1; fi
+           if [ ! -d "lib/commonjs" ]; then echo "❌ Build output missing"; exit 1; fi
+           echo "✅ Package structure valid"
+
+  # ------------------------------------------------------------------
+  # METRO BUNDLE WITH OPTIONAL PEERS
+  # Validates that Metro can trace through optional-peer code paths
+  # (useNavigationTracking, useExpoRouterTracking) when those peers are
+  # installed. Runs on Ubuntu — no Xcode/Gradle needed, just Metro.
+  # This job would have caught the loader-abstraction Metro bug.
+  # ------------------------------------------------------------------
+  metro-optional-peers:
+    needs: [sdk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install monorepo dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build & pack SDK
+        working-directory: ./packages/react-native
+        run: |
+          npm run prepack
+          PACK_FILE=$(npm pack 2>&1 | tail -1 | sed 's/.*\///')
+          echo "PACK_FILE=$PACK_FILE" >> $GITHUB_ENV
+
+      - name: Create bare RN validation app
+        run: |
+          npx --yes @react-native-community/cli init ValidationApp \
+            --skip-install --skip-git-init \
+            --version "$RN_SCAFFOLD_VERSION" \
+            --directory /tmp/rj-optional-peers-${{ github.run_id }}
+          echo "APP_DIR=/tmp/rj-optional-peers-${{ github.run_id }}" >> $GITHUB_ENV
+
+      - name: Install SDK and optional peers
+        run: |
+          cd "$APP_DIR"
+          npm install
+          npm install "$GITHUB_WORKSPACE/packages/react-native/$PACK_FILE"
+          npm install @react-navigation/native
+
+      - name: Configure validation app (with nav peer)
+        run: |
+          node "$GITHUB_WORKSPACE/packages/react-native/scripts/configure-validation-app.js" \
+            "$APP_DIR" --with-nav-peer
+
+      - name: Metro bundle with @react-navigation/native
+        run: |
+          cd "$APP_DIR"
+          BUNDLE_OUT="$APP_DIR/.rj-smoke"
+          mkdir -p "$BUNDLE_OUT/assets"
+          npx react-native bundle \
+            --platform android \
+            --dev false \
+            --entry-file index.js \
+            --bundle-output "$BUNDLE_OUT/main.bundle" \
+            --assets-dest "$BUNDLE_OUT/assets" \
+            --reset-cache
+
+  # ------------------------------------------------------------------
+  # MOBILE INTEGRATION CHECKS
+  # ------------------------------------------------------------------
+  mobile-integration:
+    needs: [sdk]
+    strategy:
+      matrix:
+        platform: [ios, android]
+        app_type: [bare, expo]
+    runs-on: ${{ matrix.platform == 'ios' && 'macos-latest' || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      
+      - name: Setup Ruby (iOS)
+        if: matrix.platform == 'ios'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.2'
+          bundler-cache: false
+      
+      - name: Install CocoaPods (iOS)
+        if: matrix.platform == 'ios'
+        run: sudo gem install cocoapods xcpretty
+
+      - name: Setup Java (Android)
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        if: matrix.platform == 'android'
+        uses: android-actions/setup-android@v3
+        with:
+          # The legacy "tools" package has been removed from the SDK repository.
+          packages: platform-tools
+
+      - name: Install monorepo dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Bare RN — iOS install smoke (test-ios-install.sh)
+        if: matrix.platform == 'ios' && matrix.app_type == 'bare'
+        working-directory: ./packages/react-native
+        env:
+          REJOURNEY_INSTALL_TEST_DIR: /tmp/rejourney-ci-install-${{ github.run_id }}-${{ github.run_attempt }}-ios-bare
+          RN_VERSION: ${{ env.RN_SCAFFOLD_VERSION }}
+        run: chmod +x ./scripts/test-ios-install.sh && ./scripts/test-ios-install.sh
+
+      - name: Bare RN — Android install smoke (test-android-install.sh)
+        if: matrix.platform == 'android' && matrix.app_type == 'bare'
+        working-directory: ./packages/react-native
+        env:
+          REJOURNEY_INSTALL_TEST_DIR: /tmp/rejourney-ci-install-${{ github.run_id }}-${{ github.run_attempt }}-android-bare
+          RN_VERSION: ${{ env.RN_SCAFFOLD_VERSION }}
+        run: chmod +x ./scripts/test-android-install.sh && ./scripts/test-android-install.sh
+
+      - name: Build & Pack SDK (Expo matrix)
+        if: matrix.app_type == 'expo'
+        run: |
+          cd packages/react-native && npm run prepack
+          PACK_FILE=$(npm pack 2>&1 | tail -1 | sed 's/.*\///')
+          echo "PACK_FILE=$PACK_FILE" >> $GITHUB_ENV
+
+      - name: Create Test App (Expo)
+        if: matrix.app_type == 'expo'
+        run: |
+          cd /tmp
+          npx create-expo-app ValidationApp -t default
+
+      - name: Install SDK in Test App (Expo)
+        if: matrix.app_type == 'expo'
+        run: |
+          cd /tmp/ValidationApp
+          npm install
+          npm install "$GITHUB_WORKSPACE/packages/react-native/$PACK_FILE"
+
+      - name: Build iOS (Expo)
+        if: matrix.platform == 'ios' && matrix.app_type == 'expo'
+        working-directory: /tmp/ValidationApp
+        run: |
+          npx expo prebuild --platform ios
+          cd ios
+          pod install
+          xcodebuild -workspace ValidationApp.xcworkspace -scheme ValidationApp -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' clean build CODE_SIGNING_ALLOWED=NO | xcpretty
+
+      - name: Build Android (Expo)
+        if: matrix.platform == 'android' && matrix.app_type == 'expo'
+        working-directory: /tmp/ValidationApp
+        run: |
+          npx expo prebuild --platform android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+  # ------------------------------------------------------------------
+  # PUBLISH SDK TO NPM
+  # ------------------------------------------------------------------
+  publish-sdk:
+    needs: [mobile-integration, metro-optional-peers]
+    if: success() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build SDK
+        working-directory: ./packages/react-native
+        run: npm run prepack
+
+      - name: Check version and publish
+        working-directory: ./packages/react-native
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          echo "::add-mask::$NODE_AUTH_TOKEN"
+          PACKAGE_NAME=$(jq -r .name package.json)
+          CURRENT_VERSION=$(jq -r .version package.json)
+          echo "Package: $PACKAGE_NAME"
+          echo "Local Version: $CURRENT_VERSION"
+          
+          # Use npm view to check the latest published version
+          # If it returns 404, we assume version 0.0.0
+          PUBLISHED_VERSION=$(npm view $PACKAGE_NAME version 2>/dev/null || echo "0.0.0")
+          echo "Published Version: $PUBLISHED_VERSION"
+          
+          if [ "$CURRENT_VERSION" != "$PUBLISHED_VERSION" ]; then
+             echo "Publishing version $CURRENT_VERSION to NPM..."
+             npm publish --access public
+          else
+             echo "Version $CURRENT_VERSION is already published. Skipping."
+          fi
+
+  # ------------------------------------------------------------------
+  # TAG REACT NATIVE RELEASE ON VERSION BUMP
+  # Creates react-native/vX.Y.Z tag + GitHub release when
+  # packages/react-native/package.json version changes on main.
+  # Runs after publish-sdk so the tag only appears if npm publish succeeded.
+  # ------------------------------------------------------------------
+  release-rn-tag:
+    needs: [publish-sdk]
+    if: success() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      # The tag is the source of truth for what has been released, not a diff
+      # against the previous commit. Comparing HEAD~1 silently skips the
+      # release whenever the version bump is not the last commit of a push,
+      # which is what happens on any multi-commit merge or push.
+      - name: Check whether this version is already tagged
+        id: version_check
+        run: |
+          VERSION="$(jq -r .version packages/react-native/package.json)"
+          TAG="react-native/v${VERSION}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q "refs/tags/$TAG"; then
+            echo "$TAG already exists — nothing to release."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$TAG does not exist — releasing $VERSION."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create and push React Native release tag
+        if: steps.version_check.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.version_check.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "::add-mask::$GH_TOKEN"
+          TAG="react-native/v${VERSION}"
+
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q "$TAG"; then
+            echo "Tag $TAG already exists — bump packages/react-native/package.json version to create a new release."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag "$TAG"
+          git push origin "$TAG"
+
+          NOTES_FILE=".github/releases/react-native-${VERSION}.md"
+          NOTES_ARGS=(--notes "Published to npm as \`@rejourneyco/react-native@${VERSION}\`." --generate-notes)
+          if [ -f "$NOTES_FILE" ]; then
+            NOTES_ARGS=(--notes-file "$NOTES_FILE")
+          fi
+
+          gh release create "$TAG" \
+            --title "React Native SDK v${VERSION}" \
+            "${NOTES_ARGS[@]}" \
+            --verify-tag

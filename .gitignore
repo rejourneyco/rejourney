@@ -1,0 +1,105 @@
+# Environment files
+.env
+.env.local
+
+# Dependencies and package-manager state
+**/node_modules/
+/.yarn/
+/.pnp.cjs
+/.pnp.loader.mjs
+packages/react-native/*.tgz
+
+# Build and test outputs
+.build/
+.swiftpm/
+**/.next/
+**/.nuxt/
+**/.output/
+**/.svelte-kit/
+**/coverage/
+packages/**/lib/
+!packages/rejourney/lib/
+!packages/rejourney/lib/**
+!packages/rejourney/example/lib/
+!packages/rejourney/example/lib/**
+packages/**/dist/
+*.tsbuildinfo
+/artifacts/unity/
+
+# iOS
+*.xcworkspace/
+!packages/rejourney/example/ios/Runner.xcworkspace/
+!packages/rejourney/example/ios/Runner.xcworkspace/contents.xcworkspacedata
+**/ios/Pods/
+**/ios/build/
+**/ios/*.xcworkspace/xcuserdata/
+**/ios/*.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+**/ios/*.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.xcuserstate
+project.xcworkspace/
+xcuserdata/
+
+# Android
+**/android/build/
+**/android/.gradle/
+**/android/app/build/
+local.properties
+*.keystore
+
+# Runtime, tool, and editor state
+.metro-health-check*
+.DS_Store
+*.pem
+/.idea/
+/.vscode/
+**/.claude/
+**/.expo/
+**/.settings/
+**/.agent/
+*.app
+*.swp
+*.swo
+**/.playwright-cli/
+**/.config.kiro/
+**/.kiro/
+
+# Python and temporary files
+**/__pycache__/
+*.py[cod]
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+*.log
+*.tmp
+/tmp/
+
+/output/
+/outputs/
+/marketing/
+/test-results/sdk-matrix/
+/scripts/test-matrix/environments/*.env
+!/scripts/test-matrix/environments/*.env.example
+**/.kotlin/
+
+# Local research-lake tooling and report drafts
+/research_lake_report.pdf
+/scripts/repair_research_lake_report_pdf.py
+/scripts/generate_research_lake_report.py
+/scripts/generate_research_lake_integrated_report.py
+/scripts/research_lake_labeling_operator.py
+/scripts/research_lake_remote_pack.py
+/scripts/research_lake_remote_upload.py
+/scripts/research_lake_labeling_runner.py
+/scripts/research_lake_labeling_batch_runner.py
+/scripts/research_lake_labeling_exact_runner.py
+/scripts/research_lake_labeling_pdf_batch_runner.py
+/scripts/research_lake_remote_batch_pack.mjs
+/scripts/research_lake_remote_upload.mjs
+/scripts/research_lake_remote_evidence_pack.mjs
+/scripts/research_lake_remote_upload_batch.mjs
+
+# Local-only working documents

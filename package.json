@@ -1,0 +1,53 @@
+{
+  "name": "rejourney-sdks",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Rejourney client SDKs: browser, React Native, iOS, Flutter and Unity",
+  "workspaces": [
+    "packages/react-native",
+    "packages/browser"
+  ],
+  "scripts": {
+    "build": "npm run build:sdk",
+    "build:react-native": "cd packages/react-native && npm run prepack",
+    "build:browser": "cd packages/browser && npm run prepack",
+    "build:sdk": "npm run build:react-native && npm run build:browser",
+    "build:clean": "npm run clean && npm run build:sdk",
+    "test": "npm run test --workspaces --if-present",
+    "security:audit": "npm audit --omit=dev",
+    "clean": "rm -rf packages/react-native/lib packages/browser/dist",
+    "test:flutter": "cd packages/rejourney && flutter test",
+    "sync:check": "node scripts/sync-sdk-core.mjs --check && node scripts/sync-unity-controllers.mjs --check"
+  },
+  "repository": "https://github.com/rejourneyco/rejourney",
+  "author": "Rejourney",
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@babel/core": "^7.20.0",
+    "@babel/preset-env": "^7.20.0",
+    "eslint": "^8.36.0",
+    "metro": "0.83.8",
+    "metro-config": "0.83.8",
+    "metro-transform-worker": "0.83.8",
+    "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "tar": "^7.5.7",
+    "qs": "^6.15.0",
+    "esbuild": "^0.25.0",
+    "fast-xml-parser": "^5.3.4",
+    "minimatch": "^10.2.6",
+    "postcss": "^8.5.25",
+    "nanoid": "3.3.18",
+    "tinypool": "^2.2.0",
+    "metro": "0.83.8",
+    "metro-config": "0.83.8",
+    "metro-transform-worker": "0.83.8"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "packageManager": "npm@11.7.0"
+}
