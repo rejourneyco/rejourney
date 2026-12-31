@@ -58,12 +58,24 @@ function openDatabase(): Promise<IDBDatabase | null> {
 async function withStore<T>(
   mode: IDBTransactionMode,
   callback: (store: IDBObjectStore) => IDBRequest<T> | Promise<T>,
+  retry = true,
 ): Promise<T | null> {
-  const db = await openDatabase();
+  const opening = openDatabase();
+  const db = await opening;
   if (!db) return null;
 
+  let transaction: IDBTransaction;
+  try {
+    transaction = db.transaction(STORE_NAME, mode);
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'InvalidStateError') throw error;
+    // Another caller may already have reopened the database. No requests have run yet.
+    if (dbPromise === opening) dbPromise = null;
+    if (retry) return withStore(mode, callback, false);
+    throw error;
+  }
+
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, mode);
     const store = transaction.objectStore(STORE_NAME);
     let callbackResult: IDBRequest<T> | Promise<T>;
 
